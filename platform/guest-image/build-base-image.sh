@@ -55,7 +55,7 @@ chroot "${MNT}" /bin/bash -c '
 cp "${MNT}"/boot/vmlinuz-* "${OUT_DIR}/vmlinuz"
 cp "${MNT}"/boot/initrd.img-* "${OUT_DIR}/initrd.img"
 
-RELEASE_BASE_URL="${RELEASE_BASE_URL:-https://github.com/claudaddy/claudaddy/releases/download/guest-image-v2026.12.0}"
+RELEASE_BASE_URL="${RELEASE_BASE_URL:-https://github.com/pppoooui/claudaddy/releases/download/guest-image-v2026.12.0}"
 cd "${OUT_DIR}"
 cat > manifest.json <<EOF
 {

@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-and-frontend:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run Rust workspace strict Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build Swift Virtualization sidecar
+        run: |
+          cd platform/macos-vz-helper
+          swift build -c release
+          mkdir -p ../../apps/desktop/src-tauri/binaries
+          cp .build/release/claudaddy-vz-helper ../../apps/desktop/src-tauri/binaries/claudaddy-vz-helper-aarch64-apple-darwin
+
+      - name: Build desktop frontend
+        run: |
+          cd apps/desktop
+          npm ci
+          npm run build
+
+      - name: Run Tauri backend strict Clippy
+        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
