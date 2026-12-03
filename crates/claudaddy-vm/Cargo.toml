@@ -1,0 +1,25 @@
+[package]
+name = "claudaddy-vm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tempfile.workspace = true
+async-trait.workspace = true
+claudaddy-core.workspace = true
+claudaddy-gateway.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+libc.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+base64 = "0.22"
+tokio-tungstenite = "0.26"

@@ -1,0 +1,189 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use claudaddy_core::{TranslationConfig, TranslationDirection};
+use claudaddy_gateway::build_direct_translator_client;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tracing::debug;
+
+use crate::error::{ProxyError, ProxyResult};
+
+#[derive(Debug, Clone)]
+pub struct TranslationRequest {
+    pub text: String,
+    pub direction: TranslationDirection,
+    pub target_lang: String,
+}
+
+#[async_trait]
+pub trait Translator: Send + Sync {
+    async fn translate(&self, req: &TranslationRequest) -> ProxyResult<String>;
+    fn cache_namespace(&self) -> String;
+}
+
+/// OpenAI-compatible translation provider (DeepSeek by default).
+///
+/// Explicitly uses a host-direct HTTP client (`.no_proxy()`) so translation requests
+/// NEVER route through or consume bandwidth on the Profile's static residential IP.
+pub struct OpenAiCompatibleTranslator {
+    client: reqwest::Client,
+    config: TranslationConfig,
+    limiter: Arc<Semaphore>,
+}
+
+impl OpenAiCompatibleTranslator {
+    pub fn new(config: TranslationConfig) -> ProxyResult<Self> {
+        let timeout = Duration::from_millis(config.timeout_ms.max(1000));
+        let client = build_direct_translator_client(timeout)?;
+        let permits = config.max_concurrency.max(1);
+        Ok(Self {
+            client,
+            config,
+            limiter: Arc::new(Semaphore::new(permits)),
+        })
+    }
+
+    fn endpoint_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/chat/completions") {
+            base.to_string()
+        } else {
+            format!("{base}/chat/completions")
+        }
+    }
+
+    fn system_prompt(req: &TranslationRequest) -> String {
+        match req.direction {
+            TranslationDirection::UserToEnglish => format!(concat!(
+                "You are a precise technical translator for a software engineering CLI (Claude Code).\n",
+                "Translate the user's message into clear, concise, idiomatic {lang} for an AI coding assistant.\n",
+                "STRICT RULES:\n",
+                "1. Preserve EVERY placeholder token like [[CD_0]], [[CD_1]], ... EXACTLY as written (same brackets, spelling, and index). NEVER translate, alter, reorder, or drop them.\n",
+                "2. Preserve Markdown formatting, line breaks, indentation, and list prefixes.\n",
+                "3. Keep technical terms, symbol names, libraries, APIs, and commands accurate.\n",
+                "4. Output ONLY the translated text with zero explanation, preamble, or surrounding quotes."
+            ), lang = req.target_lang),
+            TranslationDirection::EnglishToTarget => format!(
+                concat!(
+                    "You are a precise technical translator for a software engineering CLI (Claude Code).\n",
+                    "Translate the assistant's technical explanation (whether written in English, Japanese, Korean, or another language) into natural, idiomatic {lang}.\n",
+                    "STRICT RULES:\n",
+                    "1. Preserve EVERY placeholder token like [[CD_0]], [[CD_1]], ... EXACTLY as written (same brackets, spelling, and index). NEVER translate, alter, reorder, or drop them.\n",
+                    "2. Preserve Markdown formatting, headings, list markers, emphasis, line breaks, and indentation.\n",
+                    "3. Keep technical identifiers, API names, git terms, and error codes natural for developers.\n",
+                    "4. Output ONLY the translated text with zero explanation, preamble, or surrounding quotes."
+                ),
+                lang = req.target_lang
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ChatCompletionReq<'a> {
+    model: &'a str,
+    temperature: f32,
+    stream: bool,
+    messages: [ChatMessage<'a>; 2],
+}
+
+#[derive(Debug, Serialize)]
+struct ChatMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatCompletionResp {
+    choices: Vec<ChatChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatChoice {
+    message: ChatRespMessage,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatRespMessage {
+    content: Option<String>,
+}
+
+#[async_trait]
+impl Translator for OpenAiCompatibleTranslator {
+    async fn translate(&self, req: &TranslationRequest) -> ProxyResult<String> {
+        let api_key = self
+            .config
+            .effective_api_key()
+            .ok_or(ProxyError::TranslatorMissingKey)?;
+
+        let _permit = self
+            .limiter
+            .acquire()
+            .await
+            .map_err(|e| ProxyError::TranslatorHttp(e.to_string()))?;
+
+        let sys_prompt = Self::system_prompt(req);
+        let payload = ChatCompletionReq {
+            model: &self.config.model,
+            temperature: 0.1,
+            stream: false,
+            messages: [
+                ChatMessage {
+                    role: "system",
+                    content: &sys_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: &req.text,
+                },
+            ],
+        };
+
+        let url = self.endpoint_url();
+        debug!(
+            provider = ?self.config.provider,
+            model = %self.config.model,
+            direction = req.direction.as_str(),
+            chars = req.text.len(),
+            "sending host-direct translation request"
+        );
+
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&api_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| ProxyError::TranslatorHttp(e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(240).collect();
+            return Err(ProxyError::TranslatorHttp(format!(
+                "HTTP {status}: {snippet}"
+            )));
+        }
+
+        let parsed: ChatCompletionResp = resp
+            .json()
+            .await
+            .map_err(|e| ProxyError::TranslatorInvalidResponse(e.to_string()))?;
+
+        let content = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .ok_or_else(|| ProxyError::TranslatorInvalidResponse("empty choices".into()))?;
+
+        Ok(content)
+    }
+
+    fn cache_namespace(&self) -> String {
+        self.config.cache_namespace()
+    }
+}

@@ -1,0 +1,354 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use claudaddy_core::{ProfileCache, TranslationDirection, TranslationMode};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::protect::MaskedText;
+use crate::translator::{TranslationRequest, Translator};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineMetricsSnapshot {
+    pub requests_total: u64,
+    pub messages_requests: u64,
+    pub streaming_responses: u64,
+    pub api_key_requests: u64,
+    pub oauth_requests: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub translator_calls: u64,
+    pub translator_fallbacks: u64,
+    pub roundtrip_restores: u64,
+}
+
+#[derive(Debug, Default)]
+pub struct EngineMetrics {
+    pub requests_total: AtomicU64,
+    pub messages_requests: AtomicU64,
+    pub streaming_responses: AtomicU64,
+    pub api_key_requests: AtomicU64,
+    pub oauth_requests: AtomicU64,
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub translator_calls: AtomicU64,
+    pub translator_fallbacks: AtomicU64,
+    pub roundtrip_restores: AtomicU64,
+}
+
+impl EngineMetrics {
+    pub fn snapshot(&self) -> EngineMetricsSnapshot {
+        EngineMetricsSnapshot {
+            requests_total: self.requests_total.load(Ordering::Relaxed),
+            messages_requests: self.messages_requests.load(Ordering::Relaxed),
+            streaming_responses: self.streaming_responses.load(Ordering::Relaxed),
+            api_key_requests: self.api_key_requests.load(Ordering::Relaxed),
+            oauth_requests: self.oauth_requests.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            cache_misses: self.cache_misses.load(Ordering::Relaxed),
+            translator_calls: self.translator_calls.load(Ordering::Relaxed),
+            translator_fallbacks: self.translator_fallbacks.load(Ordering::Relaxed),
+            roundtrip_restores: self.roundtrip_restores.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Coordinates span protection, per-profile SQLite caching, translation provider calls,
+/// graceful fallbacks, and lossless assistant round-trip restoration.
+#[derive(Clone)]
+pub struct TranslationEngine {
+    translator: Arc<dyn Translator>,
+    cache: ProfileCache,
+    upstream_lang: String,
+    target_lang: String,
+    metrics: Arc<EngineMetrics>,
+}
+
+impl TranslationEngine {
+    pub fn new(
+        translator: Arc<dyn Translator>,
+        cache: ProfileCache,
+        target_lang: impl Into<String>,
+        upstream_lang: String,
+    ) -> Self {
+        Self {
+            translator,
+            cache,
+            upstream_lang,
+            target_lang: target_lang.into(),
+            metrics: Arc::new(EngineMetrics::default()),
+        }
+    }
+
+    pub fn cache(&self) -> &ProfileCache {
+        &self.cache
+    }
+
+    pub fn target_lang(&self) -> &str {
+        &self.target_lang
+    }
+
+    pub fn metrics(&self) -> &Arc<EngineMetrics> {
+        &self.metrics
+    }
+
+    /// Upstream: translate user natural language into `upstream_lang` while protecting code,
+    /// Claude Code XML tags, paths, URLs, `@file`, commands, and flags.
+    pub async fn translate_user_to_english(&self, raw: &str) -> crate::error::ProxyResult<String> {
+        if raw.trim().is_empty() {
+            return Ok(raw.to_string());
+        }
+        let masked = MaskedText::mask(raw);
+        if !masked.needs_user_to_upstream(&self.upstream_lang) {
+            return Ok(raw.to_string());
+        }
+
+        let ns = self.translator.cache_namespace();
+        if let Ok(Some(cached_masked)) = self.cache.get_translation(
+            TranslationDirection::UserToEnglish,
+            &self.upstream_lang,
+            &ns,
+            &masked.masked,
+        ) && !cached_masked.trim().is_empty()
+            && let Ok(restored) = masked.restore(&cached_masked)
+        {
+            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(restored);
+        }
+
+        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .translator_calls
+            .fetch_add(1, Ordering::Relaxed);
+
+        let req = TranslationRequest {
+            text: masked.masked.clone(),
+            direction: TranslationDirection::UserToEnglish,
+            target_lang: self.upstream_lang.clone(),
+        };
+
+        let translated = self.translator.translate(&req).await?;
+        if translated.trim().is_empty() {
+            return Err(crate::error::ProxyError::TranslatorInvalidResponse(
+                "empty translation".into(),
+            ));
+        }
+        let restored = masked.restore(&translated)?;
+        let _ = self.cache.put_translation(
+            TranslationDirection::UserToEnglish,
+            &self.upstream_lang,
+            &ns,
+            &masked.masked,
+            &translated,
+        );
+        Ok(restored)
+    }
+
+    /// Downstream: translate a prose segment (guaranteed outside fenced code blocks)
+    /// into `target_lang`, preserving leading/trailing whitespace and Markdown list/heading prefixes.
+    pub async fn translate_prose_to_target(&self, raw: &str) -> String {
+        if raw.trim().is_empty() {
+            return raw.to_string();
+        }
+
+        let (lead_ws, md_prefix, core, trail_ws) = split_markdown_line_framing(raw);
+        if core.trim().is_empty() {
+            return raw.to_string();
+        }
+
+        let masked = MaskedText::mask_prose(core);
+        if !masked.needs_english_to_target(&self.target_lang) {
+            return raw.to_string();
+        }
+
+        let ns = self.translator.cache_namespace();
+        if let Ok(Some(cached_masked)) = self.cache.get_translation(
+            TranslationDirection::EnglishToTarget,
+            &self.target_lang,
+            &ns,
+            &masked.masked,
+        ) && let Ok(restored) = masked.restore(&cached_masked)
+        {
+            self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return format!("{lead_ws}{md_prefix}{restored}{trail_ws}");
+        }
+
+        self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .translator_calls
+            .fetch_add(1, Ordering::Relaxed);
+
+        let req = TranslationRequest {
+            text: masked.masked.clone(),
+            direction: TranslationDirection::EnglishToTarget,
+            target_lang: self.target_lang.clone(),
+        };
+
+        match self.translator.translate(&req).await {
+            Ok(translated_masked) => {
+                let cleaned = translated_masked.trim();
+                match masked.restore(cleaned) {
+                    Ok(restored) => {
+                        let _ = self.cache.put_translation(
+                            TranslationDirection::EnglishToTarget,
+                            &self.target_lang,
+                            &ns,
+                            &masked.masked,
+                            cleaned,
+                        );
+                        format!("{lead_ws}{md_prefix}{restored}{trail_ws}")
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "downstream placeholder integrity failed; falling back to original");
+                        self.metrics
+                            .translator_fallbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                        raw.to_string()
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "downstream translation failed; falling back to original");
+                self.metrics
+                    .translator_fallbacks
+                    .fetch_add(1, Ordering::Relaxed);
+                raw.to_string()
+            }
+        }
+    }
+
+    /// Format a prose segment according to the live `TranslationMode`.
+    pub async fn render_prose_for_mode(&self, original: &str, mode: TranslationMode) -> String {
+        match mode {
+            TranslationMode::Off => original.to_string(),
+            TranslationMode::ZhOnly => self.translate_prose_to_target(original).await,
+            TranslationMode::Bilingual => {
+                let translated = self.translate_prose_to_target(original).await;
+                format_bilingual_segment(original, &translated)
+            }
+        }
+    }
+
+    pub fn record_assistant_roundtrip(&self, emitted_text: &str, original_english: &str) {
+        if emitted_text.trim() != original_english.trim() {
+            let _ = self
+                .cache
+                .put_assistant_roundtrip(emitted_text, original_english);
+        }
+    }
+
+    pub fn restore_assistant_roundtrip(&self, emitted_text: &str) -> Option<String> {
+        match self.cache.get_assistant_roundtrip(emitted_text) {
+            Ok(Some(orig)) => {
+                self.metrics
+                    .roundtrip_restores
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(orig)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Format original English prose together with its target translation for terminal Markdown TUI.
+pub fn format_bilingual_segment(original: &str, translated: &str) -> String {
+    if original.trim().is_empty() || translated.trim().is_empty() {
+        return original.to_string();
+    }
+    if original.trim() == translated.trim() {
+        return original.to_string();
+    }
+
+    let orig_no_nl = original.trim_end_matches(&['\r', '\n'][..]);
+    let trail_nl = &original[orig_no_nl.len()..];
+    let indent: String = orig_no_nl
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect();
+    let trans_clean = translated.trim();
+
+    if trail_nl.is_empty() {
+        format!("{orig_no_nl}\n{indent}> {trans_clean}\n")
+    } else {
+        format!("{orig_no_nl}\n{indent}> {trans_clean}{trail_nl}")
+    }
+}
+
+/// Splits a prose chunk into `(leading_ws, markdown_prefix, core_text, trailing_ws)`
+/// so Markdown headings (`## `), bullet lists (`- `, `* `), numbered lists (`1. `),
+/// blockquotes (`> `), indentation, and trailing newlines survive translation cleanly.
+fn split_markdown_line_framing(s: &str) -> (&str, &str, &str, &str) {
+    let lead_len = s
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .count();
+    let lead_ws = &s[..lead_len];
+    let rest = &s[lead_len..];
+
+    let trimmed_end = rest.trim_end_matches(&[' ', '\t', '\r', '\n'][..]);
+    let trail_ws = &rest[trimmed_end.len()..];
+
+    // Only extract single-line markdown framing prefix if `trimmed_end` does not contain internal newlines
+    // (or applies to the start of the line).
+    let md_prefix_len = detect_markdown_prefix_len(trimmed_end);
+    let md_prefix = &trimmed_end[..md_prefix_len];
+    let core = &trimmed_end[md_prefix_len..];
+
+    (lead_ws, md_prefix, core, trail_ws)
+}
+
+fn detect_markdown_prefix_len(s: &str) -> usize {
+    let bytes = s.as_bytes();
+    // Headings: `### `
+    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && bytes.get(hashes) == Some(&b' ') {
+        return hashes + 1;
+    }
+    // Task list: `- [ ] ` / `- [x] `
+    for pat in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] "] {
+        if s.starts_with(pat) {
+            return pat.len();
+        }
+    }
+    // Bullet / quote: `- `, `* `, `+ `, `> `
+    if bytes.len() >= 2 && matches!(bytes[0], b'-' | b'*' | b'+' | b'>') && bytes[1] == b' ' {
+        return 2;
+    }
+    // Numbered list: `12. ` or `12) `
+    let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=4).contains(&digits)
+        && bytes.len() > digits + 1
+        && matches!(bytes[digits], b'.' | b')')
+        && bytes[digits + 1] == b' '
+    {
+        return digits + 2;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_markdown_list_and_heading_framing() {
+        assert_eq!(
+            split_markdown_line_framing("  - Hello world.\n"),
+            ("  ", "- ", "Hello world.", "\n")
+        );
+        assert_eq!(
+            split_markdown_line_framing("### Summary\n"),
+            ("", "### ", "Summary", "\n")
+        );
+        assert_eq!(
+            split_markdown_line_framing("12. Check `Cargo.toml`.\n"),
+            ("", "12. ", "Check `Cargo.toml`.", "\n")
+        );
+    }
+
+    #[test]
+    fn formats_bilingual_cleanly() {
+        let out = format_bilingual_segment("  I fixed the bug.\n", "  我修复了这个错误。\n");
+        assert_eq!(out, "  I fixed the bug.\n  > 我修复了这个错误。\n");
+    }
+}

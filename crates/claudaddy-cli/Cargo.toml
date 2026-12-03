@@ -1,0 +1,22 @@
+[package]
+name = "claudaddy-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "claudaddy"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+claudaddy-core.workspace = true
+claudaddy-gateway.workspace = true
+claudaddy-proxy.workspace = true
+claudaddy-vm.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

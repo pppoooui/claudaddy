@@ -1,0 +1,33 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# macOS & OS files
+.DS_Store
+.AppleDouble
+.LSOverride
+*.textClipping
+
+# Local development & runtime data
+.claudaddy-dev/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.img
+*.raw
+*.qcow2
+
+# Secrets / local env
+.env
+.env.local
+
+# Node / Tauri / Swift sidecar builds
+node_modules/
+dist/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/binaries/*-apple-darwin
+apps/desktop/src-tauri/binaries/*.exe
+platform/macos-vz-helper/.build/
+*.dmg
+*.dmg.sha256
