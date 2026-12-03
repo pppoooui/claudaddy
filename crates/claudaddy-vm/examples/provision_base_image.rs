@@ -362,7 +362,12 @@ if [ -f /etc/default/grub ]; then
   update-grub || true
 fi
 
-echo ">>> [6/6] Starting claudaddy-guest.service (Chromium CDP + bridge) & printing installed versions..."
+echo ">>> [6/6] Hardening /etc/fstab (removing inline discard), disabling noisy cloud timers, & starting claudaddy-guest.service..."
+if [ -f /etc/fstab ]; then
+  sed -i -E 's/rw,discard,errors=remount-ro(,x-systemd\.growfs)?/rw,noatime,nodiratime,commit=30,errors=remount-ro/g' /etc/fstab
+  sed -i -E 's/(vfat[[:space:]]+)defaults/\1ro,nofail/g' /etc/fstab
+fi
+systemctl disable --now fstrim.timer e2scrub_all.timer apt-daily.timer apt-daily-upgrade.timer man-db.timer 2>/dev/null || true
 rm -f /etc/systemd/system/claudaddy-firstboot.service \
       /etc/systemd/system/multi-user.target.wants/claudaddy-firstboot.service
 systemctl daemon-reload
@@ -427,15 +432,16 @@ echo "=== CLAUDADDY_PROVISION_COMPLETE ==="
             println!("[Provisioner] LIVE HOST->GUEST CDP PROBE: {cdp:#?}");
             assert!(cdp.available, "Expected VM Chromium CDP to be reachable from macOS host!");
 
-            // Clean ephemeral Chromium profile & power off cleanly
+            // Clean ephemeral Chromium profile & wait for clean guest poweroff (clean ext4 unmount!)
             let _ = stdin
                 .write_all(b"\npkill -f chromium || true; rm -rf /var/lib/claudaddy/chromium-profile/* /root/.claude.json; sync && poweroff\n")
                 .await;
             let _ = stdin.flush().await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            if let Some(pid) = child.id() {
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            if tokio::time::timeout(Duration::from_secs(15), child.wait()).await.is_err() {
+                if let Some(pid) = child.id() {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                    }
                 }
             }
             break;

@@ -10,8 +10,11 @@
     margin: 0;
     padding: 0;
     overflow: hidden;
+    background-color: #f9f8f6;
+    color: #1f1e1d;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
       "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
 }
 
@@ -23,7 +26,7 @@
   -webkit-app-region: no-drag;
 }
 
-/* Crisp macOS-style thin dark scrollbars */
+/* Subtle macOS-style scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -34,19 +37,19 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.14);
+  background: rgba(31, 30, 29, 0.14);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.26);
+  background: rgba(31, 30, 29, 0.28);
 }
 
 .xterm {
-  padding: 10px 14px;
+  padding: 14px 20px;
   height: 100%;
 }
 
 .xterm-viewport {
-  background-color: #090b10 !important;
+  background-color: transparent !important;
 }

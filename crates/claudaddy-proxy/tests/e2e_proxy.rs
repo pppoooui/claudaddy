@@ -773,12 +773,14 @@ async fn e2e_multi_profile_isolation_non_streaming_errors_and_kill_switch() {
     let mut pa = store
         .create_profile("alpha", Some("Alpha"), Some(0))
         .unwrap();
+    pa.proxy_port = 0;
     pa.upstream_base_url = anthropic_url.clone();
     pa.translation.base_url = deepseek_url.clone();
     pa.translation.api_key = Some("sk-ds-a".into());
     store.save_profile(&mut pa).unwrap();
 
     let mut pb = store.create_profile("beta", Some("Beta"), Some(0)).unwrap();
+    pb.proxy_port = 0;
     pb.upstream_base_url = anthropic_url.clone();
     pb.translation.base_url = deepseek_url.clone();
     pb.translation.api_key = Some("sk-ds-b".into());
@@ -873,6 +875,7 @@ async fn e2e_multi_profile_isolation_non_streaming_errors_and_kill_switch() {
     let mut pc = store
         .create_profile("fallback", Some("Fallback"), Some(0))
         .unwrap();
+    pc.proxy_port = 0;
     pc.upstream_base_url = anthropic_url.clone();
     pc.translation.base_url = deepseek_url.clone();
     pc.translation.api_key = Some("sk-ds-c".into());
@@ -910,6 +913,7 @@ async fn e2e_multi_profile_isolation_non_streaming_errors_and_kill_switch() {
     let mut ks = store
         .create_profile("killswitch", Some("KS"), Some(0))
         .unwrap();
+    ks.proxy_port = 0;
     ks.upstream_base_url = anthropic_url.clone();
     ks.static_proxy.enabled = true;
     ks.static_proxy.raw_spec = None;

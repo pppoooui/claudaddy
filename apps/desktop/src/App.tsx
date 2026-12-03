@@ -1,27 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   Activity,
+  ArrowUpCircle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Code2,
   Cpu,
   Download,
+  ExternalLink,
   Fingerprint,
   FolderOpen,
   Globe,
   Hammer,
   KeyRound,
   Languages,
+  Moon,
+  PanelLeft,
   Plus,
   RefreshCw,
   Save,
-  Shield,
-  ShieldAlert,
+  Settings,
   ShieldCheck,
+  Square,
+  Sun,
+  Terminal as TerminalIcon,
   Trash2,
   X,
 } from "lucide-react";
-import { TerminalPane } from "./components/TerminalPane";
+import { TerminalPane, type TerminalTarget } from "./components/TerminalPane";
 import { VmBrowserModal } from "./components/VmBrowserModal";
 import type {
   BaseImageStatus,
@@ -36,12 +46,12 @@ import type {
   TranslationProviderKind,
 } from "./types";
 
-type DockTab = "proxy" | "translate" | "dirs" | "vm";
+type SettingsTab = "translate" | "proxy" | "fingerprint" | "vm";
 
 const MODE_LABELS: Record<TranslationMode, string> = {
   zh_only: "纯中文",
-  bilingual: "双语对照",
-  off: "关闭",
+  bilingual: "双语",
+  off: "原文",
 };
 
 const UTC_PLUS_EIGHT_TZS = new Set([
@@ -79,7 +89,6 @@ interface RegionPreset {
   timezone: string;
   locale: string;
   acceptLanguage: string;
-  upstreamLang: string;
 }
 
 const REGION_PRESETS: RegionPreset[] = [
@@ -90,7 +99,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "America/New_York",
     locale: "en_US.UTF-8",
     acceptLanguage: "en-US,en;q=0.9",
-    upstreamLang: "English",
   },
   {
     id: "us-west",
@@ -99,7 +107,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "America/Los_Angeles",
     locale: "en_US.UTF-8",
     acceptLanguage: "en-US,en;q=0.9",
-    upstreamLang: "English",
   },
   {
     id: "jp",
@@ -108,7 +115,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "Asia/Tokyo",
     locale: "ja_JP.UTF-8",
     acceptLanguage: "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7",
-    upstreamLang: "Japanese",
   },
   {
     id: "kr",
@@ -117,7 +123,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "Asia/Seoul",
     locale: "ko_KR.UTF-8",
     acceptLanguage: "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-    upstreamLang: "Korean",
   },
   {
     id: "gb",
@@ -126,7 +131,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "Europe/London",
     locale: "en_GB.UTF-8",
     acceptLanguage: "en-GB,en;q=0.9",
-    upstreamLang: "English",
   },
   {
     id: "de",
@@ -135,7 +139,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "Europe/Berlin",
     locale: "de_DE.UTF-8",
     acceptLanguage: "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
-    upstreamLang: "English",
   },
   {
     id: "sg",
@@ -144,7 +147,6 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "Asia/Singapore",
     locale: "en_SG.UTF-8",
     acceptLanguage: "en-SG,en;q=0.9",
-    upstreamLang: "English",
   },
   {
     id: "hk",
@@ -153,15 +155,14 @@ const REGION_PRESETS: RegionPreset[] = [
     timezone: "Asia/Hong_Kong",
     locale: "zh_TW.UTF-8",
     acceptLanguage: "zh-HK,zh-TW;q=0.9,en-US;q=0.8,en;q=0.7",
-    upstreamLang: "English",
   },
 ];
 
 const VIEWPORT_PRESETS: Array<{ label: string; w: number; h: number }> = [
-  { label: "1440×900 (默认笔记本)", w: 1440, h: 900 },
-  { label: "1512×982 (MacBook Pro 14)", w: 1512, h: 982 },
-  { label: "1920×1080 (Full HD)", w: 1920, h: 1080 },
-  { label: "1366×768 (标准便携屏)", w: 1366, h: 768 },
+  { label: "1440×900", w: 1440, h: 900 },
+  { label: "1512×982", w: 1512, h: 982 },
+  { label: "1920×1080", w: 1920, h: 1080 },
+  { label: "1366×768", w: 1366, h: 768 },
 ];
 
 interface PendingUtc8Target {
@@ -177,9 +178,28 @@ export default function App() {
   const [boot, setBoot] = useState<BootstrapState | null>(null);
   const [activeId, setActiveId] = useState<string>("");
   const [runtime, setRuntime] = useState<ProfileRuntimeStatus | null>(null);
-  const [activeTab, setActiveTab] = useState<DockTab>("vm");
-  const [dockCollapsed, setDockCollapsed] = useState(true);
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
+
+  // Clean Claude Desktop layout state
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [terminalTarget, setTerminalTarget] = useState<TerminalTarget>("vm");
+  const [lightTerminal, setLightTerminal] = useState(true);
+  const [launchNonce, setLaunchNonce] = useState(0);
+  const [commandSignal, setCommandSignal] = useState<{
+    id: number;
+    cmd: string;
+  } | null>(null);
+
+  // Modals & Popovers
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("translate");
+  const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showVmBrowser, setShowVmBrowser] = useState(false);
+  const [showAdvancedFp, setShowAdvancedFp] = useState(false);
+  const [showAdvancedVmTools, setShowAdvancedVmTools] = useState(false);
+
+  const profileMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Form state — Static Proxy
   const [proxyEnabled, setProxyEnabled] = useState(false);
@@ -191,16 +211,20 @@ export default function App() {
   // Form state — Translation
   const [transProvider, setTransProvider] =
     useState<TranslationProviderKind>("deepseek");
-  const [transBaseUrl, setTransBaseUrl] = useState("https://api.deepseek.com/v1");
+  const [transBaseUrl, setTransBaseUrl] = useState(
+    "https://api.deepseek.com/v1",
+  );
   const [transModel, setTransModel] = useState("deepseek-chat");
   const [upstreamLang, setUpstreamLang] = useState("English");
   const [transLang, setTransLang] = useState("zh-CN");
   const [transKeyInput, setTransKeyInput] = useState("");
 
-  // Form state — VM, Device Fingerprint & Image & Bridge
+  // Form state — VM & Device Fingerprint
   const [vmCpus, setVmCpus] = useState(4);
   const [utcEightConfirmed, setUtcEightConfirmed] = useState(false);
-  const [pendingUtc8, setPendingUtc8] = useState<PendingUtc8Target | null>(null);
+  const [pendingUtc8, setPendingUtc8] = useState<PendingUtc8Target | null>(
+    null,
+  );
   const [tzStep, setTzStep] = useState(0);
   const [vmMemoryMb, setVmMemoryMb] = useState(4096);
   const [appleBridgeEnabled, setAppleBridgeEnabled] = useState(false);
@@ -222,9 +246,7 @@ export default function App() {
   const [bridgeTestOutput, setBridgeTestOutput] =
     useState<BridgeExecOutput | null>(null);
 
-  // Create Profile modal & Interactive VM Browser modal
-  const [showCreateModal, setShowCreateModal] = useState(false);
-  const [showVmBrowser, setShowVmBrowser] = useState(false);
+  // New Profile form
   const [newProfileId, setNewProfileId] = useState("");
   const [newProfileName, setNewProfileName] = useState("");
   const [newProfileProxy, setNewProfileProxy] = useState("");
@@ -241,9 +263,24 @@ export default function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 4200);
+    const t = setTimeout(() => setToast(null), 3800);
     return () => clearTimeout(t);
   }, [toast]);
+
+  // Close profile menu on outside click
+  useEffect(() => {
+    if (!showProfileMenu) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (
+        profileMenuRef.current &&
+        !profileMenuRef.current.contains(e.target as Node)
+      ) {
+        setShowProfileMenu(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [showProfileMenu]);
 
   const activeProfile: ProfileView | null = useMemo(() => {
     if (!boot) return null;
@@ -283,7 +320,7 @@ export default function App() {
     loadBootstrap();
   }, [loadBootstrap]);
 
-  // Sync forms when active profile changes
+  // Sync form states when active profile changes
   useEffect(() => {
     if (!activeProfile) return;
     setProxyEnabled(activeProfile.static_proxy_enabled);
@@ -390,6 +427,7 @@ export default function App() {
 
   const handleSelectProfile = async (pid: string) => {
     setActiveId(pid);
+    setShowProfileMenu(false);
     try {
       await invoke("set_active_profile", { profileId: pid });
       await loadBootstrap();
@@ -424,7 +462,7 @@ export default function App() {
       setNewProfileKey("");
       await loadBootstrap();
       setActiveId(created.id);
-      notify(`已创建隔离 Profile「${created.name}」(${created.local_base_url})`);
+      notify(`已创建隔离 Profile「${created.name}」`);
     } catch (err) {
       notify(`创建失败: ${String(err)}`, true);
     }
@@ -437,7 +475,8 @@ export default function App() {
     }
     try {
       await invoke("delete_profile", { profileId: pid });
-      notify(`已删除 Profile「${pid}」及其隔离缓存`);
+      setShowProfileMenu(false);
+      notify(`已删除 Profile「${pid}」`);
       await loadBootstrap();
     } catch (err) {
       notify(`删除失败: ${String(err)}`, true);
@@ -453,7 +492,7 @@ export default function App() {
       });
       updateProfileInState({ ...activeProfile, translation_mode: mode });
       refreshRuntime(activeProfile.id);
-      notify(`已实时切换翻译模式：${MODE_LABELS[mode]}（无需重启终端）`);
+      notify(`已实时切换为：${MODE_LABELS[mode]}`);
     } catch (err) {
       notify(`切换模式失败: ${String(err)}`, true);
     }
@@ -476,7 +515,7 @@ export default function App() {
       });
       updateProfileInState(updated);
       setTransKeyInput("");
-      notify("翻译配置已保存（API Key 已加密存入 macOS Keychain）");
+      notify("翻译配置已保存并热生效");
     } catch (err) {
       notify(`保存失败: ${String(err)}`, true);
     }
@@ -495,7 +534,7 @@ export default function App() {
       });
       updateProfileInState(updated);
       setProxySpecInput("");
-      notify("静态住宅代理与 Kill Switch 已更新并热重载");
+      notify("静态住宅代理配置已保存并热生效");
     } catch (err) {
       notify(`代理格式或保存失败: ${String(err)}`, true);
     }
@@ -512,7 +551,7 @@ export default function App() {
       await loadBootstrap();
       if (res.ok) {
         notify(
-          `测速通过：${res.exit_ip ?? "-"} (${res.country ?? "-"} / ${res.timezone ?? "-"}) · ${res.latency_ms}ms`,
+          `测速通过：${res.exit_ip ?? "-"} (${res.country ?? "-"}) · ${res.latency_ms}ms`,
         );
       } else {
         notify(`自检未通过: ${res.error ?? "代理不可达"}`, true);
@@ -539,7 +578,7 @@ export default function App() {
         });
         updateProfileInState(updated);
         setSelectedDir(picked);
-        notify(`已授权目录: ${picked}`);
+        notify(`已添加目录: ${picked.split("/").filter(Boolean).pop() ?? picked}`);
       }
     } catch (err) {
       notify(`添加目录失败: ${String(err)}`, true);
@@ -581,7 +620,6 @@ export default function App() {
     setFpLocale(preset.locale);
     setFpAcceptLang(preset.acceptLanguage);
     setUtcEightConfirmed(isUtcPlusEightTimezone(preset.timezone));
-    notify(`已填充「${preset.label}」指纹参数，点击下方「保存 VM 与设备指纹」生效`);
   };
 
   const handleApplyProbeRegion = async () => {
@@ -589,7 +627,7 @@ export default function App() {
     const tz = probeResult?.timezone ?? activeProfile.last_timezone;
     const cc = probeResult?.country_code ?? activeProfile.last_country_code;
     if (!tz && !cc) {
-      notify("请先执行一次出口测速获取地区信息", true);
+      notify("请先执行一次出口测速", true);
       return;
     }
     if (tz && isUtcPlusEightTimezone(tz) && !utcEightConfirmed) {
@@ -614,11 +652,9 @@ export default function App() {
       });
       updateProfileInState(updated);
       refreshRuntime(activeProfile.id);
-      notify(
-        `已按出口地区对齐指纹：${updated.fingerprint.timezone} / ${updated.fingerprint.locale}${syncUpstreamOnRegion ? `（上行语言：${updated.upstream_lang}）` : ""}`,
-      );
+      notify(`已按出口地区对齐指纹：${updated.fingerprint.timezone}`);
     } catch (err) {
-      notify(`套用出口指纹失败: ${String(err)}`, true);
+      notify(`套用失败: ${String(err)}`, true);
     }
   };
 
@@ -646,7 +682,7 @@ export default function App() {
         });
         updateProfileInState(updated);
         refreshRuntime(activeProfile.id);
-        notify(`已二次确认并套用 UTC+8 地区指纹（${updated.fingerprint.timezone}）`);
+        notify(`已二次确认并套用 UTC+8 指纹（${updated.fingerprint.timezone}）`);
       } catch (err) {
         notify(`套用失败: ${String(err)}`, true);
       }
@@ -656,7 +692,7 @@ export default function App() {
     setFpTimezone(target.timezone);
     if (target.locale) setFpLocale(target.locale);
     if (target.acceptLanguage) setFpAcceptLang(target.acceptLanguage);
-    notify(`已二次确认 UTC+8 时区（${target.timezone}），点击「保存 VM 与设备指纹」写入配置`);
+    notify(`已二次确认 UTC+8（${target.timezone}），点击保存生效`);
   };
 
   const handleRegenerateHardwareIds = async () => {
@@ -667,9 +703,9 @@ export default function App() {
         { profileId: activeProfile.id },
       );
       updateProfileInState(updated);
-      notify("已重新生成独立主机名、随机单播 MAC 与 machine_id（重启隔离 VM 生效）");
+      notify("已重新生成独立主机名、MAC 与 machine_id");
     } catch (err) {
-      notify(`重新生成硬件指纹失败: ${String(err)}`, true);
+      notify(`重置失败: ${String(err)}`, true);
     }
   };
 
@@ -685,7 +721,7 @@ export default function App() {
         applyDirectly: false,
       });
       setTzStep(1);
-      notify("切换到 UTC+8 时区前，请先点击下方确认按钮完成两次确认", true);
+      notify("切换到 UTC+8 时区前请先完成两次确认", true);
       return;
     }
 
@@ -715,9 +751,9 @@ export default function App() {
       });
       updateProfileInState(updated);
       refreshRuntime(activeProfile.id);
-      notify("VM 与设备指纹参数已保存（重启隔离 VM 后生效，内置浏览器重连即生效）");
+      notify("设置已保存（重启隔离 VM 后生效）");
     } catch (err) {
-      notify(`保存 VM 与指纹设置失败: ${String(err)}`, true);
+      notify(`保存失败: ${String(err)}`, true);
     }
   };
 
@@ -726,9 +762,9 @@ export default function App() {
     try {
       await invoke("start_profile_vm", { profileId: activeProfile.id });
       refreshRuntime(activeProfile.id);
-      notify(`Profile「${activeProfile.name}」原生隔离虚拟机已启动`);
     } catch (err) {
       notify(`启动 VM 失败: ${String(err)}`, true);
+      throw err;
     }
   };
 
@@ -737,7 +773,7 @@ export default function App() {
     try {
       await invoke("stop_profile_vm", { profileId: activeProfile.id });
       refreshRuntime(activeProfile.id);
-      notify("隔离虚拟机已安全关闭");
+      notify("隔离虚拟机已关闭");
     } catch (err) {
       notify(String(err), true);
     }
@@ -751,12 +787,21 @@ export default function App() {
         manifestUrl: manifestUrl.trim() || null,
       });
       setBoot((b) => (b ? { ...b, base_image: status } : b));
-      notify("Debian arm64 基础镜像下载并通过完整性校验");
+      notify("Debian arm64 基础镜像已就绪");
+      return status;
     } catch (err) {
       notify(`镜像拉取失败: ${String(err)}`, true);
+      throw err;
     } finally {
       setDownloadingImage(false);
     }
+  };
+
+  const handleOneClickSetupAndStart = async () => {
+    if (!boot?.base_image.ready) {
+      await handleDownloadBaseImage();
+    }
+    await handleStartVm();
   };
 
   const handleTestAppleBridge = async () => {
@@ -766,416 +811,795 @@ export default function App() {
         profileId: activeProfile.id,
       });
       setBridgeTestOutput(out);
-      notify("Apple 白名单桥接验证成功（swift --version 已返回）");
+      notify("Apple 白名单桥接验证成功");
     } catch (err) {
       notify(`Apple 桥接测试失败: ${String(err)}`, true);
     }
   };
 
-  const handleOpenVmBrowser = () => {
-    setShowVmBrowser(true);
+  const handleOpenSystemTerminal = async () => {
+    if (!activeProfile) return;
+    try {
+      await invoke("open_in_system_terminal", {
+        profileId: activeProfile.id,
+        cwd: selectedDir,
+      });
+      notify("已在 macOS 系统终端打开并注入代理地址");
+    } catch (err) {
+      notify(`打开系统终端失败: ${String(err)}`, true);
+    }
   };
 
   if (!boot || !activeProfile) {
     return (
-      <div className="h-full w-full flex items-center justify-center bg-[#0b0d12] text-zinc-400 text-sm">
-        正在初始化 ClauDaddy 核心引擎...
+      <div className="h-full w-full flex items-center justify-center bg-[#F9F8F6] text-[#8E8A82] text-sm">
+        正在初始化 ClauDaddy…
       </div>
     );
   }
 
+  const vmRunning = runtime?.vm.state === "running";
+  const activeDirLabel = selectedDir
+    ? selectedDir.split("/").filter(Boolean).pop() ?? selectedDir
+    : "新建工作会话";
+  const profileInitial = (
+    activeProfile.name.trim()[0] ||
+    activeProfile.id[0] ||
+    "C"
+  ).toUpperCase();
+
   return (
-    <div className="h-full w-full flex flex-col bg-[#0b0d12] text-[#e6e9f0] select-none">
-      {/* macOS Overlay Titlebar */}
-      <header className="titlebar-drag h-11 shrink-0 flex items-center justify-between pl-20 pr-4 bg-[#10131b] border-b border-white/[0.07]">
-        <div className="flex items-center gap-3 min-w-0">
-          <span className="text-sm font-semibold tracking-tight text-white">
-            ClauDaddy
-          </span>
-          <span className="text-[11px] font-mono text-zinc-500">
-            v{boot.app_version} · {boot.host_os}/{boot.host_arch}
-          </span>
-          <span className="h-3.5 w-px bg-white/10" />
-          <span className="text-xs text-zinc-300 truncate">
-            {activeProfile.name}
-          </span>
-          <span
-            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
-              activeProfile.static_proxy_enabled
-                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
-                : "bg-amber-500/15 text-amber-300 border border-amber-500/25"
-            }`}
-          >
-            {activeProfile.static_proxy_enabled ? (
-              <>
-                <ShieldCheck className="w-3 h-3" />
-                静态 IP {activeProfile.kill_switch ? "+ Kill Switch" : ""}
-              </>
-            ) : (
-              <>
-                <ShieldAlert className="w-3 h-3" />
-                本机直连（未设静态 IP）
-              </>
-            )}
-          </span>
-        </div>
-
-        <button aria-expanded={!dockCollapsed} aria-controls="workspace-settings"
-          className="titlebar-no-drag rounded-md bg-white/10 px-3 py-1 text-xs"
-          onClick={() => setDockCollapsed(value => !value)}>
-          {dockCollapsed ? "设置" : "返回终端"}
-        </button>
-      </header>
-
-      {/* Main Layout: Sidebar + Right Workspace */}
-      <div className="flex-1 min-h-0 flex">
-        {/* Left Sidebar — Multi-Profile Isolation */}
-        {!dockCollapsed && <aside className="w-56 shrink-0 flex flex-col bg-[#0e1118] border-r border-white/[0.07]">
-          <div className="flex items-center justify-between px-3 py-2.5 border-b border-white/[0.06]">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              隔离 Profiles
-            </span>
+    <div className="h-full w-full flex bg-[#F9F8F6] text-[#1F1E1D] select-none overflow-hidden">
+      {/* Left Sidebar — Clean Claude Desktop Light Style */}
+      {sidebarOpen && (
+        <aside className="w-[252px] shrink-0 flex flex-col bg-[#F5F4F0] border-r border-[#E6E4DD]">
+          {/* macOS Traffic-Light Safe Header */}
+          <div className="h-11 pl-[76px] pr-2.5 flex items-center justify-between titlebar-drag shrink-0">
             <button
-              onClick={() => setShowCreateModal(true)}
-              className="inline-flex items-center gap-1 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 px-2 py-0.5 text-xs font-medium transition cursor-pointer"
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              title="收起侧栏"
+              className="titlebar-no-drag p-1.5 rounded-lg text-[#6B6862] hover:bg-[#EAE8E1] hover:text-[#1F1E1D] transition cursor-pointer"
             >
-              <Plus className="w-3 h-3" />
-              新建
+              <PanelLeft className="w-4 h-4" />
+            </button>
+
+            {/* VM / Host Segmented Pill matching Claude Desktop top-right pill */}
+            <div className="titlebar-no-drag inline-flex items-center rounded-lg bg-[#EAE8E1] p-0.5">
+              <button
+                type="button"
+                onClick={() => setTerminalTarget("vm")}
+                title="隔离虚拟机终端"
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+                  terminalTarget === "vm"
+                    ? "bg-white text-[#1F1E1D] shadow-2xs"
+                    : "text-[#6B6862] hover:text-[#1F1E1D]"
+                }`}
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                VM
+              </button>
+              <button
+                type="button"
+                onClick={() => setTerminalTarget("host")}
+                title="本机终端"
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition cursor-pointer ${
+                  terminalTarget === "host"
+                    ? "bg-white text-[#1F1E1D] shadow-2xs"
+                    : "text-[#6B6862] hover:text-[#1F1E1D]"
+                }`}
+              >
+                <Code2 className="w-3.5 h-3.5" />
+                本机
+              </button>
+            </div>
+          </div>
+
+          {/* Primary Actions (Clean Claude Sidebar List) */}
+          <div className="px-2.5 pt-1.5 space-y-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setLaunchNonce((n) => n + 1)}
+              className="w-full flex items-center gap-2.5 rounded-xl bg-[#EAE8E1]/90 hover:bg-[#E2DFD6] px-3 py-2 text-[13px] font-medium text-[#1F1E1D] transition cursor-pointer"
+            >
+              <Plus className="w-4 h-4 text-[#57544F]" />
+              启动原版 Claude
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowVmBrowser(true)}
+              className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-[13px] text-[#3D3A36] hover:bg-[#EAE8E1]/70 transition cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-2.5">
+                <Globe className="w-4 h-4 text-[#6B6862]" />
+                隔离浏览器
+              </span>
+              {runtime?.chromium.available && (
+                <span
+                  className="h-2 w-2 rounded-full bg-[#1D7A4C]"
+                  title="Chromium CDP 在线"
+                />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={handlePickProjectDir}
+              className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] text-[#3D3A36] hover:bg-[#EAE8E1]/70 transition cursor-pointer"
+            >
+              <FolderOpen className="w-4 h-4 text-[#6B6862]" />
+              添加项目目录
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                setCommandSignal({ id: Date.now(), cmd: "claude update\n" })
+              }
+              className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] text-[#3D3A36] hover:bg-[#EAE8E1]/70 transition cursor-pointer"
+            >
+              <ArrowUpCircle className="w-4 h-4 text-[#6B6862]" />
+              更新 Claude Code
             </button>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2 space-y-1">
-            {boot.profiles.map((p) => {
-              const selected = p.id === activeProfile.id;
-              return (
-                <div
-                  key={p.id}
-                  onClick={() => handleSelectProfile(p.id)}
-                  className={`group flex items-center justify-between rounded-lg px-2.5 py-2 cursor-pointer transition ${
-                    selected
-                      ? "bg-indigo-500/15 border border-indigo-400/30 text-white"
-                      : "border border-transparent hover:bg-white/[0.04] text-zinc-300"
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          p.proxy_running ? "bg-emerald-400" : "bg-zinc-600"
-                        }`}
-                      />
-                      <span className="text-xs font-medium truncate">
-                        {p.name}
-                      </span>
-                    </div>
-                    <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono text-zinc-400">
-                      <span>:{p.proxy_port}</span>
-                      <span>·</span>
-                      <span>{MODE_LABELS[p.translation_mode]}</span>
-                      {p.static_proxy_enabled && (
-                        <Shield className="w-2.5 h-2.5 text-emerald-400" />
-                      )}
-                    </div>
-                  </div>
-                  {boot.profiles.length > 1 && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteProfile(p.id);
-                      }}
-                      title="删除此 Profile"
-                      className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-rose-400 transition cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          {/* Authorized Project Folders Tree */}
+          <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pt-5 pb-3">
+            <div className="px-2.5 mb-1.5 flex items-center justify-between text-[11px] font-medium text-[#8E8A82]">
+              <span>项目目录</span>
+              {activeProfile.shared_dirs.length > 0 && (
+                <span>{activeProfile.shared_dirs.length}</span>
+              )}
+            </div>
 
-          {/* Hardware & Native Engine Status Footer */}
-          <div className="p-3 border-t border-white/[0.06] bg-[#0b0e14] space-y-1.5 text-[11px]">
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-500">虚拟化引擎</span>
-              <span
-                className={
-                  boot.vz_capabilities?.supported
-                    ? "text-emerald-400 font-medium"
-                    : "text-amber-400"
-                }
-              >
-                {boot.vz_capabilities?.supported
-                  ? "Virtualization.framework"
-                  : "未检测"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-500">基础镜像</span>
-              <span
-                className={
-                  boot.base_image.ready ? "text-emerald-400" : "text-zinc-400"
-                }
-              >
-                {boot.base_image.ready
-                  ? `就绪 (${boot.base_image.installed_version ?? "local"})`
-                  : "待下载"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-zinc-500">本机 Claude</span>
-              <span className="text-zinc-300 font-mono truncate max-w-[110px]">
-                {boot.local_claude_version ?? "未安装"}
-              </span>
-            </div>
-          </div>
-        </aside>}
-
-        {/* Right Main Workspace: 4-Module Control Dock + Embedded Original Terminal */}
-        <main className="flex-1 min-w-0 flex flex-col">
-          {!dockCollapsed && (
-            <section id="workspace-settings" aria-label="设置" className="min-h-0 overflow-auto flex-1 bg-[#12151e] border-b border-white/[0.07]">
-              {/* 4 Minimal Module Tabs */}
-              <div className="flex items-center gap-1 px-4 pt-2.5 border-b border-white/[0.06]">
-                {[
-                  {
-                    id: "translate" as DockTab,
-                    label: "双向流式翻译",
-                    icon: Languages,
-                  },
-                  {
-                    id: "proxy" as DockTab,
-                    label: "静态住宅 IP & 自检",
-                    icon: ShieldCheck,
-                  },
-                  {
-                    id: "dirs" as DockTab,
-                    label: `项目目录 (${activeProfile.shared_dirs.length})`,
-                    icon: FolderOpen,
-                  },
-                  {
-                    id: "vm" as DockTab,
-                    label: "虚拟机与浏览器 MCP",
-                    icon: Cpu,
-                  },
-                ].map((tab) => {
-                  const Icon = tab.icon;
-                  const active = activeTab === tab.id;
+            {activeProfile.shared_dirs.length === 0 ? (
+              <div className="px-2.5 py-2 text-[12px] text-[#9B968E] leading-relaxed">
+                可直接将 Finder 文件夹拖入窗口授权给隔离 VM
+              </div>
+            ) : (
+              <div className="space-y-0.5">
+                {activeProfile.shared_dirs.map((dir) => {
+                  const name = dir.split("/").filter(Boolean).pop() ?? dir;
+                  const isSel = selectedDir === dir;
                   return (
-                    <button
-                      key={tab.id}
-                      onClick={() => setActiveTab(tab.id)}
-                      className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition cursor-pointer ${
-                        active
-                          ? "border-indigo-400 text-white"
-                          : "border-transparent text-zinc-400 hover:text-zinc-200"
+                    <div
+                      key={dir}
+                      onClick={() => setSelectedDir(dir)}
+                      title={dir}
+                      className={`group flex items-center justify-between rounded-xl px-2.5 py-2 text-[13px] cursor-pointer transition ${
+                        isSel
+                          ? "bg-[#EAE8E1] text-[#1F1E1D] font-medium"
+                          : "text-[#4A4742] hover:bg-[#EAE8E1]/60"
                       }`}
                     >
-                      <Icon className="w-3.5 h-3.5" />
-                      {tab.label}
-                    </button>
+                      <span className="truncate">{name}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRemoveDir(dir);
+                        }}
+                        title="移除目录授权"
+                        className="opacity-0 group-hover:opacity-100 p-0.5 text-[#8E8A82] hover:text-[#C93B2B] transition cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   );
                 })}
               </div>
+            )}
 
-              {/* Active Module Body */}
-              <div className="p-4  select-text">
-                {activeTab === "translate" && (<>         {/* Live 3-way Translation Mode Hot Switcher */}
-        <div className="titlebar-no-drag flex items-center gap-2">
-          <div className="inline-flex rounded-lg bg-[#090b10] p-0.5 border border-white/[0.08]">
-            {(["zh_only", "bilingual", "off"] as TranslationMode[]).map(
-              (mode) => (
+            {/* Quiet Running VM Indicator */}
+            {vmRunning && (
+              <div className="mt-5 mx-1 rounded-xl bg-[#ECEAE3]/70 border border-[#E3E0D7] px-3 py-2 flex items-center justify-between text-[11px]">
+                <span className="inline-flex items-center gap-1.5 text-[#3D3A36]">
+                  <span className="h-2 w-2 rounded-full bg-[#1D7A4C]" />
+                  隔离 VM 运行中
+                </span>
                 <button
-                  key={mode}
-                  onClick={() => handleHotSwitchMode(mode)}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
-                    activeProfile.translation_mode === mode
-                      ? "bg-indigo-500 text-white shadow-sm"
-                      : "text-zinc-400 hover:text-zinc-200"
-                  }`}
+                  type="button"
+                  onClick={handleStopVm}
+                  className="inline-flex items-center gap-1 text-[#8E8A82] hover:text-[#C93B2B] transition cursor-pointer"
                 >
-                  {MODE_LABELS[mode]}
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  停止
                 </button>
-              ),
+              </div>
             )}
           </div>
 
-        </div>
-                  <div className="grid grid-cols-12 gap-4 items-start">
-                    <div className="col-span-8 space-y-3">
-                      <div className="grid grid-cols-3 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            翻译引擎（宿主机直连）
-                          </label>
-                          <select
-                            value={transProvider}
-                            onChange={(e) => {
-                              const val = e.target
-                                .value as TranslationProviderKind;
-                              setTransProvider(val);
-                              if (val === "deepseek") {
-                                setTransBaseUrl("https://api.deepseek.com/v1");
-                                setTransModel("deepseek-chat");
-                              }
-                            }}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-indigo-400"
-                          >
-                            <option value="deepseek">DeepSeek（默认推荐）</option>
-                            <option value="open_ai_compatible">
-                              自定义 OpenAI 兼容
-                            </option>
-                          </select>
-                        </div>
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            Model
-                          </label>
-                          <input
-                            value={transModel}
-                            onChange={(e) => setTransModel(e.target.value)}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-indigo-400"
+          {/* Pinned Bottom Footer: Settings + 4 Status Checkmarks RIGHT ABOVE Profile Pill (Image 2) */}
+          <div
+            ref={profileMenuRef}
+            className="p-2.5 border-t border-[#E6E4DD] space-y-1.5 relative shrink-0"
+          >
+            {/* Dedicated Settings Row with 4 instant ✓ / ✕ status indicators */}
+            <div className="flex items-center justify-between gap-1 rounded-xl px-2 py-1.5 hover:bg-[#EAE8E1]/70 transition">
+              <button
+                type="button"
+                onClick={() => setShowSettingsModal(true)}
+                className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[#3D3A36] hover:text-[#1F1E1D] cursor-pointer shrink-0"
+              >
+                <Settings className="w-4 h-4 text-[#6B6862]" />
+                设置
+              </button>
+
+              <div className="flex items-center gap-1 shrink-0">
+                {[
+                  {
+                    label: "VM",
+                    ok: boot.base_image.ready && vmRunning,
+                    warnOnly: boot.base_image.ready && !vmRunning,
+                    title: vmRunning
+                      ? "隔离 VM 已运行"
+                      : boot.base_image.ready
+                        ? "底座镜像已就绪（点击启动或设置 VM）"
+                        : "未安装底座镜像",
+                    tab: "vm" as SettingsTab,
+                  },
+                  {
+                    label: "IP",
+                    ok:
+                      activeProfile.static_proxy_enabled &&
+                      Boolean(activeProfile.static_proxy_preview),
+                    warnOnly: false,
+                    title:
+                      activeProfile.static_proxy_enabled &&
+                      activeProfile.static_proxy_preview
+                        ? `静态住宅 IP 已启用 (${activeProfile.last_exit_ip ?? activeProfile.static_proxy_preview})`
+                        : "未启用静态住宅 IP",
+                    tab: "proxy" as SettingsTab,
+                  },
+                  {
+                    label: "译",
+                    ok:
+                      activeProfile.has_translator_key ||
+                      activeProfile.translation_mode === "off",
+                    warnOnly: false,
+                    title: activeProfile.has_translator_key
+                      ? "翻译 API Key 已就绪"
+                      : activeProfile.translation_mode === "off"
+                        ? "已关闭翻译（原文直通）"
+                        : "尚未配置翻译 API Key",
+                    tab: "translate" as SettingsTab,
+                  },
+                  {
+                    label: "浏",
+                    ok: Boolean(runtime?.chromium.available),
+                    warnOnly: false,
+                    title: runtime?.chromium.available
+                      ? "VM 内置浏览器 CDP 在线"
+                      : "VM 浏览器未启动",
+                    tab: "vm" as SettingsTab,
+                  },
+                ].map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    title={item.title}
+                    onClick={() => {
+                      setSettingsTab(item.tab);
+                      setShowSettingsModal(true);
+                    }}
+                    className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-medium border transition cursor-pointer ${
+                      item.ok
+                        ? "bg-[#EDF7F0] border-[#CBEAD5] text-[#1D7A4C]"
+                        : item.warnOnly
+                          ? "bg-[#FFF8EB] border-[#F2D59B] text-[#9A6700]"
+                          : "bg-[#FDF2F2] border-[#F5D0D0] text-[#B42318]"
+                    }`}
+                  >
+                    <span>{item.label}</span>
+                    {item.ok ? (
+                      <Check className="w-2.5 h-2.5 stroke-[2.8]" />
+                    ) : (
+                      <X className="w-2.5 h-2.5 stroke-[2.8]" />
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Profile Switcher Pill (matching Image 2) */}
+            <button
+              type="button"
+              onClick={() => setShowProfileMenu((v) => !v)}
+              className="w-full flex items-center justify-between rounded-xl border border-[#D8D5CD] bg-white hover:border-[#C2BEB5] px-2.5 py-2 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition cursor-pointer"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-7 h-7 rounded-full bg-[#2563EB] text-white text-xs font-semibold flex items-center justify-center shrink-0">
+                  {profileInitial}
+                </span>
+                <div className="flex items-center gap-1 min-w-0 text-[13px]">
+                  <span className="font-medium text-[#1F1E1D] truncate">
+                    {activeProfile.name}
+                  </span>
+                  <span className="text-[#8E8A82] shrink-0">
+                    · {MODE_LABELS[activeProfile.translation_mode]}
+                  </span>
+                </div>
+              </div>
+              <ChevronDown className="w-4 h-4 text-[#8E8A82] shrink-0" />
+            </button>
+
+            {/* Upward Profile Switcher Popover */}
+            {showProfileMenu && (
+              <div className="absolute left-2.5 right-2.5 bottom-full mb-2 z-40 rounded-xl border border-[#E2E0D8] bg-white shadow-xl py-1.5 text-[13px]">
+                <div className="px-3 py-1 text-[11px] font-medium text-[#8E8A82]">
+                  隔离 Profiles
+                </div>
+                <div className="max-h-56 overflow-y-auto">
+                  {boot.profiles.map((p) => {
+                    const selected = p.id === activeProfile.id;
+                    return (
+                      <div
+                        key={p.id}
+                        onClick={() => handleSelectProfile(p.id)}
+                        className="group flex items-center justify-between px-3 py-2 hover:bg-[#F5F4F0] cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`h-2 w-2 rounded-full shrink-0 ${
+                              p.proxy_running ? "bg-[#1D7A4C]" : "bg-[#C8C5BC]"
+                            }`}
                           />
+                          <div className="min-w-0">
+                            <div className="text-[#1F1E1D] font-medium truncate">
+                              {p.name}
+                            </div>
+                            <div className="text-[10px] font-mono text-[#8E8A82]">
+                              :{p.proxy_port} · {p.fingerprint.timezone}
+                            </div>
+                          </div>
                         </div>
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            发给 Claude 的语言
-                          </label>
-                          <select
-                            value={upstreamLang}
-                            onChange={(e) => setUpstreamLang(e.target.value)}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-indigo-400"
-                          >
-                            <option value="English">英语 (English)</option>
-                            <option value="Japanese">日语 (Japanese)</option>
-                            <option value="Korean">韩语 (Korean)</option>
-                          </select>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {selected && (
+                            <Check className="w-3.5 h-3.5 text-[#D97757]" />
+                          )}
+                          {boot.profiles.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleDeleteProfile(p.id);
+                              }}
+                              title="删除此 Profile"
+                              className="opacity-0 group-hover:opacity-100 p-1 text-[#8E8A82] hover:text-[#C93B2B] cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
+                    );
+                  })}
+                </div>
+                <div className="border-t border-[#F0EFEA] mt-1 pt-1 px-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowProfileMenu(false);
+                      setShowCreateModal(true);
+                    }}
+                    className="w-full flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-[#D97757] hover:bg-[#FDF3EF] cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    新建隔离 Profile
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </aside>
+      )}
 
-                      <div className="grid grid-cols-3 gap-2.5">
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            回复显示语言
-                          </label>
-                          <input
-                            value={transLang}
-                            onChange={(e) => setTransLang(e.target.value)}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-indigo-400"
-                          />
+      {/* Right Main Canvas — 100% Calm White Workspace */}
+      <main className="flex-1 min-w-0 flex flex-col bg-white">
+        {/* Ultra-clean Top Header (matching Image 1) */}
+        <header className="h-11 shrink-0 px-4 border-b border-[#EFECE6] flex items-center justify-between titlebar-drag bg-white">
+          <div
+            className={`flex items-center gap-2 min-w-0 ${
+              sidebarOpen ? "" : "pl-[68px]"
+            }`}
+          >
+            {!sidebarOpen && (
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(true)}
+                title="展开侧栏"
+                className="titlebar-no-drag p-1.5 rounded-lg text-[#6B6862] hover:bg-[#F3F1EC] hover:text-[#1F1E1D] transition cursor-pointer"
+              >
+                <PanelLeft className="w-4 h-4" />
+              </button>
+            )}
+            <span className="text-[13px] font-medium text-[#57544F] truncate">
+              {activeDirLabel}
+            </span>
+          </div>
+
+          {/* Subtle Top-Right Actions (matching Image 1's >_ 🌐 📁) */}
+          <div className="titlebar-no-drag flex items-center gap-1.5 shrink-0">
+            {/* Minimal 3-way Translation Switcher */}
+            <div className="inline-flex items-center rounded-lg bg-[#F5F4F0] p-0.5 mr-1">
+              {(["zh_only", "bilingual", "off"] as TranslationMode[]).map(
+                (mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => handleHotSwitchMode(mode)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                      activeProfile.translation_mode === mode
+                        ? "bg-white text-[#1F1E1D] shadow-2xs"
+                        : "text-[#78746D] hover:text-[#1F1E1D]"
+                    }`}
+                  >
+                    {MODE_LABELS[mode]}
+                  </button>
+                ),
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleOpenSystemTerminal}
+              title="在 macOS 原生终端打开"
+              className="p-1.5 rounded-lg text-[#57544F] hover:bg-[#F3F1EC] hover:text-[#1F1E1D] transition cursor-pointer"
+            >
+              <TerminalIcon className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowVmBrowser(true)}
+              title="打开隔离 VM 浏览器"
+              className="p-1.5 rounded-lg text-[#57544F] hover:bg-[#F3F1EC] hover:text-[#1F1E1D] transition cursor-pointer"
+            >
+              <Globe className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handlePickProjectDir}
+              title="添加项目目录"
+              className="p-1.5 rounded-lg text-[#57544F] hover:bg-[#F3F1EC] hover:text-[#1F1E1D] transition cursor-pointer"
+            >
+              <FolderOpen className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setLightTerminal((v) => !v)}
+              title={lightTerminal ? "切换深色终端背景" : "切换浅色终端背景"}
+              className="p-1.5 rounded-lg text-[#57544F] hover:bg-[#F3F1EC] hover:text-[#1F1E1D] transition cursor-pointer"
+            >
+              {lightTerminal ? (
+                <Moon className="w-4 h-4" />
+              ) : (
+                <Sun className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Full-Height Workspace / Original Claude Code Terminal */}
+        <TerminalPane
+          key={activeProfile.id}
+          profileId={activeProfile.id}
+          profileName={activeProfile.name}
+          workingDir={selectedDir}
+          sharedDirs={activeProfile.shared_dirs}
+          vmRunning={vmRunning}
+          baseImageReady={boot.base_image.ready}
+          installingAll={downloadingImage}
+          installProgressText={
+            downloadProgress
+              ? `${downloadProgress.stage}: ${downloadProgress.file_name} (${Math.round(downloadProgress.downloaded_bytes / 1024)} KB)`
+              : null
+          }
+          target={terminalTarget}
+          lightTheme={lightTerminal}
+          fingerprintTimezone={activeProfile.fingerprint.timezone}
+          staticProxyEnabled={activeProfile.static_proxy_enabled}
+          launchNonce={launchNonce}
+          commandSignal={commandSignal}
+          onStartVm={handleStartVm}
+          onOneClickSetupAndStart={handleOneClickSetupAndStart}
+          onSelectDir={setSelectedDir}
+          onPickDir={handlePickProjectDir}
+          onOpenSettings={() => setShowSettingsModal(true)}
+          onSwitchTarget={setTerminalTarget}
+          onNotify={notify}
+        />
+      </main>
+
+      {/* Unified Settings Modal (opened via the Settings row above bottom Profile pill) */}
+      {showSettingsModal && (
+        <div
+          onClick={() => setShowSettingsModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[2px] p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[900px] max-w-[95vw] h-[640px] max-h-[88vh] rounded-2xl bg-white border border-[#E5E3DC] shadow-2xl flex overflow-hidden select-text"
+          >
+            {/* Modal Left Nav */}
+            <div className="w-52 shrink-0 bg-[#F7F6F2] border-r border-[#EAE8E1] p-3 flex flex-col justify-between select-none">
+              <div>
+                <div className="px-2.5 pt-1 pb-3 text-[15px] font-semibold text-[#1F1E1D]">
+                  设置
+                </div>
+                <nav className="space-y-1">
+                  {[
+                    {
+                      id: "translate" as SettingsTab,
+                      label: "双向流式翻译",
+                      icon: Languages,
+                    },
+                    {
+                      id: "proxy" as SettingsTab,
+                      label: "静态住宅 IP",
+                      icon: ShieldCheck,
+                    },
+                    {
+                      id: "fingerprint" as SettingsTab,
+                      label: "设备指纹与地区",
+                      icon: Fingerprint,
+                    },
+                    {
+                      id: "vm" as SettingsTab,
+                      label: "虚拟机与工具",
+                      icon: Cpu,
+                    },
+                  ].map((item) => {
+                    const Icon = item.icon;
+                    const active = settingsTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setSettingsTab(item.id)}
+                        className={`w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] transition cursor-pointer ${
+                          active
+                            ? "bg-[#EAE8E1] text-[#1F1E1D] font-medium"
+                            : "text-[#57544F] hover:bg-[#EFECE6]"
+                        }`}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+
+              <div className="px-2.5 pt-3 border-t border-[#E6E4DD] space-y-1 text-[11px] text-[#8E8A82]">
+                <div className="font-medium text-[#57544F]">
+                  ClauDaddy v{boot.app_version}
+                </div>
+                <div>
+                  虚拟化：
+                  {boot.vz_capabilities?.supported ? "已就绪" : "未检测"}
+                </div>
+                <div>
+                  底座镜像：{boot.base_image.ready ? "已就绪" : "待下载"}
+                </div>
+              </div>
+            </div>
+
+            {/* Modal Right Content */}
+            <div className="flex-1 min-w-0 flex flex-col bg-white">
+              <div className="flex items-center justify-between px-6 py-4 border-b border-[#EFECE6] shrink-0">
+                <div>
+                  <h2 className="text-[15px] font-semibold text-[#1F1E1D]">
+                    {settingsTab === "translate" && "双向流式翻译"}
+                    {settingsTab === "proxy" && "静态住宅 IP 与出口自检"}
+                    {settingsTab === "fingerprint" && "设备指纹与地区参数"}
+                    {settingsTab === "vm" && "隔离虚拟机与高级工具"}
+                  </h2>
+                  <p className="text-[12px] text-[#8E8A82] mt-0.5">
+                    当前配置 Profile：{activeProfile.name}（独立端口 :
+                    {activeProfile.proxy_port}）
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowSettingsModal(false)}
+                  className="p-1.5 rounded-lg text-[#6B6862] hover:bg-[#F3F1EC] hover:text-[#1F1E1D] cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-5">
+                {/* TAB 1: Translation */}
+                {settingsTab === "translate" && (
+                  <>
+                    <div className="flex items-center justify-between rounded-xl bg-[#FAF9F6] border border-[#ECEAE3] p-4">
+                      <div>
+                        <div className="text-[13px] font-medium text-[#1F1E1D]">
+                          实时翻译模式（热切换）
                         </div>
-                        <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
-                            API Base URL
-                          </label>
-                          <input
-                            value={transBaseUrl}
-                            onChange={(e) => setTransBaseUrl(e.target.value)}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-indigo-400"
-                          />
+                        <div className="text-[11px] text-[#8E8A82] mt-0.5">
+                          代码块、命令、tool_use 与 thinking 零延迟原样透传
                         </div>
-                        <div>
-                          <label className="flex items-center justify-between text-[11px] text-zinc-400 mb-1">
-                            <span className="inline-flex items-center gap-1">
-                              <KeyRound className="w-3 h-3 text-emerald-400" />
-                              API Key (Keychain)
-                            </span>
-                            {activeProfile.translator_key_preview && (
-                              <span className="font-mono text-emerald-400 text-[10px]">
-                                {activeProfile.translator_key_preview}
-                              </span>
-                            )}
-                          </label>
-                          <input
-                            type="password"
-                            placeholder={
-                              activeProfile.has_translator_key
-                                ? "留空保持当前密钥"
-                                : "DeepSeek Key (sk-...)"
+                      </div>
+                      <div className="inline-flex rounded-xl bg-[#ECEAE3] p-0.5">
+                        {(["zh_only", "bilingual", "off"] as TranslationMode[]).map(
+                          (mode) => (
+                            <button
+                              key={mode}
+                              type="button"
+                              onClick={() => handleHotSwitchMode(mode)}
+                              className={`px-3 py-1 rounded-lg text-xs font-medium transition cursor-pointer ${
+                                activeProfile.translation_mode === mode
+                                  ? "bg-white text-[#1F1E1D] shadow-2xs"
+                                  : "text-[#6B6862] hover:text-[#1F1E1D]"
+                              }`}
+                            >
+                              {MODE_LABELS[mode]}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          翻译引擎（宿主机直连，不耗静态 IP）
+                        </label>
+                        <select
+                          value={transProvider}
+                          onChange={(e) => {
+                            const val = e.target
+                              .value as TranslationProviderKind;
+                            setTransProvider(val);
+                            if (val === "deepseek") {
+                              setTransBaseUrl("https://api.deepseek.com/v1");
+                              setTransModel("deepseek-chat");
                             }
-                            value={transKeyInput}
-                            onChange={(e) => setTransKeyInput(e.target.value)}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-indigo-400"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] text-zinc-400">
-                          代码块、`tool_use`、`thinking` 与系统标签零延迟原样透传；翻译请求宿主机直连不耗静态 IP。
-                        </span>
-                        <button
-                          onClick={handleSaveTranslation}
-                          className="rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-3.5 py-1.5 text-xs font-medium transition cursor-pointer"
+                          }}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                         >
-                          保存并热应用
-                        </button>
+                          <option value="deepseek">DeepSeek（默认推荐）</option>
+                          <option value="open_ai_compatible">
+                            自定义 OpenAI 兼容
+                          </option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          模型名称 (Model)
+                        </label>
+                        <input
+                          value={transModel}
+                          onChange={(e) => setTransModel(e.target.value)}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          发给 Claude 的语言
+                        </label>
+                        <select
+                          value={upstreamLang}
+                          onChange={(e) => setUpstreamLang(e.target.value)}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                        >
+                          <option value="English">英语 (English)</option>
+                          <option value="Japanese">日语 (Japanese)</option>
+                          <option value="Korean">韩语 (Korean)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          回复显示语言
+                        </label>
+                        <input
+                          value={transLang}
+                          onChange={(e) => setTransLang(e.target.value)}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          API Base URL
+                        </label>
+                        <input
+                          value={transBaseUrl}
+                          onChange={(e) => setTransBaseUrl(e.target.value)}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                        />
+                      </div>
+                      <div>
+                        <label className="flex items-center justify-between text-[12px] text-[#57544F] mb-1.5">
+                          <span className="inline-flex items-center gap-1">
+                            <KeyRound className="w-3.5 h-3.5 text-[#1D7A4C]" />
+                            API Key（存入钥匙串）
+                          </span>
+                          {activeProfile.translator_key_preview && (
+                            <span className="font-mono text-[11px] text-[#1D7A4C]">
+                              已存 {activeProfile.translator_key_preview}
+                            </span>
+                          )}
+                        </label>
+                        <input
+                          type="password"
+                          placeholder={
+                            activeProfile.has_translator_key
+                              ? "留空保持当前密钥不变"
+                              : "sk-..."
+                          }
+                          value={transKeyInput}
+                          onChange={(e) => setTransKeyInput(e.target.value)}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                        />
                       </div>
                     </div>
 
-                    {/* Live Proxy & Cache Metrics Card */}
-                    <div className="col-span-4 rounded-lg bg-[#0b0d12] border border-white/[0.07] p-3 space-y-2">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-zinc-200">
-                          实时代理指标
-                        </span>
-                        <span className="font-mono text-[11px] text-emerald-400">
-                          {runtime?.proxy_running ? "运行中" : "已停止"}
-                        </span>
-                      </div>
-                      <div className="grid grid-cols-2 gap-2 text-[11px]">
-                        <MetricPill
-                          label="API Key / OAuth"
-                          value={`${runtime?.metrics.api_key_requests ?? 0} / ${runtime?.metrics.oauth_requests ?? 0}`}
-                        />
-                        <MetricPill
-                          label="缓存条目 / 命中"
-                          value={`${runtime?.cache.translation_entries ?? 0} / ${runtime?.cache.total_hits ?? 0}`}
-                        />
-                        <MetricPill
-                          label="英文无损还原"
-                          value={`${runtime?.metrics.roundtrip_restores ?? 0}`}
-                        />
-                        <MetricPill
-                          label="翻译调用 / 降级"
-                          value={`${runtime?.metrics.translator_calls ?? 0} / ${runtime?.metrics.translator_fallbacks ?? 0}`}
-                        />
-                      </div>
+                    <div className="grid grid-cols-4 gap-2.5 pt-1">
+                      <LightMetric
+                        label="代理状态"
+                        value={runtime?.proxy_running ? "运行中" : "已停止"}
+                      />
+                      <LightMetric
+                        label="API Key / OAuth"
+                        value={`${runtime?.metrics.api_key_requests ?? 0} / ${runtime?.metrics.oauth_requests ?? 0}`}
+                      />
+                      <LightMetric
+                        label="缓存条目 / 命中"
+                        value={`${runtime?.cache.translation_entries ?? 0} / ${runtime?.cache.total_hits ?? 0}`}
+                      />
+                      <LightMetric
+                        label="上下文无损还原"
+                        value={`${runtime?.metrics.roundtrip_restores ?? 0}`}
+                      />
                     </div>
-                  </div>
-                </>)}
 
-                {activeTab === "proxy" && (
-                  <div className="grid grid-cols-12 gap-4 items-start">
-                    <div className="col-span-7 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <label className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                    <div className="flex justify-end pt-2">
+                      <button
+                        type="button"
+                        onClick={handleSaveTranslation}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-4 py-2 text-[13px] font-medium transition cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        保存翻译配置
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {/* TAB 2: Static Residential IP */}
+                {settingsTab === "proxy" && (
+                  <>
+                    <div className="rounded-xl bg-[#FAF9F6] border border-[#ECEAE3] p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <label className="inline-flex items-center gap-2 text-[13px] font-medium text-[#1F1E1D] cursor-pointer">
                           <input
                             type="checkbox"
                             checked={proxyEnabled}
                             onChange={(e) => setProxyEnabled(e.target.checked)}
-                            className="rounded accent-indigo-500"
+                            className="rounded accent-[#D97757]"
                           />
-                          启用静态住宅 IP 代理（接管 100% Claude 与 VM 流量）
+                          启用静态住宅 IP 代理（接管 100% VM 与 Claude 流量）
                         </label>
-                        <label className="inline-flex items-center gap-2 text-xs text-emerald-300 cursor-pointer">
+                        <label className="inline-flex items-center gap-2 text-[12px] text-[#1D7A4C] cursor-pointer">
                           <input
                             type="checkbox"
                             checked={killSwitch}
                             onChange={(e) => setKillSwitch(e.target.checked)}
-                            className="rounded accent-emerald-500"
+                            className="rounded accent-[#1D7A4C]"
                           />
                           Kill Switch 断线即断网
                         </label>
                       </div>
 
                       <div>
-                        <label className="flex items-center justify-between text-[11px] text-zinc-400 mb-1">
+                        <label className="flex items-center justify-between text-[12px] text-[#57544F] mb-1.5">
                           <span>
-                            代理地址（支持直接粘贴 host:port:user:pass / socks5:// / http://）
+                            代理地址（支持 host:port:user:pass / socks5:// / http://）
                           </span>
                           {activeProfile.static_proxy_preview && (
-                            <span className="font-mono text-emerald-400 text-[10px]">
+                            <span className="font-mono text-[11px] text-[#1D7A4C]">
                               {activeProfile.static_proxy_preview}
                             </span>
                           )}
@@ -1185,45 +1609,48 @@ export default function App() {
                           placeholder={
                             activeProfile.static_proxy_preview
                               ? "留空保持当前 Keychain 代理凭据不变"
-                              : "例如: 203.0.113.10:1080:user:pass 或 socks5://user:pass@host:1080"
+                              : "例如: 203.0.113.10:1080:user:pass"
                           }
                           value={proxySpecInput}
                           onChange={(e) => setProxySpecInput(e.target.value)}
-                          className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1.5 text-xs font-mono text-zinc-100 focus:outline-none focus:border-indigo-400"
+                          className="w-full rounded-xl bg-white border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                         />
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-2.5 pt-1">
                         <button
+                          type="button"
                           onClick={handleSaveProxy}
-                          className="rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-3.5 py-1.5 text-xs font-medium transition cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-4 py-2 text-[13px] font-medium transition cursor-pointer"
                         >
+                          <Save className="w-3.5 h-3.5" />
                           保存代理配置
                         </button>
                         <button
+                          type="button"
                           onClick={handleProbeProxy}
                           disabled={probing}
-                          className="inline-flex items-center gap-1.5 rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 px-3 py-1.5 text-xs font-medium transition cursor-pointer disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#1F1E1D] px-4 py-2 text-[13px] font-medium transition cursor-pointer disabled:opacity-50"
                         >
-                          <Activity className="w-3.5 h-3.5" />
-                          {probing ? "正在测速自检..." : "一键测速与出口自检"}
+                          <Activity className="w-3.5 h-3.5 text-[#1D7A4C]" />
+                          {probing ? "正在测速…" : "一键测速与出口自检"}
                         </button>
                       </div>
                     </div>
 
-                    {/* Local Zero-Telemetry Health Lamp */}
-                    <div className="col-span-5 rounded-lg bg-[#0b0d12] border border-white/[0.07] p-3 space-y-2 text-xs">
+                    {/* Local Health Lamp */}
+                    <div className="rounded-xl border border-[#ECEAE3] bg-white p-4 space-y-3">
                       <div className="flex items-center justify-between">
-                        <span className="font-medium text-zinc-200">
+                        <span className="text-[13px] font-medium text-[#1F1E1D]">
                           纯本地出口健康灯（零遥测）
                         </span>
                         <span
-                          className={`inline-flex items-center gap-1 text-[11px] font-mono ${
+                          className={`text-xs font-mono ${
                             probeResult
                               ? probeResult.ok
-                                ? "text-emerald-400"
-                                : "text-rose-400"
-                              : "text-zinc-400"
+                                ? "text-[#1D7A4C]"
+                                : "text-[#C93B2B]"
+                              : "text-[#8E8A82]"
                           }`}
                         >
                           {probeResult
@@ -1233,7 +1660,8 @@ export default function App() {
                             : "待测速"}
                         </span>
                       </div>
-                      <div className="space-y-1 text-[11px] font-mono text-zinc-300">
+
+                      <div className="grid grid-cols-2 gap-3 text-[12px] font-mono text-[#3D3A36]">
                         <div>
                           出口 IP：
                           {probeResult?.exit_ip ??
@@ -1247,57 +1675,61 @@ export default function App() {
                             : activeProfile.last_country_code ?? "—"}
                         </div>
                         <div>
-                          出口所在地时区：
+                          出口时区：
                           {probeResult?.timezone ??
                             activeProfile.last_timezone ??
                             "—"}
                         </div>
                         <div>
-                          当前已应用指纹时区：
-                          <span className="text-indigo-300">
+                          当前指纹时区：
+                          <span className="text-[#D97757]">
                             {activeProfile.fingerprint.timezone}
                           </span>
                         </div>
-                        {probeResult?.error && (
-                          <div className="text-rose-400 break-all">
-                            {probeResult.error}
-                          </div>
-                        )}
                       </div>
 
-                      {(probeResult?.timezone || activeProfile.last_timezone) && (
-                        <div className="pt-2 border-t border-white/[0.06] space-y-2">
-                          <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={syncUpstreamOnRegion}
-                              onChange={(e) =>
-                                setSyncUpstreamOnRegion(e.target.checked)
-                              }
-                              className="rounded accent-indigo-500"
-                            />
-                            同时同步发给 Claude 的语言（JP→日语 / KR→韩语 / 其他→英语）
-                          </label>
-                          <div className="flex flex-wrap items-center gap-2">
+                      {probeResult?.error && (
+                        <div className="rounded-lg bg-[#FDF2F2] border border-[#F5C6C6] px-3 py-2 text-xs font-mono text-[#B42318] break-all">
+                          {probeResult.error}
+                        </div>
+                      )}
+
+                      {(probeResult?.timezone ||
+                        activeProfile.last_timezone) && (
+                        <div className="pt-3 border-t border-[#F0EFEA] space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <label className="inline-flex items-center gap-1.5 text-[12px] text-[#57544F] cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={syncUpstreamOnRegion}
+                                onChange={(e) =>
+                                  setSyncUpstreamOnRegion(e.target.checked)
+                                }
+                                className="rounded accent-[#D97757]"
+                              />
+                              同时同步发给 Claude 的语言
+                            </label>
                             <button
                               type="button"
                               onClick={handleApplyProbeRegion}
-                              className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 border border-indigo-400/35 px-2.5 py-1 text-[11px] font-medium cursor-pointer"
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-[#FAF9F6] hover:bg-[#EFECE6] border border-[#DFDDD6] text-[#1F1E1D] px-3 py-1.5 text-[12px] font-medium cursor-pointer"
                             >
-                              <Fingerprint className="w-3.5 h-3.5" />
+                              <Fingerprint className="w-3.5 h-3.5 text-[#D97757]" />
                               按测速出口套用推荐指纹
                             </button>
                           </div>
+
                           {pendingUtc8 && pendingUtc8.applyDirectly && (
-                            <div className="rounded-md bg-amber-500/10 border border-amber-500/35 p-2 space-y-1.5 text-[11px]">
-                              <div className="text-amber-200">
-                                检测到出口时区为 UTC+8（{pendingUtc8.label}），请确认是否套用：
-                              </div>
+                            <div className="rounded-xl bg-[#FFF8EB] border border-[#F2D59B] p-3 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                              <span className="text-[#8A5A00]">
+                                检测到出口为 UTC+8（{pendingUtc8.label}
+                                ），切换需两次确认：
+                              </span>
                               <div className="flex items-center gap-2">
                                 <button
                                   type="button"
                                   onClick={handleConfirmUtc8Step}
-                                  className="rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-medium px-2.5 py-0.5 cursor-pointer"
+                                  className="rounded-lg bg-[#D97757] hover:bg-[#C76545] text-white px-3 py-1 font-medium cursor-pointer"
                                 >
                                   {tzStep === 1
                                     ? "确认切换至 UTC+8（1/2）"
@@ -1309,7 +1741,7 @@ export default function App() {
                                     setPendingUtc8(null);
                                     setTzStep(0);
                                   }}
-                                  className="rounded bg-white/[0.07] hover:bg-white/[0.12] text-zinc-300 px-2 py-0.5 cursor-pointer"
+                                  className="rounded-lg border border-[#DFDDD6] bg-white px-2.5 py-1 text-[#57544F] cursor-pointer"
                                 >
                                   取消
                                 </button>
@@ -1319,100 +1751,274 @@ export default function App() {
                         </div>
                       )}
                     </div>
-                  </div>
+                  </>
                 )}
 
-                {activeTab === "dirs" && (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs text-zinc-400">
-                        仅暴露已授权文件夹（支持直接将 Finder 文件夹拖入窗口，点击选中后终端自动 cd 进入）：
-                      </span>
-                      <button
-                        onClick={handlePickProjectDir}
-                        className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-3 py-1.5 text-xs font-medium transition cursor-pointer"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        选择项目文件夹
-                      </button>
-                    </div>
-
-                    {activeProfile.shared_dirs.length === 0 ? (
-                      <div className="rounded-lg border border-dashed border-white/15 bg-[#0b0d12] p-5 text-center text-xs text-zinc-400">
-                        尚未添加项目目录。点击右上角选择文件夹，或直接从 Finder 拖入窗口即可授权。
+                {/* TAB 3: Device Fingerprint & Region */}
+                {settingsTab === "fingerprint" && (
+                  <>
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[13px] font-medium text-[#1F1E1D]">
+                          一键选择目标地区（自动同步时区、Locale 与浏览器语言）
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleRegenerateHardwareIds}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-[#DFDDD6] hover:bg-[#F5F4F0] text-[#57544F] px-2.5 py-1 text-[11px] cursor-pointer"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          重置硬件指纹
+                        </button>
                       </div>
-                    ) : (
-                      <div className="grid grid-cols-2 gap-2">
-                        {activeProfile.shared_dirs.map((dir) => {
-                          const isSel = selectedDir === dir;
+
+                      <div className="flex flex-wrap gap-2">
+                        {REGION_PRESETS.map((preset) => {
+                          const active = fpTimezone === preset.timezone;
+                          const isU8 = isUtcPlusEightTimezone(preset.timezone);
                           return (
-                            <div
-                              key={dir}
-                              onClick={() => setSelectedDir(dir)}
-                              className={`flex items-center justify-between rounded-lg px-3 py-2 border cursor-pointer transition ${
-                                isSel
-                                  ? "bg-indigo-500/15 border-indigo-400/40 text-white"
-                                  : "bg-[#0b0d12] border-white/[0.08] text-zinc-300 hover:border-white/20"
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => handleSelectRegionPreset(preset)}
+                              className={`rounded-xl px-3 py-1.5 text-[12px] font-medium transition cursor-pointer border ${
+                                active
+                                  ? "bg-[#FDF3EF] border-[#D97757] text-[#B85435]"
+                                  : isU8
+                                    ? "bg-[#FFFBF2] border-[#EFE0B9] text-[#8A5A00] hover:bg-[#FFF5DF]"
+                                    : "bg-[#FAF9F6] border-[#E6E4DD] text-[#3D3A36] hover:bg-[#F0EFEA]"
                               }`}
                             >
-                              <div className="min-w-0">
-                                <div className="text-xs font-medium truncate">
-                                  {dir.split("/").filter(Boolean).pop() ?? dir}
-                                </div>
-                                <div className="text-[10px] font-mono text-zinc-400 truncate">
-                                  {dir}
-                                </div>
-                              </div>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleRemoveDir(dir);
-                                }}
-                                className="p-1 text-zinc-500 hover:text-rose-400 cursor-pointer"
-                                title="移除目录授权"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
+                              {preset.label}
+                            </button>
                           );
                         })}
                       </div>
-                    )}
-                  </div>
+
+                      {pendingUtc8 && !pendingUtc8.applyDirectly && (
+                        <div className="rounded-xl bg-[#FFF8EB] border border-[#F2D59B] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[12px]">
+                          <span className="text-[#8A5A00]">
+                            目标时区 <code>{pendingUtc8.timezone}</code> 属于
+                            UTC+8，切换前需两次确认：
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={handleConfirmUtc8Step}
+                              className="rounded-lg bg-[#D97757] hover:bg-[#C76545] text-white px-3 py-1 font-medium cursor-pointer"
+                            >
+                              {tzStep === 1
+                                ? "确认切换至 UTC+8（1/2）"
+                                : "再次确认（2/2）"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPendingUtc8(null);
+                                setTzStep(0);
+                              }}
+                              className="rounded-lg border border-[#DFDDD6] bg-white px-2.5 py-1 text-[#57544F] cursor-pointer"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          IANA 时区
+                        </label>
+                        <input
+                          value={fpTimezone}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setFpTimezone(val);
+                            if (!isUtcPlusEightTimezone(val)) {
+                              setUtcEightConfirmed(false);
+                              setPendingUtc8(null);
+                              setTzStep(0);
+                            }
+                          }}
+                          className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] text-[#57544F] mb-1.5">
+                          浏览器视口分辨率 & DPR
+                        </label>
+                        <div className="flex gap-2">
+                          <select
+                            value={`${fpWidth}x${fpHeight}`}
+                            onChange={(e) => {
+                              const [w, h] = e.target.value
+                                .split("x")
+                                .map(Number);
+                              if (w && h) {
+                                setFpWidth(w);
+                                setFpHeight(h);
+                              }
+                            }}
+                            className="flex-1 rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                          >
+                            {VIEWPORT_PRESETS.map((v) => (
+                              <option key={v.label} value={`${v.w}x${v.h}`}>
+                                {v.label}
+                              </option>
+                            ))}
+                          </select>
+                          <select
+                            value={String(fpDpr)}
+                            onChange={(e) => setFpDpr(Number(e.target.value))}
+                            className="w-20 rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-2.5 py-2 text-[13px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                          >
+                            <option value="1">1x</option>
+                            <option value="2">2x</option>
+                          </select>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Collapsible Advanced Hardware Fingerprint Details */}
+                    <div className="rounded-xl border border-[#ECEAE3] bg-[#FAF9F6]">
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvancedFp((v) => !v)}
+                        className="w-full flex items-center justify-between px-4 py-3 text-[12px] font-medium text-[#57544F] cursor-pointer"
+                      >
+                        <span>
+                          高级硬件与浏览器指纹参数（主机名、MAC、machine_id、UA）
+                        </span>
+                        {showAdvancedFp ? (
+                          <ChevronDown className="w-4 h-4" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {showAdvancedFp && (
+                        <div className="px-4 pb-4 pt-1 border-t border-[#ECEAE3] grid grid-cols-2 gap-3.5">
+                          <div>
+                            <label className="block text-[11px] text-[#6B6862] mb-1">
+                              系统 Locale
+                            </label>
+                            <input
+                              value={fpLocale}
+                              onChange={(e) => setFpLocale(e.target.value)}
+                              className="w-full rounded-lg bg-white border border-[#DFDDD6] px-2.5 py-1.5 text-xs font-mono text-[#1F1E1D]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#6B6862] mb-1">
+                              Accept-Language
+                            </label>
+                            <input
+                              value={fpAcceptLang}
+                              onChange={(e) => setFpAcceptLang(e.target.value)}
+                              className="w-full rounded-lg bg-white border border-[#DFDDD6] px-2.5 py-1.5 text-xs font-mono text-[#1F1E1D]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#6B6862] mb-1">
+                              VM 主机名 (hostname)
+                            </label>
+                            <input
+                              value={fpHostname}
+                              onChange={(e) => setFpHostname(e.target.value)}
+                              className="w-full rounded-lg bg-white border border-[#DFDDD6] px-2.5 py-1.5 text-xs font-mono text-[#1F1E1D]"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-[#6B6862] mb-1">
+                              Virtio 网卡 MAC 地址
+                            </label>
+                            <input
+                              value={fpMac}
+                              onChange={(e) => setFpMac(e.target.value)}
+                              className="w-full rounded-lg bg-white border border-[#DFDDD6] px-2.5 py-1.5 text-xs font-mono text-[#1F1E1D]"
+                            />
+                          </div>
+                          <div className="col-span-2">
+                            <label className="block text-[11px] text-[#6B6862] mb-1">
+                              /etc/machine-id（32 位十六进制）
+                            </label>
+                            <input
+                              value={fpMachineId}
+                              onChange={(e) => setFpMachineId(e.target.value)}
+                              className="w-full rounded-lg bg-white border border-[#DFDDD6] px-2.5 py-1.5 text-xs font-mono text-[#1F1E1D]"
+                            />
+                          </div>
+                          <div className="col-span-2">
+                            <label className="block text-[11px] text-[#6B6862] mb-1">
+                              桌面 User-Agent（自动剔除 HeadlessChrome）
+                            </label>
+                            <input
+                              value={fpUserAgent}
+                              onChange={(e) => setFpUserAgent(e.target.value)}
+                              className="w-full rounded-lg bg-white border border-[#DFDDD6] px-2.5 py-1.5 text-xs font-mono text-[#1F1E1D]"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between pt-2">
+                      <span className="text-[11px] text-[#8E8A82]">
+                        已内置禁用 WebRTC 非代理 UDP 与 AutomationControlled
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSaveVmSettings}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-4 py-2 text-[13px] font-medium transition cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        保存设备指纹
+                      </button>
+                    </div>
+                  </>
                 )}
 
-                {activeTab === "vm" && (
-                  <div className="grid grid-cols-12 gap-4">
-                    {/* Native VM + Base Image Onboarding */}
-                    <div className="col-span-7 space-y-3">
+                {/* TAB 4: VM, Base Image & Advanced Tools */}
+                {settingsTab === "vm" && (
+                  <>
+                    <div className="rounded-xl bg-[#FAF9F6] border border-[#ECEAE3] p-4 space-y-4">
                       <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-medium text-zinc-200">
-                            macOS 原生隔离虚拟机（Virtualization.framework + APFS CoW）
-                          </span>
-                          <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] font-mono text-zinc-300">
-                            {runtime?.vm.state ?? "not_provisioned"}
-                          </span>
+                        <div>
+                          <div className="text-[13px] font-medium text-[#1F1E1D]">
+                            macOS 原生隔离虚拟机（Virtualization.framework）
+                          </div>
+                          <div className="text-[11px] text-[#8E8A82] mt-0.5">
+                            当前状态：{runtime?.vm.state ?? "not_provisioned"}{" "}
+                            · 浏览器 CDP：
+                            {runtime?.chromium.available ? "在线" : "未连接"}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-2">
                           <button
-                            onClick={handleStartVm}
-                            className="rounded-md bg-emerald-600 hover:bg-emerald-500 text-white px-2.5 py-1 text-xs font-medium cursor-pointer"
+                            type="button"
+                            onClick={async () => {
+                              await handleStartVm();
+                              setShowSettingsModal(false);
+                            }}
+                            className="rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-3.5 py-1.5 text-xs font-medium cursor-pointer"
                           >
                             启动隔离 VM
                           </button>
                           <button
+                            type="button"
                             onClick={handleStopVm}
-                            className="rounded-md bg-white/[0.07] hover:bg-white/[0.12] text-zinc-200 px-2.5 py-1 text-xs cursor-pointer"
+                            className="rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#3D3A36] px-3 py-1.5 text-xs cursor-pointer"
                           >
                             停止
                           </button>
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-2 gap-2.5">
+                      <div className="grid grid-cols-2 gap-4">
                         <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
+                          <label className="block text-[12px] text-[#57544F] mb-1">
                             vCPU 核心数
                           </label>
                           <input
@@ -1421,11 +2027,11 @@ export default function App() {
                             max={boot.vz_capabilities?.max_cpus ?? 16}
                             value={vmCpus}
                             onChange={(e) => setVmCpus(Number(e.target.value))}
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1 text-xs font-mono text-zinc-100"
+                            className="w-full rounded-xl bg-white border border-[#DFDDD6] px-3 py-1.5 text-[13px] font-mono text-[#1F1E1D]"
                           />
                         </div>
                         <div>
-                          <label className="block text-[11px] text-zinc-400 mb-1">
+                          <label className="block text-[12px] text-[#57544F] mb-1">
                             内存 (MB)
                           </label>
                           <input
@@ -1437,361 +2043,159 @@ export default function App() {
                             onChange={(e) =>
                               setVmMemoryMb(Number(e.target.value))
                             }
-                            className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-2.5 py-1 text-xs font-mono text-zinc-100"
+                            className="w-full rounded-xl bg-white border border-[#DFDDD6] px-3 py-1.5 text-[13px] font-mono text-[#1F1E1D]"
                           />
                         </div>
-                      </div>
-
-                      {/* Per-Profile Device Fingerprint & Region Alignment */}
-                      <div className="rounded-lg bg-[#0b0d12] border border-white/[0.08] p-3 space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-100">
-                            <Fingerprint className="w-3.5 h-3.5 text-indigo-400" />
-                            <span>设备指纹与地区参数（重启 VM 生效 · 浏览器重连即生效）</span>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={handleRegenerateHardwareIds}
-                            className="inline-flex items-center gap-1 rounded bg-white/[0.07] hover:bg-white/[0.13] text-zinc-200 px-2 py-0.5 text-[11px] cursor-pointer shrink-0"
-                            title="为当前 Profile 重新生成独立主机名、随机本地单播 MAC 与 machine_id"
-                          >
-                            <RefreshCw className="w-3 h-3" />
-                            重置硬件指纹
-                          </button>
-                        </div>
-
-                        {/* Region Quick Presets */}
-                        <div className="flex flex-wrap gap-1.5">
-                          {REGION_PRESETS.map((preset) => {
-                            const active = fpTimezone === preset.timezone;
-                            const isU8 = isUtcPlusEightTimezone(preset.timezone);
-                            return (
-                              <button
-                                key={preset.id}
-                                type="button"
-                                onClick={() => handleSelectRegionPreset(preset)}
-                                className={`rounded-md px-2 py-0.5 text-[11px] transition cursor-pointer border ${
-                                  active
-                                    ? "bg-indigo-500/25 border-indigo-400/50 text-white"
-                                    : isU8
-                                      ? "bg-amber-500/10 border-amber-500/25 text-amber-200 hover:bg-amber-500/20"
-                                      : "bg-white/[0.04] border-white/[0.08] text-zinc-300 hover:bg-white/[0.09]"
-                                }`}
-                              >
-                                {preset.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-
-                        {/* Two-step UTC+8 Confirmation Guard */}
-                        {pendingUtc8 && !pendingUtc8.applyDirectly && (
-                          <div className="rounded-md bg-amber-500/10 border border-amber-500/35 px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                            <span className="text-amber-200">
-                              目标时区 <code>{pendingUtc8.timezone}</code> 属于 UTC+8，切换前需两次确认：
-                            </span>
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={handleConfirmUtc8Step}
-                                className="rounded bg-amber-500 hover:bg-amber-400 text-zinc-950 font-medium px-2.5 py-0.5 cursor-pointer"
-                              >
-                                {tzStep === 1
-                                  ? "确认切换至 UTC+8（1/2）"
-                                  : "再次确认（2/2）"}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setPendingUtc8(null);
-                                  setTzStep(0);
-                                }}
-                                className="rounded bg-white/[0.08] hover:bg-white/[0.14] text-zinc-200 px-2 py-0.5 cursor-pointer"
-                              >
-                                取消
-                              </button>
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="grid grid-cols-3 gap-2">
-                          <div>
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              IANA 时区
-                            </label>
-                            <input
-                              value={fpTimezone}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setFpTimezone(val);
-                                if (!isUtcPlusEightTimezone(val)) {
-                                  setUtcEightConfirmed(false);
-                                  setPendingUtc8(null);
-                                  setTzStep(0);
-                                }
-                              }}
-                              placeholder="America/New_York"
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              系统 Locale
-                            </label>
-                            <input
-                              value={fpLocale}
-                              onChange={(e) => setFpLocale(e.target.value)}
-                              placeholder="en_US.UTF-8"
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              Accept-Language
-                            </label>
-                            <input
-                              value={fpAcceptLang}
-                              onChange={(e) => setFpAcceptLang(e.target.value)}
-                              placeholder="en-US,en;q=0.9"
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-100"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-3 gap-2">
-                          <div>
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              VM 主机名 (hostname)
-                            </label>
-                            <input
-                              value={fpHostname}
-                              onChange={(e) => setFpHostname(e.target.value)}
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              Virtio 网卡 MAC 地址
-                            </label>
-                            <input
-                              value={fpMac}
-                              onChange={(e) => setFpMac(e.target.value)}
-                              placeholder="02:a1:b2:c3:d4:e5"
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-100"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              视口分辨率 & DPR
-                            </label>
-                            <div className="flex gap-1">
-                              <select
-                                value={`${fpWidth}x${fpHeight}`}
-                                onChange={(e) => {
-                                  const [w, h] = e.target.value
-                                    .split("x")
-                                    .map(Number);
-                                  if (w && h) {
-                                    setFpWidth(w);
-                                    setFpHeight(h);
-                                  }
-                                }}
-                                className="flex-1 min-w-0 rounded bg-[#12151e] border border-white/10 px-1.5 py-1 text-[11px] font-mono text-zinc-100"
-                              >
-                                {VIEWPORT_PRESETS.map((v) => (
-                                  <option key={v.label} value={`${v.w}x${v.h}`}>
-                                    {v.w}×{v.h}
-                                  </option>
-                                ))}
-                              </select>
-                              <select
-                                value={String(fpDpr)}
-                                onChange={(e) => setFpDpr(Number(e.target.value))}
-                                className="w-14 rounded bg-[#12151e] border border-white/10 px-1 py-1 text-[11px] font-mono text-zinc-100"
-                              >
-                                <option value="1">1x</option>
-                                <option value="2">2x</option>
-                              </select>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-12 gap-2">
-                          <div className="col-span-5">
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              /etc/machine-id (32位 hex)
-                            </label>
-                            <input
-                              value={fpMachineId}
-                              onChange={(e) => setFpMachineId(e.target.value)}
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-300"
-                            />
-                          </div>
-                          <div className="col-span-7">
-                            <label className="block text-[10px] text-zinc-400 mb-0.5">
-                              桌面 User-Agent（自动剔除 HeadlessChrome）
-                            </label>
-                            <input
-                              value={fpUserAgent}
-                              onChange={(e) => setFpUserAgent(e.target.value)}
-                              className="w-full rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-300"
-                            />
-                          </div>
-                        </div>
-
-                        <div className="flex items-center justify-between pt-1">
-                          <span className="text-[10px] text-zinc-500">
-                            WebRTC 非代理 UDP 已禁用 · CDP 自动同步时区/语言/Client Hints/`navigator.webdriver=false`
-                          </span>
-                          <button
-                            type="button"
-                            onClick={handleSaveVmSettings}
-                            className="inline-flex items-center gap-1.5 rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-3 py-1 text-xs font-medium cursor-pointer shrink-0"
-                          >
-                            <Save className="w-3.5 h-3.5" />
-                            保存 VM 与设备指纹
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* First-run Debian arm64 Base Image SHA-256 Download */}
-                      <div className="rounded-lg bg-[#0b0d12] border border-white/[0.07] p-2.5 space-y-2">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span className="text-zinc-300 font-medium">
-                            Debian arm64 基础镜像
-                          </span>
-                          <span
-                            className={
-                              boot.base_image.ready
-                                ? "text-emerald-400"
-                                : "text-amber-400"
-                            }
-                          >
-                            {boot.base_image.ready ? "已就绪" : "首次启动需下载校验"}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <input
-                            value={manifestUrl}
-                            onChange={(e) => setManifestUrl(e.target.value)}
-                            className="flex-1 rounded bg-[#12151e] border border-white/10 px-2 py-1 text-[11px] font-mono text-zinc-300"
-                          />
-                          <button
-                            onClick={handleDownloadBaseImage}
-                            disabled={downloadingImage}
-                            className="inline-flex items-center gap-1 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-400/30 px-2.5 py-1 text-xs cursor-pointer disabled:opacity-50"
-                          >
-                            <Download className="w-3 h-3" />
-                            {downloadingImage ? "校验中..." : "拉取镜像"}
-                          </button>
-                        </div>
-                        {downloadProgress && (
-                          <div className="text-[10px] font-mono text-zinc-400">
-                            {downloadProgress.stage}: {downloadProgress.file_name}{" "}
-                            ({Math.round(downloadProgress.downloaded_bytes / 1024)}{" "}
-                            KB)
-                          </div>
-                        )}
                       </div>
                     </div>
 
-                    {/* Right Column: Chromium CDP & Optional macOS Apple Tools Host Bridge */}
-                    <div className="col-span-5 space-y-2.5">
-                      <div className="rounded-lg bg-[#0b0d12] border border-white/[0.07] p-3 space-y-2">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-medium text-zinc-200">
-                            VM 内置 Chromium（CDP / MCP）
-                          </span>
-                          <span
-                            className={`text-[10px] font-mono ${
-                              runtime?.chromium.available
-                                ? "text-emerald-400"
-                                : "text-zinc-500"
-                            }`}
-                          >
-                            {runtime?.chromium.available ? "CDP 在线" : "待 VM 启动"}
-                          </span>
-                        </div>
-                        <p className="text-xs text-zinc-400">Chrome DevTools MCP 和 Playwright MCP 连接 VM 内的 Chromium。CDP 状态仅表示浏览器是否可连接。</p>
-                        <p className="text-xs text-zinc-400">安装前请在 VM 终端登录 root 并退出 Claude。安装日志在终端显示。</p>
-                        <div className="flex flex-wrap gap-2 text-xs">
-                          <button disabled={runtime?.vm.state !== "running"} className="rounded bg-indigo-600 px-2 py-1 disabled:opacity-40"
-                            onClick={async () => {
-                              try {
-                                await invoke("install_guest_tools", { profileId: activeProfile.id });
-                                setDockCollapsed(true);
-                                notify("已提交安装命令，请查看 VM 终端输出");
-                              } catch (error) { notify(String(error), true); }
-                            }}>安装 Claude、Chromium 与 MCP</button>
-                          <button onClick={handleOpenVmBrowser} className="rounded bg-white/10 px-2 py-1"><Globe className="inline w-3 h-3" /> 打开 VM 浏览器</button>
-                        </div>
+                    {/* Base Image Status */}
+                    <div className="rounded-xl border border-[#ECEAE3] bg-white p-4 space-y-2.5">
+                      <div className="flex items-center justify-between text-[13px]">
+                        <span className="font-medium text-[#1F1E1D]">
+                          Debian arm64 基础镜像
+                        </span>
+                        <span
+                          className={`text-xs font-medium ${
+                            boot.base_image.ready
+                              ? "text-[#1D7A4C]"
+                              : "text-[#B45309]"
+                          }`}
+                        >
+                          {boot.base_image.ready
+                            ? `已就绪 (${boot.base_image.installed_version ?? "local"})`
+                            : "首次使用需拉取校验"}
+                        </span>
                       </div>
-
-                      {boot.apple_bridge_supported && (
-                        <div className="rounded-lg bg-[#0b0d12] border border-white/[0.07] p-3 space-y-2">
-                          <div className="flex items-center justify-between">
-                            <label className="inline-flex items-center gap-2 text-xs font-medium text-zinc-200 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={appleBridgeEnabled}
-                                onChange={(e) =>
-                                  setAppleBridgeEnabled(e.target.checked)
-                                }
-                                className="rounded accent-indigo-500"
-                              />
-                              macOS Apple 工具白名单桥接
-                            </label>
-                            <button
-                              onClick={handleSaveVmSettings}
-                              className="rounded bg-indigo-500 hover:bg-indigo-400 text-white px-2.5 py-1 text-[11px] cursor-pointer"
-                            >
-                              保存
-                            </button>
-                          </div>
-                          <div className="text-[11px] text-zinc-400">
-                            仅允许在已授权项目目录内调用本机 `xcodebuild` / `swift` / `xcrun simctl`。
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              onClick={handleTestAppleBridge}
-                              className="inline-flex items-center gap-1 rounded bg-white/[0.07] hover:bg-white/[0.12] text-zinc-200 px-2.5 py-1 text-[11px] cursor-pointer"
-                            >
-                              <Hammer className="w-3 h-3 text-amber-400" />
-                              实测 Swift 桥接
-                            </button>
-                            {bridgeTestOutput && (
-                              <span className="text-[10px] font-mono text-emerald-400 truncate">
-                                {bridgeTestOutput.stdout.split("\n")[0]}
-                              </span>
-                            )}
-                          </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          value={manifestUrl}
+                          onChange={(e) => setManifestUrl(e.target.value)}
+                          className="flex-1 rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-1.5 text-xs font-mono text-[#3D3A36]"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleDownloadBaseImage}
+                          disabled={downloadingImage}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#1F1E1D] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {downloadingImage ? "拉取中…" : "拉取镜像"}
+                        </button>
+                      </div>
+                      {downloadProgress && (
+                        <div className="text-[11px] font-mono text-[#8E8A82]">
+                          {downloadProgress.stage}: {downloadProgress.file_name}{" "}
+                          ({Math.round(downloadProgress.downloaded_bytes / 1024)}{" "}
+                          KB)
                         </div>
                       )}
                     </div>
-                  </div>
+
+                    {/* Collapsible Maintenance & macOS Apple Bridge */}
+                    <div className="rounded-xl border border-[#ECEAE3] bg-[#FAF9F6]">
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvancedVmTools((v) => !v)}
+                        className="w-full flex items-center justify-between px-4 py-3 text-[12px] font-medium text-[#57544F] cursor-pointer"
+                      >
+                        <span>维护工具与 macOS Apple 工具白名单桥接</span>
+                        {showAdvancedVmTools ? (
+                          <ChevronDown className="w-4 h-4" />
+                        ) : (
+                          <ChevronRight className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {showAdvancedVmTools && (
+                        <div className="px-4 pb-4 pt-3 border-t border-[#ECEAE3] space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="text-[12px] text-[#57544F]">
+                              裸镜像首次补装 Claude Code、Chromium 与 MCP（需在 VM
+                              root shell 中执行）
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!vmRunning}
+                              onClick={async () => {
+                                try {
+                                  await invoke("install_guest_tools", {
+                                    profileId: activeProfile.id,
+                                  });
+                                  setShowSettingsModal(false);
+                                  notify("已提交安装命令，请查看终端输出");
+                                } catch (error) {
+                                  notify(String(error), true);
+                                }
+                              }}
+                              className="rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#1F1E1D] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-40"
+                            >
+                              安装 Claude、Chromium 与 MCP
+                            </button>
+                          </div>
+
+                          {boot.apple_bridge_supported && (
+                            <div className="pt-3 border-t border-[#ECEAE3] space-y-2">
+                              <label className="inline-flex items-center gap-2 text-[13px] font-medium text-[#1F1E1D] cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={appleBridgeEnabled}
+                                  onChange={(e) =>
+                                    setAppleBridgeEnabled(e.target.checked)
+                                  }
+                                  className="rounded accent-[#D97757]"
+                                />
+                                启用 macOS Apple 工具白名单桥接（xcodebuild /
+                                swift / simctl）
+                              </label>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={handleTestAppleBridge}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#3D3A36] px-3 py-1.5 text-xs cursor-pointer"
+                                >
+                                  <Hammer className="w-3.5 h-3.5 text-[#D97757]" />
+                                  实测 Swift 桥接
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={handleOpenSystemTerminal}
+                                  className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#3D3A36] px-3 py-1.5 text-xs cursor-pointer"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  系统终端
+                                </button>
+                                {bridgeTestOutput && (
+                                  <span className="text-[11px] font-mono text-[#1D7A4C] truncate">
+                                    {bridgeTestOutput.stdout.split("\n")[0]}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        onClick={handleSaveVmSettings}
+                        className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-4 py-2 text-[13px] font-medium transition cursor-pointer"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        保存虚拟机配置
+                      </button>
+                    </div>
+                  </>
                 )}
               </div>
-            </section>
-          )}
+            </div>
+          </div>
+        </div>
+      )}
 
-          {/* Embedded 100% Original Claude Code Terminal (Host or Isolated VM Console) */}
-          <TerminalPane key={activeProfile.id}
-            profileId={activeProfile.id}
-            proxyUrl={activeProfile.local_base_url}
-            workingDir={selectedDir}
-            vmRunning={runtime?.vm.state === "running"}
-            dockCollapsed={dockCollapsed}
-            onStartVm={handleStartVm}
-            onOpenSettings={() => {
-              setActiveTab("vm");
-              setDockCollapsed(false);
-            }}
-            onNotify={notify}
-          />
-        </main>
-      </div>
-
-      {/* Interactive VM Chromium CDP Screencast Browser */}
+      {/* Interactive VM Chromium Browser Modal */}
       {showVmBrowser && (
         <VmBrowserModal
           profileId={activeProfile.id}
@@ -1800,63 +2204,70 @@ export default function App() {
           fingerprintTimezone={activeProfile.fingerprint.timezone}
           initialViewportWidth={activeProfile.fingerprint.viewport_width}
           initialViewportHeight={activeProfile.fingerprint.viewport_height}
-          vmRunning={runtime?.vm.state === "running"}
+          vmRunning={vmRunning}
           onClose={() => setShowVmBrowser(false)}
           onStartVm={handleStartVm}
           onNotify={notify}
         />
       )}
 
-      {/* Create Profile Modal */}
+      {/* Clean Light Create Profile Modal */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs">
-          <div className="w-[420px] rounded-xl bg-[#141824] border border-white/10 p-5 shadow-2xl space-y-4">
+        <div
+          onClick={() => setShowCreateModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 backdrop-blur-[2px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-[420px] rounded-2xl bg-white border border-[#E5E3DC] p-5 shadow-2xl space-y-4 select-text"
+          >
             <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-[15px] font-semibold text-[#1F1E1D]">
                 新建独立隔离 Profile
               </h2>
               <button
+                type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="text-zinc-400 hover:text-white cursor-pointer"
+                className="p-1 rounded-lg text-[#6B6862] hover:bg-[#F3F1EC] cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="space-y-3 text-xs">
               <div>
-                <label className="block text-zinc-400 mb-1">
+                <label className="block text-[#57544F] mb-1">
                   Profile ID（唯一标识，如 work-us）
                 </label>
                 <input
                   value={newProfileId}
                   onChange={(e) => setNewProfileId(e.target.value)}
                   placeholder="work-us"
-                  className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-3 py-1.5 font-mono text-white"
+                  className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                 />
               </div>
               <div>
-                <label className="block text-zinc-400 mb-1">显示名称</label>
+                <label className="block text-[#57544F] mb-1">显示名称</label>
                 <input
                   value={newProfileName}
                   onChange={(e) => setNewProfileName(e.target.value)}
                   placeholder="美国工作号"
-                  className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-3 py-1.5 text-white"
+                  className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                 />
               </div>
               <div>
-                <label className="block text-zinc-400 mb-1">
-                  DeepSeek API Key（可选，存入 Keychain）
+                <label className="block text-[#57544F] mb-1">
+                  DeepSeek API Key（可选，存入钥匙串）
                 </label>
                 <input
                   type="password"
                   value={newProfileKey}
                   onChange={(e) => setNewProfileKey(e.target.value)}
                   placeholder="sk-..."
-                  className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-3 py-1.5 font-mono text-white"
+                  className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                 />
               </div>
               <div>
-                <label className="block text-zinc-400 mb-1">
+                <label className="block text-[#57544F] mb-1">
                   静态住宅代理（可选，host:port:user:pass）
                 </label>
                 <input
@@ -1864,20 +2275,22 @@ export default function App() {
                   value={newProfileProxy}
                   onChange={(e) => setNewProfileProxy(e.target.value)}
                   placeholder="203.0.113.10:1080:user:pass"
-                  className="w-full rounded-md bg-[#0b0d12] border border-white/10 px-3 py-1.5 font-mono text-white"
+                  className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                 />
               </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button
+                type="button"
                 onClick={() => setShowCreateModal(false)}
-                className="rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-zinc-300 px-3 py-1.5 text-xs cursor-pointer"
+                className="rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#57544F] px-3.5 py-1.5 text-xs cursor-pointer"
               >
                 取消
               </button>
               <button
+                type="button"
                 onClick={handleCreateProfile}
-                className="rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-4 py-1.5 text-xs font-medium cursor-pointer"
+                className="rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-4 py-1.5 text-xs font-medium cursor-pointer"
               >
                 创建 Profile
               </button>
@@ -1886,13 +2299,13 @@ export default function App() {
         </div>
       )}
 
-      {/* Floating Status Toast */}
+      {/* Subtle Floating Toast */}
       {toast && (
         <div
-          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-lg px-3.5 py-2 text-xs font-medium shadow-xl border ${
+          className={`fixed bottom-4 right-4 z-50 max-w-md rounded-xl px-4 py-2.5 text-xs font-medium shadow-lg border ${
             toast.isError
-              ? "bg-rose-950/95 border-rose-500/40 text-rose-200"
-              : "bg-zinc-900/95 border-indigo-400/35 text-zinc-100"
+              ? "bg-[#FDF2F2] border-[#F5C6C6] text-[#B42318]"
+              : "bg-[#1F1E1D] border-[#33312E] text-[#FAF9F6]"
           }`}
         >
           {toast.text}
@@ -1902,11 +2315,11 @@ export default function App() {
   );
 }
 
-function MetricPill({ label, value }: { label: string; value: string }) {
+function LightMetric({ label, value }: { label: string; value: string }) {
   return (
-    <div className="rounded bg-[#12151e] border border-white/[0.06] px-2 py-1.5">
-      <div className="text-[10px] text-zinc-500">{label}</div>
-      <div className="text-xs font-mono font-medium text-zinc-200 mt-0.5">
+    <div className="rounded-xl bg-[#FAF9F6] border border-[#ECEAE3] px-3 py-2">
+      <div className="text-[10px] text-[#8E8A82]">{label}</div>
+      <div className="text-[13px] font-mono font-medium text-[#1F1E1D] mt-0.5">
         {value}
       </div>
     </div>

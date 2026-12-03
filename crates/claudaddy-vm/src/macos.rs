@@ -182,6 +182,14 @@ impl MacVzBackend {
         let guard = self.instances.lock().await;
         guard.get(profile_id).and_then(|vm| vm.cdp_port)
     }
+
+    /// Gracefully stop all running VMs (e.g. when the desktop app closes).
+    pub async fn stop_all(&self) {
+        let ids: Vec<String> = self.instances.lock().await.keys().cloned().collect();
+        for id in ids {
+            let _ = self.stop(&id).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -510,13 +518,23 @@ impl VmBackend for MacVzBackend {
         if let Some(mut running) = guard.remove(profile_id) {
             #[cfg(unix)]
             {
-                if let Some(pid) = running.child.id() {
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                // 1. Ask guest Linux to flush & cleanly unmount ext4 before signaling hypervisor
+                let _ = running
+                    .console_tx
+                    .send(b"\x03\nsync && poweroff\n".to_vec())
+                    .await;
+                if tokio::time::timeout(Duration::from_secs(4), running.child.wait())
+                    .await
+                    .is_err()
+                {
+                    if let Some(pid) = running.child.id() {
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                        }
                     }
+                    let _ = tokio::time::timeout(Duration::from_secs(4), running.child.wait()).await;
+                    let _ = running.child.kill().await;
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(5), running.child.wait()).await;
-                let _ = running.child.kill().await;
                 running.gateway.shutdown().await;
             }
             let _ = fs::remove_file(&running.status_file);

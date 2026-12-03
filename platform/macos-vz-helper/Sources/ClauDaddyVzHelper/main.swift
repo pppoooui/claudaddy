@@ -195,14 +195,14 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
     }
 
     // 2. Virtio block storage (per-profile APFS CoW cloned Debian arm64 disk)
-    // Use `.uncached` + `.fsync` to prevent host page-cache write-back desync / ext4 corruption
-    // under heavy guest I/O on Apple Silicon Virtualization.framework.
+    // Use `.automatic` caching + `.full` synchronization (`F_FULLFSYNC`) so APFS CoW sparse extents
+    // never hit `F_NOCACHE` EIO aborts while preserving strict crash-safe ext4 barrier durability.
     let diskURL = URL(fileURLWithPath: cfg.diskPath)
     let diskAttachment = try VZDiskImageStorageDeviceAttachment(
         url: diskURL,
         readOnly: false,
-        cachingMode: .uncached,
-        synchronizationMode: .fsync
+        cachingMode: .automatic,
+        synchronizationMode: .full
     )
     vmConfig.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
 

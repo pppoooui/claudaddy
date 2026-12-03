@@ -24,7 +24,7 @@
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
         "dragDropEnabled": true,
-        "backgroundColor": "#0B0D12"
+        "backgroundColor": "#F9F8F6"
       }
     ],
     "security": {

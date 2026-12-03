@@ -2,6 +2,94 @@ import AppKit
 import CoreGraphics
 import Foundation
 
+func roundedShieldPath(cx: CGFloat, s: CGFloat) -> CGPath {
+    let topY = s * 0.790
+    let shoulderY = s * 0.700
+    let midY = s * 0.455
+    let botY = s * 0.202
+    let halfW = s * 0.284
+    let cornerR = s * 0.036
+
+    let p = CGMutablePath()
+    let topApex = CGPoint(x: cx, y: topY)
+    let rightShoulder = CGPoint(x: cx + halfW, y: shoulderY)
+    let rightMid = CGPoint(x: cx + halfW, y: midY)
+    let leftShoulder = CGPoint(x: cx - halfW, y: shoulderY)
+    let leftMid = CGPoint(x: cx - halfW, y: midY)
+    let botApex = CGPoint(x: cx, y: botY)
+
+    p.move(to: CGPoint(x: cx - halfW * 0.14, y: topY - (topY - shoulderY) * 0.14))
+    p.addArc(tangent1End: topApex, tangent2End: rightShoulder, radius: cornerR)
+    p.addArc(tangent1End: rightShoulder, tangent2End: rightMid, radius: cornerR)
+    p.addLine(to: rightMid)
+    p.addCurve(
+        to: botApex,
+        control1: CGPoint(x: cx + halfW, y: s * 0.305),
+        control2: CGPoint(x: cx + halfW * 0.42, y: s * 0.228)
+    )
+    p.addCurve(
+        to: leftMid,
+        control1: CGPoint(x: cx - halfW * 0.42, y: s * 0.228),
+        control2: CGPoint(x: cx - halfW, y: s * 0.305)
+    )
+    p.addArc(tangent1End: leftShoulder, tangent2End: topApex, radius: cornerR)
+    p.closeSubpath()
+    return p
+}
+
+func drawBlackSpark(cg: CGContext, center: CGPoint, radius: CGFloat) {
+    let rays: [(angleDeg: CGFloat, lengthRatio: CGFloat, tipWidthRatio: CGFloat, baseOffsetRatio: CGFloat)] = [
+        (  8.0, 0.96, 0.145, 0.14),
+        ( 42.0, 0.86, 0.125, 0.15),
+        ( 76.0, 1.00, 0.150, 0.13),
+        (110.0, 0.84, 0.130, 0.15),
+        (142.0, 0.97, 0.148, 0.14),
+        (176.0, 0.88, 0.130, 0.15),
+        (208.0, 0.99, 0.152, 0.13),
+        (242.0, 0.85, 0.128, 0.15),
+        (274.0, 0.95, 0.146, 0.14),
+        (308.0, 0.89, 0.132, 0.14),
+        (338.0, 0.92, 0.140, 0.14),
+    ]
+
+    let matteBlack = NSColor(calibratedRed: 0.075, green: 0.075, blue: 0.075, alpha: 1.0).cgColor
+    cg.saveGState()
+    cg.setFillColor(matteBlack)
+
+    let hubR = radius * 0.255
+    cg.fillEllipse(in: CGRect(x: center.x - hubR, y: center.y - hubR, width: hubR * 2, height: hubR * 2))
+
+    for ray in rays {
+        let rad = ray.angleDeg * .pi / 180.0
+        cg.saveGState()
+        cg.translateBy(x: center.x, y: center.y)
+        cg.rotate(by: rad)
+
+        let len = radius * ray.lengthRatio
+        let baseHalfW = radius * 0.056
+        let tipHalfW = radius * (ray.tipWidthRatio * 0.5)
+        let tipR = tipHalfW
+
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: radius * ray.baseOffsetRatio, y: -baseHalfW))
+        path.addLine(to: CGPoint(x: len - tipR, y: -tipHalfW))
+        path.addArc(
+            center: CGPoint(x: len - tipR, y: 0),
+            radius: tipR,
+            startAngle: -.pi / 2,
+            endAngle: .pi / 2,
+            clockwise: false
+        )
+        path.addLine(to: CGPoint(x: radius * ray.baseOffsetRatio, y: baseHalfW))
+        path.closeSubpath()
+
+        cg.addPath(path)
+        cg.fillPath()
+        cg.restoreGState()
+    }
+    cg.restoreGState()
+}
+
 func renderIcon(size: Int, outputPath: String) {
     let s = CGFloat(size)
     guard let rep = NSBitmapImageRep(
@@ -23,102 +111,79 @@ func renderIcon(size: Int, outputPath: String) {
     guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { fatalError("No context") }
     NSGraphicsContext.current = ctx
     let cg = ctx.cgContext
-
-    // Transparent canvas
+    cg.setAllowsAntialiasing(true)
+    cg.setShouldAntialias(true)
     cg.clear(CGRect(x: 0, y: 0, width: s, height: s))
 
-    // macOS rounded squircle background inset slightly for Apple HIG padding
+    // macOS HIG rounded squircle (warm alabaster white)
     let inset = s * 0.08
     let rect = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
     let radius = rect.width * 0.225
-    let path = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+    let bgPath = CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
     cg.saveGState()
-    cg.addPath(path)
-    cg.clip()
-
-    // Deep obsidian-indigo gradient background
-    let colors = [
-        NSColor(calibratedRed: 0.07, green: 0.09, blue: 0.16, alpha: 1.0).cgColor,
-        NSColor(calibratedRed: 0.12, green: 0.15, blue: 0.30, alpha: 1.0).cgColor,
-        NSColor(calibratedRed: 0.24, green: 0.20, blue: 0.48, alpha: 1.0).cgColor,
-    ] as CFArray
-    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 0.55, 1.0])!
-    cg.drawLinearGradient(
-        grad,
-        start: CGPoint(x: rect.minX, y: rect.minY),
-        end: CGPoint(x: rect.maxX, y: rect.maxY),
-        options: []
+    cg.setShadow(
+        offset: CGSize(width: 0, height: -s * 0.012),
+        blur: s * 0.026,
+        color: NSColor(calibratedWhite: 0.0, alpha: 0.14).cgColor
     )
-
-    // Subtle radial glow
-    let glowColors = [
-        NSColor(calibratedRed: 0.38, green: 0.52, blue: 1.0, alpha: 0.32).cgColor,
-        NSColor(calibratedRed: 0.15, green: 0.80, blue: 0.90, alpha: 0.0).cgColor,
-    ] as CFArray
-    let glow = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: glowColors, locations: [0.0, 1.0])!
-    cg.drawRadialGradient(
-        glow,
-        startCenter: CGPoint(x: s * 0.62, y: s * 0.70),
-        startRadius: 0,
-        endCenter: CGPoint(x: s * 0.5, y: s * 0.5),
-        endRadius: s * 0.52,
-        options: []
-    )
-    cg.restoreGState()
-
-    // Subtle crisp border highlight
-    cg.addPath(path)
-    cg.setStrokeColor(NSColor(calibratedWhite: 1.0, alpha: 0.18).cgColor)
-    cg.setLineWidth(max(1.0, s * 0.012))
-    cg.strokePath()
-
-    // Shield outline representing zero-leak VM isolation
-    let shield = CGMutablePath()
-    let cx = s * 0.5
-    let topY = s * 0.77
-    let shoulderY = s * 0.67
-    let midY = s * 0.44
-    let botY = s * 0.22
-    let halfW = s * 0.26
-    shield.move(to: CGPoint(x: cx, y: topY))
-    shield.addLine(to: CGPoint(x: cx + halfW, y: shoulderY))
-    shield.addLine(to: CGPoint(x: cx + halfW, y: midY))
-    shield.addQuadCurve(to: CGPoint(x: cx, y: botY), control: CGPoint(x: cx + halfW * 0.85, y: s * 0.28))
-    shield.addQuadCurve(to: CGPoint(x: cx - halfW, y: midY), control: CGPoint(x: cx - halfW * 0.85, y: s * 0.28))
-    shield.addLine(to: CGPoint(x: cx - halfW, y: shoulderY))
-    shield.closeSubpath()
-
-    cg.saveGState()
-    cg.addPath(shield)
-    cg.setFillColor(NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.12, alpha: 0.55).cgColor)
+    cg.addPath(bgPath)
+    cg.setFillColor(NSColor(calibratedRed: 0.996, green: 0.993, blue: 0.986, alpha: 1.0).cgColor)
     cg.fillPath()
-    cg.addPath(shield)
-    cg.setStrokeColor(NSColor(calibratedRed: 0.52, green: 0.65, blue: 1.0, alpha: 0.90).cgColor)
-    cg.setLineWidth(max(1.5, s * 0.024))
-    cg.setLineJoin(.round)
-    cg.strokePath()
     cg.restoreGState()
 
-    // Crisp terminal prompt ">_" inside shield
     cg.saveGState()
-    cg.setStrokeColor(NSColor(calibratedRed: 0.22, green: 0.88, blue: 0.78, alpha: 1.0).cgColor)
-    cg.setLineWidth(max(2.0, s * 0.042))
-    cg.setLineCap(.round)
-    cg.setLineJoin(.round)
+    cg.addPath(bgPath)
+    cg.clip()
+    let bgColors = [
+        NSColor(calibratedRed: 0.957, green: 0.946, blue: 0.925, alpha: 1.0).cgColor,
+        NSColor(calibratedRed: 0.992, green: 0.989, blue: 0.980, alpha: 1.0).cgColor,
+        NSColor(calibratedRed: 1.000, green: 1.000, blue: 0.998, alpha: 1.0).cgColor,
+    ] as CFArray
+    let bgGrad = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: bgColors,
+        locations: [0.0, 0.58, 1.0]
+    )!
+    cg.drawLinearGradient(
+        bgGrad,
+        start: CGPoint(x: rect.midX, y: rect.minY),
+        end: CGPoint(x: rect.midX, y: rect.maxY),
+        options: []
+    )
+    cg.restoreGState()
 
-    // ">" chevron
-    cg.move(to: CGPoint(x: s * 0.37, y: s * 0.58))
-    cg.addLine(to: CGPoint(x: s * 0.47, y: s * 0.49))
-    cg.addLine(to: CGPoint(x: s * 0.37, y: s * 0.40))
+    cg.addPath(bgPath)
+    cg.setStrokeColor(NSColor(calibratedRed: 0.12, green: 0.11, blue: 0.10, alpha: 0.11).cgColor)
+    cg.setLineWidth(max(1.0, s * 0.010))
     cg.strokePath()
 
-    // "_" cursor bar
-    cg.setStrokeColor(NSColor(calibratedWhite: 0.96, alpha: 1.0).cgColor)
-    cg.move(to: CGPoint(x: s * 0.52, y: s * 0.40))
-    cg.addLine(to: CGPoint(x: s * 0.64, y: s * 0.40))
+    // Warm terracotta shield outline
+    let cx = s * 0.50
+    let shield = roundedShieldPath(cx: cx, s: s)
+
+    cg.saveGState()
+    cg.setShadow(
+        offset: CGSize(width: 0, height: -s * 0.010),
+        blur: s * 0.022,
+        color: NSColor(calibratedRed: 0.14, green: 0.11, blue: 0.09, alpha: 0.08).cgColor
+    )
+    cg.addPath(shield)
+    cg.setFillColor(NSColor(calibratedRed: 1.0, green: 0.999, blue: 0.996, alpha: 1.0).cgColor)
+    cg.fillPath()
+    cg.restoreGState()
+
+    cg.saveGState()
+    cg.addPath(shield)
+    cg.setStrokeColor(NSColor(calibratedRed: 0.851, green: 0.467, blue: 0.341, alpha: 0.96).cgColor)
+    cg.setLineWidth(max(1.8, s * 0.029))
+    cg.setLineJoin(.round)
+    cg.setLineCap(.round)
     cg.strokePath()
     cg.restoreGState()
+
+    // Matte black asymmetric sunburst centered inside shield
+    drawBlackSpark(cg: cg, center: CGPoint(x: cx, y: s * 0.515), radius: s * 0.195)
 
     NSGraphicsContext.restoreGraphicsState()
 
@@ -153,9 +218,8 @@ for (name, sz) in sizes {
     renderIcon(size: sz, outputPath: (iconsetDir as NSString).appendingPathComponent(name))
 }
 
-// Also output Tauri expected PNGs
 renderIcon(size: 32, outputPath: (outDir as NSString).appendingPathComponent("32x32.png"))
 renderIcon(size: 128, outputPath: (outDir as NSString).appendingPathComponent("128x128.png"))
 renderIcon(size: 256, outputPath: (outDir as NSString).appendingPathComponent("128x128@2x.png"))
 renderIcon(size: 512, outputPath: (outDir as NSString).appendingPathComponent("icon.png"))
-print("Rendered iconset and PNGs into \(outDir)")
+print("Rendered ClauDaddy white-shield black-spark iconset into \(outDir)")

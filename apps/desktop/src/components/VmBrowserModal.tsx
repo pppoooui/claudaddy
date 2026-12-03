@@ -281,22 +281,23 @@ export function VmBrowserModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-5">
-      <div className="w-full max-w-[1260px] h-full max-h-[860px] flex flex-col rounded-xl bg-[#0e1118] border border-white/15 shadow-2xl overflow-hidden">
-        {/* Browser Window Header & Tabs */}
-        <div className="flex items-center justify-between px-3.5 py-2 bg-[#141824] border-b border-white/[0.08]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-[2px] p-5">
+      <div className="w-full max-w-[1240px] h-full max-h-[840px] flex flex-col rounded-2xl bg-white border border-[#E5E3DC] shadow-2xl overflow-hidden">
+        {/* Browser Header & Tabs */}
+        <div className="flex items-center justify-between px-4 py-2.5 bg-[#F7F6F2] border-b border-[#EAE8E1]">
           <div className="flex items-center gap-2 min-w-0">
-            <Globe className="w-4 h-4 text-cyan-400 shrink-0" />
-            <span className="text-xs font-semibold text-white shrink-0">
-              VM 内置 Chromium — {profileName}
+            <Globe className="w-4 h-4 text-[#D97757] shrink-0" />
+            <span className="text-[13px] font-medium text-[#1F1E1D] shrink-0">
+              隔离浏览器 · {profileName}
             </span>
-            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-mono text-emerald-300 shrink-0">
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#EDF7F0] border border-[#CBEAD5] px-2 py-0.5 text-[10px] font-mono text-[#1D7A4C] shrink-0">
               <ShieldCheck className="w-3 h-3" />
-              静态住宅 IP 锁死 {exitIp ? `(${exitIp})` : ""}
+              {exitIp ? `静态 IP ${exitIp}` : "隔离网络"}
             </span>
             {fingerprintTimezone && (
-              <span className="inline-flex items-center rounded-full bg-indigo-500/15 border border-indigo-400/30 px-2 py-0.5 text-[10px] font-mono text-indigo-200 shrink-0">
-                {fingerprintTimezone} · {viewportSizeRef.current.w}×{viewportSizeRef.current.h}
+              <span className="inline-flex items-center rounded-full bg-[#EFECE6] px-2 py-0.5 text-[10px] font-mono text-[#57544F] shrink-0">
+                {fingerprintTimezone} · {viewportSizeRef.current.w}×
+                {viewportSizeRef.current.h}
               </span>
             )}
 
@@ -306,23 +307,23 @@ export function VmBrowserModal({
                 <button
                   key={t.id}
                   onClick={() => connectBrowser(t.id)}
-                  className={`max-w-[160px] truncate rounded px-2 py-0.5 text-[11px] cursor-pointer transition ${
+                  className={`max-w-[160px] truncate rounded-lg px-2.5 py-1 text-[11px] cursor-pointer transition ${
                     activeTabId === t.id
-                      ? "bg-indigo-500/25 text-white border border-indigo-400/40"
-                      : "bg-white/[0.05] text-zinc-400 hover:text-zinc-200"
+                      ? "bg-white text-[#1F1E1D] border border-[#DFDDD6] shadow-2xs font-medium"
+                      : "text-[#6B6862] hover:bg-[#ECEAE4]"
                   }`}
                   title={t.url}
                 >
-                  {t.title || t.url || "New Tab"}
+                  {t.title || t.url || "新标签页"}
                 </button>
               ))}
               {connected && (
                 <button
                   onClick={handleNewTab}
                   title="新建标签页"
-                  className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.12] text-zinc-300 cursor-pointer"
+                  className="p-1 rounded-lg hover:bg-[#ECEAE4] text-[#6B6862] cursor-pointer"
                 >
-                  <Plus className="w-3 h-3" />
+                  <Plus className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
@@ -330,7 +331,7 @@ export function VmBrowserModal({
 
           <button
             onClick={onClose}
-            className="p-1 text-zinc-400 hover:text-white cursor-pointer"
+            className="p-1.5 rounded-lg text-[#6B6862] hover:text-[#1F1E1D] hover:bg-[#ECEAE4] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -339,7 +340,7 @@ export function VmBrowserModal({
         {/* Navigation Bar */}
         <form
           onSubmit={handleNavigate}
-          className="flex items-center gap-2 px-3 py-2 bg-[#10131b] border-b border-white/[0.07]"
+          className="flex items-center gap-2 px-3.5 py-2 bg-white border-b border-[#EFECE6]"
         >
           <button
             type="button"
@@ -348,7 +349,7 @@ export function VmBrowserModal({
                 () => {},
               )
             }
-            className="p-1.5 rounded bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#F3F1EC] text-[#57544F] cursor-pointer"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
           </button>
@@ -359,7 +360,7 @@ export function VmBrowserModal({
                 () => {},
               )
             }
-            className="p-1.5 rounded bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#F3F1EC] text-[#57544F] cursor-pointer"
           >
             <ArrowRight className="w-3.5 h-3.5" />
           </button>
@@ -368,7 +369,7 @@ export function VmBrowserModal({
             onClick={() =>
               invoke("vm_browser_reload", { profileId }).catch(() => {})
             }
-            className="p-1.5 rounded bg-white/[0.05] hover:bg-white/[0.1] text-zinc-300 cursor-pointer"
+            className="p-1.5 rounded-lg hover:bg-[#F3F1EC] text-[#57544F] cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
@@ -377,12 +378,12 @@ export function VmBrowserModal({
             value={urlInput}
             onChange={(e) => setUrlInput(e.target.value)}
             placeholder="https://claude.ai 或 https://ipwho.is"
-            className="flex-1 rounded-md bg-[#090b10] border border-white/10 px-3 py-1 text-xs font-mono text-zinc-100 focus:outline-none focus:border-indigo-400"
+            className="flex-1 rounded-lg bg-[#F7F6F2] border border-[#E5E3DC] px-3 py-1.5 text-xs font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757] focus:bg-white"
           />
 
           <button
             type="submit"
-            className="rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-3 py-1 text-xs font-medium cursor-pointer"
+            className="rounded-lg bg-[#D97757] hover:bg-[#C76545] text-white px-3.5 py-1.5 text-xs font-medium cursor-pointer"
           >
             访问
           </button>
@@ -396,7 +397,7 @@ export function VmBrowserModal({
                 url: "https://ipwho.is",
               }).catch(() => {});
             }}
-            className="rounded-md bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 px-2.5 py-1 text-xs cursor-pointer"
+            className="rounded-lg bg-[#F4F3EE] hover:bg-[#EAE8E1] text-[#3D3A36] px-2.5 py-1.5 text-xs cursor-pointer"
           >
             查出口 IP
           </button>
@@ -405,9 +406,9 @@ export function VmBrowserModal({
             type="button"
             onClick={() => connectBrowser()}
             disabled={connecting}
-            className="rounded-md bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 text-xs cursor-pointer"
+            className="rounded-lg border border-[#E5E3DC] hover:bg-[#F7F6F2] text-[#57544F] px-2.5 py-1.5 text-xs cursor-pointer"
           >
-            {connecting ? "连接中..." : "重连 CDP"}
+            {connecting ? "连接中…" : "重连"}
           </button>
         </form>
 
@@ -427,7 +428,7 @@ export function VmBrowserModal({
               }).catch(() => {});
             }
           }}
-          className="flex-1 min-h-0 flex items-center justify-center bg-[#06080c] overflow-hidden outline-none relative"
+          className="flex-1 min-h-0 flex items-center justify-center bg-[#F5F4F0] overflow-hidden outline-none relative"
         >
           {frameSrc ? (
             <img
@@ -445,19 +446,19 @@ export function VmBrowserModal({
               }}
               onWheel={handleWheel}
               onContextMenu={(e) => e.preventDefault()}
-              className="max-w-full max-h-full object-contain cursor-default shadow-2xl border border-white/[0.06]"
+              className="max-w-full max-h-full object-contain cursor-default shadow-lg border border-[#E5E3DC] bg-white"
             />
           ) : (
             <div className="max-w-md text-center space-y-3 p-6">
-              <div className="text-sm font-medium text-zinc-200">
+              <div className="text-sm font-medium text-[#1F1E1D]">
                 {connecting
-                  ? "正在通过零泄露网关连接 VM 内置 Chromium (CDP 9222)..."
+                  ? "正在连接隔离虚拟机内置 Chromium…"
                   : vmRunning
-                    ? "等待 VM 内置 Chromium 启动画面..."
-                    : "当前 Profile 的隔离虚拟机尚未启动"}
+                    ? "等待浏览器画面…"
+                    : "当前 Profile 隔离虚拟机尚未启动"}
               </div>
               {errorMsg && (
-                <div className="rounded-lg bg-rose-950/60 border border-rose-500/30 p-3 text-xs font-mono text-rose-200 break-all">
+                <div className="rounded-xl bg-[#FDF2F2] border border-[#F5C6C6] p-3 text-xs font-mono text-[#B42318] break-all">
                   {errorMsg}
                 </div>
               )}
@@ -466,22 +467,22 @@ export function VmBrowserModal({
                   <button
                     onClick={async () => {
                       await onStartVm();
-                      setTimeout(() => connectBrowser(), 4000);
+                      setTimeout(() => connectBrowser(), 3500);
                     }}
-                    className="rounded-md bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-1.5 text-xs font-medium cursor-pointer"
+                    className="rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-4 py-2 text-xs font-medium cursor-pointer"
                   >
                     立即启动隔离 VM
                   </button>
                 )}
                 <button
                   onClick={() => connectBrowser()}
-                  className="rounded-md bg-indigo-500 hover:bg-indigo-400 text-white px-4 py-1.5 text-xs font-medium cursor-pointer"
+                  className="rounded-xl bg-[#1F1E1D] hover:bg-[#33312E] text-white px-4 py-2 text-xs font-medium cursor-pointer"
                 >
-                  连接 Chromium 画面
+                  连接画面
                 </button>
               </div>
-              <p className="text-[11px] text-zinc-500">
-                提示：此画面直接由 VM 内部原生 Chromium 渲染，与 Playwright / Chrome DevTools MCP 共享登录态与静态住宅 IP。
+              <p className="text-[11px] text-[#8E8A82]">
+                此浏览器运行在隔离虚拟机内，与 Claude Code 的 Playwright / Chrome DevTools MCP 共享同一静态住宅 IP 与登录态。
               </p>
             </div>
           )}

@@ -1193,8 +1193,10 @@ pub fn run() {
             {
                 state.pty.close_all();
                 let cdp = state.cdp_browser.clone();
-                tauri::async_runtime::spawn(async move {
+                let vm_backend = Arc::clone(&state.vm_backend);
+                tauri::async_runtime::block_on(async move {
                     cdp.disconnect_all().await;
+                    vm_backend.stop_all().await;
                 });
             }
         })
