@@ -13,7 +13,9 @@ use tokio::process::Command;
 
 /// One-shot live provisioner: boots the local Debian 12 arm64 base image via Apple's
 /// `Virtualization.framework` + our Rust `RunningUnixGateway`, installs Chromium (arm64),
-/// Node.js 22, official `@anthropic-ai/claude-code`, and ClauDaddy's guest boot service,
+/// Node.js 22, Playwright & Chrome DevTools MCP servers, and ClauDaddy's guest boot service
+/// + `/usr/local/bin/claudaddy-claude` auto-installer (explicitly excluding `@anthropic-ai/claude-code`
+/// so users always install 100% unmodified official Claude Code fresh on first run),
 /// then live-tests Host -> Guest Chromium CDP forwarding (`127.0.0.1:<port>` -> `10.200.0.2:9222`)!
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -121,11 +123,13 @@ ip addr show eth0
 ip route
 cat /etc/resolv.conf
 
-echo ">>> [2/6] Expanding root partition to 12GB and installing tools + UTF-8 locales..."
+echo ">>> [2/6] Ensuring root partition size, core tools, and UTF-8 locales..."
 dpkg --configure -a || true
-apt-get install -f -y --no-install-recommends || true
-apt-get update
-apt-get install -y --no-install-recommends cloud-guest-utils e2fsprogs curl ca-certificates gnupg git ripgrep jq iproute2 procps locales
+if ! command -v git >/dev/null 2>&1 || ! command -v rg >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1 || ! command -v chromium >/dev/null 2>&1; then
+  apt-get install -f -y --no-install-recommends || true
+  apt-get update
+  apt-get install -y --no-install-recommends cloud-guest-utils e2fsprogs curl ca-certificates gnupg git ripgrep jq iproute2 procps locales python3
+fi
 for loc in \
   "en_US.UTF-8 UTF-8" \
   "en_GB.UTF-8 UTF-8" \
@@ -140,25 +144,73 @@ for loc in \
   "zh_TW.UTF-8 UTF-8"; do
   grep -qxF "$loc" /etc/locale.gen || echo "$loc" >> /etc/locale.gen
 done
-locale-gen
+if ! locale -a 2>/dev/null | grep -iqFx "ja_JP.utf8"; then
+  locale-gen
+fi
 growpart /dev/vda 1 || true
 resize2fs /dev/vda1 || true
 df -h /
 
-echo ">>> [3/6] Installing Node.js 22 LTS + official @anthropic-ai/claude-code + native arm64 Chromium..."
+echo ">>> [3/6] Ensuring Node.js 22 LTS + native arm64 Chromium + compact CJK font + MCP servers (EXCLUDING Claude Code)..."
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d. -f1)" != "v22" ]; then
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y --no-install-recommends nodejs
 fi
-if ! command -v chromium >/dev/null 2>&1; then
-  apt-get install -y --no-install-recommends chromium fonts-noto-cjk
+if ! command -v chromium >/dev/null 2>&1 || ! dpkg -s fonts-wqy-microhei zerofree >/dev/null 2>&1; then
+  apt-get update
+  apt-get install -y --no-install-recommends chromium fonts-wqy-microhei zerofree
 fi
-if ! command -v claude >/dev/null 2>&1; then
-  npm install -g @anthropic-ai/claude-code @playwright/mcp chrome-devtools-mcp
+# Slim down redundant bulk packages (keep compact fonts-wqy-microhei ~5MB instead of 91MB fonts-noto-cjk)
+apt-get purge -y fonts-noto-cjk vim-runtime 2>/dev/null || true
+apt-get autoremove -y --purge 2>/dev/null || true
+if ! npm list -g --depth=0 @playwright/mcp chrome-devtools-mcp >/dev/null 2>&1; then
+  npm install -g @playwright/mcp chrome-devtools-mcp
 fi
-apt-get clean && rm -rf /var/lib/apt/lists/*
+# Explicitly exclude Claude Code from the bundled DMG image so users install official latest on first run
+npm uninstall -g @anthropic-ai/claude-code 2>/dev/null || true
+rm -rf /usr/local/lib/node_modules/@anthropic-ai /usr/lib/node_modules/@anthropic-ai /usr/local/bin/claude /usr/bin/claude \
+  /root/.claude /root/.claude.json /root/.npm /root/.cache \
+  /var/cache/apt/archives/*.deb /var/lib/apt/lists/* \
+  /usr/share/doc/* /usr/share/man/* /usr/share/info/* /usr/share/lintian/* \
+  /var/log/journal/* /core
+# Keep only primary Chromium UI locale packs to save space without affecting web page rendering
+if [ -d /usr/lib/chromium/locales ]; then
+  find /usr/lib/chromium/locales -type f -name '*.pak' \
+    ! -name 'en-US.pak' ! -name 'en-GB.pak' ! -name 'zh-CN.pak' ! -name 'zh-TW.pak' \
+    ! -name 'ja.pak' ! -name 'ko.pak' ! -name 'de.pak' ! -name 'fr.pak' -delete || true
+fi
+apt-get clean || true
 
-echo ">>> [4/6] Writing permanent ClauDaddy guest boot service & VirtioFS auto-mount..."
+cat > /usr/local/bin/claudaddy-claude <<'CLAUDELAUNCHEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
+if ! command -v claude >/dev/null 2>&1; then
+  printf '\n\033[1;33m[ClauDaddy]\033[0m 隔离虚拟机、Node.js、Chromium 与 MCP 已就绪。\n'
+  printf '\033[1;33m[ClauDaddy]\033[0m 首次使用需联网安装最新官方原版 Claude Code（@anthropic-ai/claude-code）…\n\n'
+  if ! npm install -g --no-audit --no-fund @anthropic-ai/claude-code; then
+    printf '\n\033[1;31m[ClauDaddy]\033[0m 官方 Claude Code 安装失败。\n'
+    printf '请点击左下角 \033[1m「⚙ 设置 → 网络与出口 IP」\033[0m：可配置静态住宅/服务器 IP，或两次确认切换为 \033[1m「本机网络直连」\033[0m（保存后实时热生效，无需重启虚拟机）。\n'
+    printf '配置完成后运行 \033[1mclaudaddy-claude\033[0m 即可立即安装并启动。\n\n'
+    exit 1
+  fi
+  hash -r
+  printf '\n\033[1;32m[ClauDaddy]\033[0m 官方原版 Claude Code 安装完成，正在启动…\n'
+  sleep 0.6
+  clear
+fi
+exec claude "$@"
+CLAUDELAUNCHEOF
+chmod +x /usr/local/bin/claudaddy-claude
+
+echo ">>> [4/6] Writing permanent ClauDaddy guest boot service, agent daemon & VirtioFS auto-mount..."
+mkdir -p /usr/local/sbin/agent /usr/local/bin
+install -m 0755 /mnt/export/claudaddy-agent-daemon.js /usr/local/sbin/claudaddy-agent-daemon.js
+install -m 0644 /mnt/export/agent/shared-claude.js /usr/local/sbin/agent/shared-claude.js
+install -m 0644 /mnt/export/agent/status.js /usr/local/sbin/agent/status.js
+install -m 0644 /mnt/export/agent/sessions.js /usr/local/sbin/agent/sessions.js
+install -m 0644 /mnt/export/agent/auth-install.js /usr/local/sbin/agent/auth-install.js
+install -m 0755 /mnt/export/claudaddy-vsock-mcp-proxy /usr/local/bin/claudaddy-vsock-mcp-proxy
 cat > /usr/local/sbin/claudaddy-cdp-bridge.js <<'BRIDGEEOF'
 const net = require('net');
 const server = net.createServer((client) => {
@@ -230,30 +282,42 @@ if [ -f /run/claudaddy-config/env.sh ]; then
   fi
 fi
 
-# 3. Non-destructively merge ClauDaddy managed MCP servers into /root/.claude.json
-#    (preserves oauthAccount, hasCompletedOnboarding, projects, and user custom MCPs!)
+# 3. Sync vsock MCP proxy and safely merge managed MCP servers into /root/.claude.json
+if [ -f /run/claudaddy-config/claudaddy-vsock-mcp-proxy ]; then
+  install -m 0755 /run/claudaddy-config/claudaddy-vsock-mcp-proxy /usr/local/bin/claudaddy-vsock-mcp-proxy 2>/dev/null || true
+fi
 if [ -f /run/claudaddy-config/mcp.json ]; then
   if command -v node >/dev/null 2>&1; then
     node -e '
       const fs = require("fs");
       const dst = "/root/.claude.json";
       const src = "/run/claudaddy-config/mcp.json";
+      let incoming;
+      try {
+        incoming = JSON.parse(fs.readFileSync(src, "utf8"));
+        if (!incoming?.mcpServers || typeof incoming.mcpServers !== "object" || Array.isArray(incoming.mcpServers)) throw new Error("not object");
+      } catch (err) { console.error("[mcp-merge] invalid incoming:", err.message); process.exit(1); }
       let cur = {};
-      try { cur = JSON.parse(fs.readFileSync(dst, "utf8")); } catch {}
-      if (!cur || typeof cur !== "object" || Array.isArray(cur)) cur = {};
-      let incoming = {};
-      try { incoming = JSON.parse(fs.readFileSync(src, "utf8")); } catch {}
+      try {
+        cur = JSON.parse(fs.readFileSync(dst, "utf8"));
+        if (!cur || typeof cur !== "object" || Array.isArray(cur) || ("mcpServers" in cur && (!cur.mcpServers || typeof cur.mcpServers !== "object" || Array.isArray(cur.mcpServers)))) throw new Error("not object");
+      } catch (err) {
+        if (err && err.code === "ENOENT") cur = {};
+        else { console.error("[mcp-merge] preserving invalid .claude.json:", err.message); process.exit(1); }
+      }
       const managed = ["chrome-devtools", "playwright", "claudaddy-apple-bridge"];
-      const nextMcp = { ...(cur.mcpServers && typeof cur.mcpServers === "object" ? cur.mcpServers : {}) };
+      const nextMcp = cur.mcpServers && typeof cur.mcpServers === "object" && !Array.isArray(cur.mcpServers)
+        ? { ...cur.mcpServers } : {};
       for (const k of managed) delete nextMcp[k];
-      if (incoming.mcpServers && typeof incoming.mcpServers === "object") {
+      if (incoming.mcpServers && typeof incoming.mcpServers === "object" && !Array.isArray(incoming.mcpServers)) {
         Object.assign(nextMcp, incoming.mcpServers);
       }
-      const merged = { ...cur, mcpServers: nextMcp };
-      fs.writeFileSync(dst, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+      const tmp = `${dst}.tmp.${process.pid}`;
+      const fd = fs.openSync(tmp, "w", 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify({ ...cur, mcpServers: nextMcp }, null, 2) + "\n"); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+      fs.renameSync(tmp, dst);
     ' || true
-  elif [ ! -f /root/.claude.json ]; then
-    cp /run/claudaddy-config/mcp.json /root/.claude.json
   fi
 fi
 
@@ -295,6 +359,18 @@ if command -v chromium >/dev/null 2>&1; then
     about:blank >/var/log/claudaddy-chromium.log 2>&1 &
   if command -v node >/dev/null 2>&1 && [ -f /usr/local/sbin/claudaddy-cdp-bridge.js ]; then
     nohup node /usr/local/sbin/claudaddy-cdp-bridge.js >/var/log/claudaddy-cdp-bridge.log 2>&1 &
+  fi
+fi
+
+# 6. Launch ClauDaddy local agent daemon on 10.200.0.2:9223 (drives official `claude` GUI bridge)
+if command -v node >/dev/null 2>&1; then
+  pkill -f "claudaddy-agent-daemon.js" 2>/dev/null || true
+  AGENT_JS="/run/claudaddy-config/claudaddy-agent-daemon.js"
+  [ -f "${AGENT_JS}" ] || AGENT_JS="/usr/local/sbin/claudaddy-agent-daemon.js"
+  if [ -f "${AGENT_JS}" ]; then
+    nohup env TZ="${SYNC_TZ}" LANG="${SAFE_LOCALE}" LC_ALL="${SAFE_LOCALE}" \
+      CLAUDADDY_AGENT_TOKEN="${CLAUDADDY_AGENT_TOKEN:-}" \
+      node "${AGENT_JS}" >/var/log/claudaddy-agent.log 2>&1 &
   fi
 fi
 BOOTEOF
@@ -374,7 +450,13 @@ systemctl daemon-reload
 systemctl restart claudaddy-guest.service
 sleep 3
 node -v
-claude --version
+if command -v claude >/dev/null 2>&1; then
+  echo "ERROR: claude should not be bundled in the base image!" >&2
+  exit 1
+fi
+echo "CLAUDE_BUNDLED=false (expected)"
+test -x /usr/local/bin/claudaddy-claude && echo "CLAUDADDY_CLAUDE_LAUNCHER=OK"
+npm list -g --depth=0 || true
 chromium --version
 ss -tlnp | grep 9222 || true
 curl -s http://10.200.0.2:9222/json/version || true
@@ -382,7 +464,18 @@ echo ""
 touch /mnt/export/PROVISION_DONE
 echo "=== CLAUDADDY_PROVISION_COMPLETE ==="
 "#;
-    fs::write(out_share.join("provision.sh"), guest_script)?;
+    fs::create_dir_all(out_share.join("agent"))?;
+    for (rel, content) in [
+        ("claudaddy-agent-daemon.js", include_str!("../../../platform/guest-image/claudaddy-agent-daemon.js")),
+        ("agent/shared-claude.js", include_str!("../../../platform/guest-image/agent/shared-claude.js")),
+        ("agent/status.js", include_str!("../../../platform/guest-image/agent/status.js")),
+        ("agent/sessions.js", include_str!("../../../platform/guest-image/agent/sessions.js")),
+        ("agent/auth-install.js", include_str!("../../../platform/guest-image/agent/auth-install.js")),
+        ("claudaddy-vsock-mcp-proxy", include_str!("../../../platform/guest-image/claudaddy-vsock-mcp-proxy")),
+        ("provision.sh", guest_script),
+    ] {
+        fs::write(out_share.join(rel), content)?;
+    }
 
     let mut child = Command::new(&helper)
         .arg("--config")
@@ -432,16 +525,16 @@ echo "=== CLAUDADDY_PROVISION_COMPLETE ==="
             println!("[Provisioner] LIVE HOST->GUEST CDP PROBE: {cdp:#?}");
             assert!(cdp.available, "Expected VM Chromium CDP to be reachable from macOS host!");
 
-            // Clean ephemeral Chromium profile & wait for clean guest poweroff (clean ext4 unmount!)
+            // Clean ephemeral Chromium profile, logs & caches, then wait for clean guest poweroff (clean ext4 unmount!)
             let _ = stdin
-                .write_all(b"\npkill -f chromium || true; rm -rf /var/lib/claudaddy/chromium-profile/* /root/.claude.json; sync && poweroff\n")
+                .write_all(b"\npkill -f chromium || true; rm -rf /var/lib/claudaddy/chromium-profile/* /root/.claude /root/.claude.json /root/.npm /root/.cache /root/.bash_history /var/log/claudaddy-*.log /tmp/*; sync && poweroff\n")
                 .await;
             let _ = stdin.flush().await;
-            if tokio::time::timeout(Duration::from_secs(15), child.wait()).await.is_err() {
-                if let Some(pid) = child.id() {
-                    unsafe {
-                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                    }
+            if tokio::time::timeout(Duration::from_secs(15), child.wait()).await.is_err()
+                && let Some(pid) = child.id()
+            {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
                 }
             }
             break;
@@ -470,6 +563,6 @@ echo "=== CLAUDADDY_PROVISION_COMPLETE ==="
     }
 
     assert!(verified_cdp, "Provisioning did not complete with live CDP verification");
-    println!("[Provisioner] SUCCESS! Golden Debian 12 arm64 base image with Chromium + Node 22 + Official Claude Code is ready!");
+    println!("[Provisioner] SUCCESS! Golden Debian 12 arm64 all-in-one base image (Chromium + Node 22 + MCP, without Claude Code) is ready!");
     Ok(())
 }

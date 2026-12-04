@@ -42,6 +42,10 @@ impl VmBackend for Wsl2Backend {
             timezone: None,
             chromium_cdp_port: None,
             claude_cli_version: None,
+            cpu_percent: None,
+            memory_used_mb: None,
+            memory_limit_mb: None,
+            vcpu_count: None,
         })
     }
 

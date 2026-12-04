@@ -38,9 +38,49 @@ impl fmt::Display for ProxyScheme {
     }
 }
 
+/// Unified egress decision shared by both the VM tunnel dialer and the host HTTP proxy client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgressRoute {
+    /// Route strictly through the configured static proxy.
+    StaticProxy(StaticProxySpec),
+    /// Route through the detected host system proxy (only when `!enabled && !kill_switch`).
+    HostSystemProxy(StaticProxySpec),
+    /// Route directly through the host network (only when `!enabled && !kill_switch` and no host system proxy).
+    HostDirect,
+}
+
+/// RFC 3986 percent-decoding that decodes `%XX` hex escapes once while preserving literal `+` and `&`.
+pub fn percent_decode_rfc3986(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Parsed static residential proxy endpoint supporting:
 /// - `socks5://user:pass@host:port` / `socks5h://user:pass@host:port`
-/// - `http://user:pass@host:port` / `https://user:pass@host:port`
+/// - `http://user:pass@host:port` / `https://user:pass@host:port` (including default ports 80/443)
 /// - `host:port:user:pass` (shorthand, defaults to SOCKS5 with remote DNS `socks5h://`)
 /// - `user:pass@host:port` (shorthand, defaults to SOCKS5)
 /// - `host:port` (shorthand, defaults to SOCKS5)
@@ -143,16 +183,29 @@ impl StaticProxySpec {
             .ok_or_else(|| GatewayError::InvalidProxySpec(raw.to_string(), "missing host".into()))?
             .to_string();
 
-        let port = parsed.port().ok_or_else(|| {
+        // `url::Url` normalizes default HTTP:80 and HTTPS:443 ports to `port() == None`.
+        // Use `port_or_known_default()` for HTTP/HTTPS while keeping explicit ports required for SOCKS5.
+        let port = match scheme {
+            ProxyScheme::Http | ProxyScheme::Https => parsed.port_or_known_default(),
+            ProxyScheme::Socks5 => parsed.port(),
+        }
+        .ok_or_else(|| {
             GatewayError::InvalidProxySpec(raw.to_string(), "missing explicit port".into())
         })?;
+
+        if port == 0 {
+            return Err(GatewayError::InvalidProxySpec(
+                raw.to_string(),
+                "invalid port 0".into(),
+            ));
+        }
 
         let username = if parsed.username().is_empty() {
             None
         } else {
-            Some(parsed.username().to_string())
+            Some(percent_decode_rfc3986(parsed.username()))
         };
-        let password = parsed.password().map(|p| p.to_string());
+        let password = parsed.password().map(percent_decode_rfc3986);
 
         Ok(Self {
             scheme,
@@ -195,39 +248,173 @@ impl StaticProxySpec {
     }
 }
 
-/// Build an HTTP client for upstream Claude API traffic, strictly enforcing static proxy
-/// routing and Kill Switch fail-closed semantics.
+/// Detect an active local/host system proxy (from `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`
+/// environment variables or macOS `scutil --proxy`), cached for 3s to avoid spawning `scutil`
+/// on every TCP burst. Used when the user explicitly confirms host-network direct mode.
+pub fn detect_host_system_proxy() -> Option<StaticProxySpec> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    static CACHE: OnceLock<Mutex<(Instant, Option<StaticProxySpec>)>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            None,
+        ))
+    });
+    if let Ok(guard) = cache.lock()
+        && guard.0.elapsed() < Duration::from_secs(3)
+    {
+        return guard.1.clone();
+    }
+
+    let mut detected = None;
+    for var in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+            && let Ok(spec) = StaticProxySpec::parse(&val)
+        {
+            detected = Some(spec);
+            break;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    if detected.is_none()
+        && let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        detected = parse_scutil_proxy_output(&text);
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (Instant::now(), detected.clone());
+    }
+    detected
+}
+
+/// Parse `scutil --proxy` output into a `StaticProxySpec` (prefers SOCKS, then HTTPS, then HTTP).
+pub fn parse_scutil_proxy_output(text: &str) -> Option<StaticProxySpec> {
+    let mut kv = std::collections::HashMap::<String, String>::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            kv.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+
+    let try_kind = |enable_key: &str, host_key: &str, port_key: &str, scheme: ProxyScheme| {
+        if kv.get(enable_key).map(String::as_str) != Some("1") {
+            return None;
+        }
+        let host = kv.get(host_key)?.trim().to_string();
+        let port: u16 = kv.get(port_key)?.trim().parse().ok()?;
+        if host.is_empty() || port == 0 {
+            return None;
+        }
+        Some(StaticProxySpec {
+            scheme,
+            host,
+            port,
+            username: None,
+            password: None,
+        })
+    };
+
+    try_kind("SOCKSEnable", "SOCKSProxy", "SOCKSPort", ProxyScheme::Socks5)
+        .or_else(|| try_kind("HTTPSEnable", "HTTPSProxy", "HTTPSPort", ProxyScheme::Http))
+        .or_else(|| try_kind("HTTPEnable", "HTTPProxy", "HTTPPort", ProxyScheme::Http))
+}
+
+/// Single authoritative network-lock / egress policy resolver shared by both the VM L2/L3
+/// gateway tunnel dialer and the host Claude upstream HTTP client.
+///
+/// Policy matrix for `(enabled, kill_switch)`:
+/// - `(false, true)`  -> **LOCKED**: always fail-closed (`KillSwitchBlocked`).
+/// - `(false, false)` -> Host network mode (uses active host system proxy if present, else direct).
+/// - `(true,  true)`  -> Strict static proxy; missing or invalid spec fails closed (`KillSwitchBlocked`).
+/// - `(true,  false)` -> Static proxy required when configured; missing/invalid spec returns error so
+///   both paths behave consistently without silently bypassing the proxy toggle.
+pub fn resolve_egress_route(cfg: &StaticProxyConfig) -> GatewayResult<EgressRoute> {
+    resolve_egress_route_with_sys_proxy(cfg, detect_host_system_proxy)
+}
+
+pub(crate) fn resolve_egress_route_with_sys_proxy<F>(
+    cfg: &StaticProxyConfig,
+    detect_sys: F,
+) -> GatewayResult<EgressRoute>
+where
+    F: FnOnce() -> Option<StaticProxySpec>,
+{
+    if !cfg.enabled {
+        if cfg.kill_switch {
+            return Err(GatewayError::KillSwitchBlocked(
+                "network locked: static proxy is disabled while kill_switch=true".to_string(),
+            ));
+        }
+        return Ok(match detect_sys() {
+            Some(sys_proxy) => EgressRoute::HostSystemProxy(sys_proxy),
+            None => EgressRoute::HostDirect,
+        });
+    }
+
+    let raw = cfg.raw_spec.as_deref().unwrap_or("").trim();
+    if raw.is_empty() {
+        return Err(if cfg.kill_switch {
+            GatewayError::KillSwitchBlocked(
+                "static proxy enabled with kill_switch=true, but no proxy address configured"
+                    .to_string(),
+            )
+        } else {
+            GatewayError::InvalidProxySpec(
+                String::new(),
+                "static proxy enabled but proxy address is empty".to_string(),
+            )
+        });
+    }
+
+    let spec = StaticProxySpec::parse(raw).map_err(|e| {
+        if cfg.kill_switch {
+            GatewayError::KillSwitchBlocked(e.to_string())
+        } else {
+            e
+        }
+    })?;
+    Ok(EgressRoute::StaticProxy(spec))
+}
+
+/// Build an HTTP client for upstream Claude API traffic, strictly enforcing the unified
+/// static proxy routing and Kill Switch fail-closed policy.
 pub fn build_upstream_http_client(
     cfg: &StaticProxyConfig,
     connect_timeout: Duration,
 ) -> GatewayResult<reqwest::Client> {
+    let route = resolve_egress_route(cfg)?;
     let mut builder = reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .pool_idle_timeout(Duration::from_secs(60))
         .tcp_keepalive(Duration::from_secs(30));
 
-    if cfg.enabled {
-        let raw = cfg.raw_spec.as_deref().unwrap_or("").trim();
-        if raw.is_empty() {
-            if cfg.kill_switch {
-                return Err(GatewayError::KillSwitchBlocked(
-                    "static proxy enabled with kill_switch=true, but no proxy address configured"
-                        .to_string(),
-                ));
-            }
-        } else {
-            let spec = StaticProxySpec::parse(raw).map_err(|e| {
-                if cfg.kill_switch {
-                    GatewayError::KillSwitchBlocked(e.to_string())
-                } else {
-                    e
-                }
-            })?;
+    match route {
+        EgressRoute::StaticProxy(spec) => {
             builder = builder.proxy(spec.to_reqwest_proxy()?);
         }
-    } else {
-        // Explicit direct mode when static proxy is not enabled (Phase 1 local standalone).
-        builder = builder.no_proxy();
+        EgressRoute::HostSystemProxy(sys_proxy) => {
+            let proxy = sys_proxy
+                .to_reqwest_proxy()?
+                .no_proxy(reqwest::NoProxy::from_string("localhost,127.0.0.1,[::1]"));
+            builder = builder.proxy(proxy);
+        }
+        EgressRoute::HostDirect => {
+            builder = builder.no_proxy();
+        }
     }
 
     Ok(builder.build()?)
@@ -249,7 +436,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_all_supported_proxy_formats() {
+    fn parses_all_supported_proxy_formats_and_default_ports_and_percent_credentials() {
         let p1 = StaticProxySpec::parse("203.0.113.10:1080:alice:secret1234").unwrap();
         assert_eq!(p1.scheme, ProxyScheme::Socks5);
         assert_eq!(p1.host, "203.0.113.10");
@@ -261,10 +448,20 @@ mod tests {
             "socks5://alice:secr****1234@203.0.113.10:1080"
         );
 
-        let p2 = StaticProxySpec::parse("http://bob:pass@proxy.example.com:8080").unwrap();
+        let p2 = StaticProxySpec::parse("http://bob%40corp:p%40ss+1%262@proxy.example.com:80").unwrap();
         assert_eq!(p2.scheme, ProxyScheme::Http);
-        assert_eq!(p2.host, "proxy.example.com");
-        assert_eq!(p2.port, 8080);
+        assert_eq!(p2.port, 80);
+        assert_eq!(p2.username.as_deref(), Some("bob@corp"));
+        assert_eq!(p2.password.as_deref(), Some("p@ss+1&2"));
+
+        let p_https = StaticProxySpec::parse("https://proxy.example.com:443").unwrap();
+        assert_eq!(p_https.scheme, ProxyScheme::Https);
+        assert_eq!(p_https.port, 443);
+
+        // SOCKS5 without explicit port must still fail
+        assert!(StaticProxySpec::parse("socks5://proxy.example.com").is_err());
+        // Port 0 must fail
+        assert!(StaticProxySpec::parse("http://proxy.example.com:0").is_err());
 
         let p3 = StaticProxySpec::parse("127.0.0.1:10808").unwrap();
         assert_eq!(p3.scheme, ProxyScheme::Socks5);
@@ -273,14 +470,84 @@ mod tests {
     }
 
     #[test]
-    fn kill_switch_blocks_enabled_empty_proxy() {
-        let cfg = StaticProxyConfig {
+    fn resolve_egress_route_covers_all_four_enabled_kill_switch_combinations() {
+        // 1. (!enabled, kill_switch=true) -> LOCKED
+        let locked = StaticProxyConfig::default();
+        assert!(!locked.enabled && locked.kill_switch);
+        assert!(matches!(
+            resolve_egress_route_with_sys_proxy(&locked, || None),
+            Err(GatewayError::KillSwitchBlocked(_))
+        ));
+        assert!(matches!(
+            build_upstream_http_client(&locked, Duration::from_secs(5)),
+            Err(GatewayError::KillSwitchBlocked(_))
+        ));
+
+        // 2. (!enabled, kill_switch=false) -> HostDirect or HostSystemProxy
+        let direct = StaticProxyConfig {
+            enabled: false,
+            kill_switch: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_egress_route_with_sys_proxy(&direct, || None).unwrap(),
+            EgressRoute::HostDirect
+        );
+        let sys = StaticProxySpec::parse("socks5://127.0.0.1:7891").unwrap();
+        assert_eq!(
+            resolve_egress_route_with_sys_proxy(&direct, || Some(sys.clone())).unwrap(),
+            EgressRoute::HostSystemProxy(sys)
+        );
+
+        // 3. (enabled, kill_switch=true) -> StaticProxy or KillSwitchBlocked when empty
+        let enabled_empty_locked = StaticProxyConfig {
             enabled: true,
             raw_spec: None,
             kill_switch: true,
             ..Default::default()
         };
-        let res = build_upstream_http_client(&cfg, Duration::from_secs(5));
-        assert!(matches!(res, Err(GatewayError::KillSwitchBlocked(_))));
+        assert!(matches!(
+            resolve_egress_route_with_sys_proxy(&enabled_empty_locked, || None),
+            Err(GatewayError::KillSwitchBlocked(_))
+        ));
+        let enabled_valid = StaticProxyConfig {
+            enabled: true,
+            raw_spec: Some("http://127.0.0.1:8080".into()),
+            kill_switch: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_egress_route_with_sys_proxy(&enabled_valid, || None),
+            Ok(EgressRoute::StaticProxy(_))
+        ));
+
+        // 4. (enabled, kill_switch=false) -> StaticProxy when valid, InvalidProxySpec when empty
+        let enabled_empty_unlocked = StaticProxyConfig {
+            enabled: true,
+            raw_spec: None,
+            kill_switch: false,
+            ..Default::default()
+        };
+        assert!(matches!(
+            resolve_egress_route_with_sys_proxy(&enabled_empty_unlocked, || None),
+            Err(GatewayError::InvalidProxySpec(_, _))
+        ));
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_output() {
+        let disabled = "<dictionary> {\n  HTTPEnable : 0\n  HTTPSEnable : 0\n  SOCKSEnable : 0\n}\n";
+        assert!(parse_scutil_proxy_output(disabled).is_none());
+
+        let clash_http = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 7890\n  HTTPProxy : 127.0.0.1\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 0\n}\n";
+        let p = parse_scutil_proxy_output(clash_http).unwrap();
+        assert_eq!(p.scheme, ProxyScheme::Http);
+        assert_eq!(p.host, "127.0.0.1");
+        assert_eq!(p.port, 7890);
+
+        let clash_socks = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 7890\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 7891\n  SOCKSProxy : 127.0.0.1\n}\n";
+        let s = parse_scutil_proxy_output(clash_socks).unwrap();
+        assert_eq!(s.scheme, ProxyScheme::Socks5);
+        assert_eq!(s.port, 7891);
     }
 }

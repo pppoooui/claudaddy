@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 #[derive(Debug, Error)]
@@ -31,6 +33,10 @@ pub type BridgeResult<T> = Result<T, BridgeError>;
 pub struct BridgePolicy {
     pub enabled: bool,
     pub authorized_dirs: Vec<PathBuf>,
+    /// Optional mapping of guest mount points (e.g. `/workspace/repo`) -> authorized host paths
+    /// so tools invoked from inside the VM can pass guest working directories directly.
+    #[serde(default)]
+    pub guest_to_host_mounts: Vec<(String, PathBuf)>,
     pub timeout_secs: u64,
 }
 
@@ -39,6 +45,7 @@ impl Default for BridgePolicy {
         Self {
             enabled: false,
             authorized_dirs: Vec::new(),
+            guest_to_host_mounts: Vec::new(),
             timeout_secs: 300,
         }
     }
@@ -69,10 +76,11 @@ impl AppleHostBridge {
         cfg!(target_os = "macos")
     }
 
-    /// Validate that `candidate` (canonicalized) is strictly inside one of the profile's
-    /// authorized project folders (blocking `..` traversal and symlink escapes).
+    /// Translate a guest `/workspace/<mount>` path (if matched) to its authorized host path,
+    /// then validate that the canonicalized path lies strictly inside an authorized directory.
     pub fn validate_authorized_path(&self, candidate: &Path) -> BridgeResult<PathBuf> {
-        let canonical = fs::canonicalize(candidate).map_err(|_| {
+        let translated = self.translate_guest_path(candidate);
+        let canonical = fs::canonicalize(&translated).map_err(|_| {
             BridgeError::UnauthorizedPath(format!(
                 "{} (does not exist or cannot be resolved)",
                 candidate.display()
@@ -90,6 +98,20 @@ impl AppleHostBridge {
         Err(BridgeError::UnauthorizedPath(
             canonical.display().to_string(),
         ))
+    }
+
+    fn translate_guest_path(&self, candidate: &Path) -> PathBuf {
+        let raw = candidate.to_string_lossy();
+        for (guest_prefix, host_root) in &self.policy.guest_to_host_mounts {
+            let clean_prefix = guest_prefix.trim_end_matches('/');
+            if raw == clean_prefix {
+                return host_root.clone();
+            }
+            if let Some(rest) = raw.strip_prefix(&format!("{clean_prefix}/")) {
+                return host_root.join(rest);
+            }
+        }
+        candidate.to_path_buf()
     }
 
     fn ensure_ready(&self) -> BridgeResult<()> {
@@ -119,6 +141,12 @@ impl AppleHostBridge {
                     },
                     "capabilities": { "tools": {} }
                 }
+            }),
+
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {}
             }),
 
             "tools/list" => json!({
@@ -247,22 +275,71 @@ impl AppleHostBridge {
         };
 
         let timeout = Duration::from_secs(self.policy.timeout_secs.max(5));
-        let fut = Command::new(binary)
-            .args(&final_args)
-            .current_dir(&safe_cwd)
-            .output();
-
-        let output = tokio::time::timeout(timeout, fut)
-            .await
-            .map_err(|_| BridgeError::Execution("host bridge command timed out".into()))?
-            .map_err(|e| BridgeError::Execution(e.to_string()))?;
-
-        Ok(BridgeExecOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        run_command_with_timeout(binary, &final_args, &safe_cwd, timeout).await
     }
+}
+
+/// Spawn a command in its own process group with `kill_on_drop(true)`.
+/// On timeout, explicitly kills the entire process group (including grandchildren spawned by
+/// `xcodebuild`/`swift`) and reaps the child so no runaway build continues writing files.
+async fn run_command_with_timeout(
+    binary: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout: Duration,
+) -> BridgeResult<BridgeExecOutput> {
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| BridgeError::Execution(e.to_string()))?;
+
+    let child_pid = child.id();
+    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
+    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let collect = async {
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout_pipe.read_to_end(&mut stdout_bytes),
+            stderr_pipe.read_to_end(&mut stderr_bytes)
+        )?;
+        Ok::<_, std::io::Error>(status)
+    };
+    let status = match tokio::time::timeout(timeout, collect).await {
+        Ok(res) => res.map_err(|e| BridgeError::Execution(e.to_string()))?,
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                // Kill entire process group (child + any grandchildren)
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(BridgeError::Execution(
+                "host bridge command timed out (process group terminated)".into(),
+            ));
+        }
+    };
+
+
+    Ok(BridgeExecOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    })
 }
 
 fn validate_swift_args(args: &[String]) -> BridgeResult<()> {
@@ -301,7 +378,14 @@ fn validate_simctl_args(args: &[String]) -> BridgeResult<()> {
         .ok_or_else(|| BridgeError::DisallowedCommand("empty simctl arguments".into()))?;
     if !matches!(
         first,
-        "list" | "boot" | "shutdown" | "install" | "launch" | "terminate" | "io" | "get_app_container"
+        "list"
+            | "boot"
+            | "shutdown"
+            | "install"
+            | "launch"
+            | "terminate"
+            | "io"
+            | "get_app_container"
     ) {
         return Err(BridgeError::DisallowedCommand(format!(
             "simctl subcommand '{first}' is not whitelisted"
@@ -323,24 +407,25 @@ mod tests {
         let bridge = AppleHostBridge::new(BridgePolicy {
             enabled: true,
             authorized_dirs: vec![authorized.path().to_path_buf()],
+            guest_to_host_mounts: vec![(
+                "/workspace/my-app".into(),
+                authorized.path().to_path_buf(),
+            )],
             timeout_secs: 30,
         });
 
-        // 1. Reject unauthorized directory
         let err = bridge
             .execute_whitelisted_tool("apple_swift", forbidden.path(), &["--version".into()])
             .await
             .unwrap_err();
         assert!(matches!(err, BridgeError::UnauthorizedPath(_)));
 
-        // 2. Reject non-whitelisted subcommand
         let err2 = bridge
             .execute_whitelisted_tool("apple_swift", authorized.path(), &["run".into()])
             .await
             .unwrap_err();
         assert!(matches!(err2, BridgeError::DisallowedCommand(_)));
 
-        // 3. Reject unknown tool via MCP JSON-RPC
         let bad_rpc = bridge
             .handle_mcp_jsonrpc(&json!({
                 "jsonrpc": "2.0",
@@ -354,15 +439,55 @@ mod tests {
             .await;
         assert!(bad_rpc.get("error").is_some());
 
-        // 4. Real `swift --version` executes cleanly on macOS inside authorized dir!
         #[cfg(target_os = "macos")]
         {
+            // Also verifies guest `/workspace/my-app` translates to authorized host path!
             let res = bridge
-                .execute_whitelisted_tool("apple_swift", authorized.path(), &["--version".into()])
+                .execute_whitelisted_tool(
+                    "apple_swift",
+                    Path::new("/workspace/my-app"),
+                    &["--version".into()],
+                )
                 .await
                 .unwrap();
             assert_eq!(res.exit_code, 0);
             assert!(res.stdout.contains("Swift"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_child_and_grandchild_process_group() {
+        let tmp = TempDir::new().unwrap();
+        let marker = tmp.path().join("written_after_timeout.txt");
+        let pid_file = tmp.path().join("grandchild.pid");
+        let script = format!(
+            "(sleep 2 && echo LEAKED > '{}') & echo $! > '{}'; wait",
+            marker.display(),
+            pid_file.display()
+        );
+
+        let err = run_command_with_timeout(
+            "/bin/sh",
+            &["-c".into(), script],
+            tmp.path(),
+            Duration::from_millis(250),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+
+        // Wait briefly past when the killed grandchild would have written the file
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if let Ok(raw_pid) = fs::read_to_string(&pid_file)
+            && let Ok(gpid) = raw_pid.trim().parse::<libc::pid_t>()
+        {
+            let alive = unsafe { libc::kill(gpid, 0) } == 0;
+            assert!(!alive, "grandchild process {gpid} must be terminated on timeout");
+        }
+        assert!(
+            !marker.exists(),
+            "timed-out child process must not continue writing files"
+        );
     }
 }

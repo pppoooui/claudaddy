@@ -38,11 +38,16 @@ jobs:
           mkdir -p ../../apps/desktop/src-tauri/binaries
           cp .build/release/claudaddy-vz-helper ../../apps/desktop/src-tauri/binaries/claudaddy-vz-helper-aarch64-apple-darwin
 
+      - name: Ensure sing-box sidecar for target architecture
+        run: bash scripts/ensure_singbox_sidecar.sh aarch64-apple-darwin
+
       - name: Build desktop frontend
         run: |
           cd apps/desktop
           npm ci
           npm run build
 
-      - name: Run Tauri backend strict Clippy
-        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml -- -D warnings
+      - name: Run Tauri backend tests and strict Clippy
+        run: |
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings

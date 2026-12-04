@@ -46,6 +46,14 @@ pub struct VmStatus {
     pub timezone: Option<String>,
     pub chromium_cdp_port: Option<u16>,
     pub claude_cli_version: Option<String>,
+    #[serde(default)]
+    pub cpu_percent: Option<f32>,
+    #[serde(default)]
+    pub memory_used_mb: Option<u64>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub vcpu_count: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -167,7 +167,8 @@ impl TranslationEngine {
             &self.target_lang,
             &ns,
             &masked.masked,
-        ) && let Ok(restored) = masked.restore(&cached_masked)
+        ) && !cached_masked.trim().is_empty()
+            && let Ok(restored) = masked.restore(&cached_masked)
         {
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
             return format!("{lead_ws}{md_prefix}{restored}{trail_ws}");
@@ -187,8 +188,15 @@ impl TranslationEngine {
         match self.translator.translate(&req).await {
             Ok(translated_masked) => {
                 let cleaned = translated_masked.trim();
+                if cleaned.is_empty() {
+                    warn!("downstream translator returned empty text; falling back to original");
+                    self.metrics
+                        .translator_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    return raw.to_string();
+                }
                 match masked.restore(cleaned) {
-                    Ok(restored) => {
+                    Ok(restored) if !restored.trim().is_empty() => {
                         let _ = self.cache.put_translation(
                             TranslationDirection::EnglishToTarget,
                             &self.target_lang,
@@ -197,6 +205,13 @@ impl TranslationEngine {
                             cleaned,
                         );
                         format!("{lead_ws}{md_prefix}{restored}{trail_ws}")
+                    }
+                    Ok(_) => {
+                        warn!("downstream restored translation was empty; falling back to original");
+                        self.metrics
+                            .translator_fallbacks
+                            .fetch_add(1, Ordering::Relaxed);
+                        raw.to_string()
                     }
                     Err(e) => {
                         warn!(error = %e, "downstream placeholder integrity failed; falling back to original");
@@ -350,5 +365,41 @@ mod tests {
     fn formats_bilingual_cleanly() {
         let out = format_bilingual_segment("  I fixed the bug.\n", "  我修复了这个错误。\n");
         assert_eq!(out, "  I fixed the bug.\n  > 我修复了这个错误。\n");
+    }
+
+    struct EmptyMockTranslator(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Translator for EmptyMockTranslator {
+        async fn translate(
+            &self,
+            _req: &TranslationRequest,
+        ) -> crate::error::ProxyResult<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok("   ".to_string())
+        }
+
+        fn cache_namespace(&self) -> String {
+            "empty-mock".to_string()
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_downstream_translation_falls_back_to_original_and_is_not_cached() {
+        let mock = Arc::new(EmptyMockTranslator(std::sync::atomic::AtomicUsize::new(0)));
+        let cache = ProfileCache::open_in_memory("empty-test").unwrap();
+        let engine = TranslationEngine::new(mock.clone(), cache, "zh-CN", "English".into());
+
+        let first = engine
+            .render_prose_for_mode("I fixed the bug.\n", TranslationMode::ZhOnly)
+            .await;
+        let second = engine
+            .render_prose_for_mode("I fixed the bug.\n", TranslationMode::Bilingual)
+            .await;
+
+        assert_eq!(first, "I fixed the bug.\n");
+        assert_eq!(second, "I fixed the bug.\n");
+        assert_eq!(mock.0.load(Ordering::SeqCst), 2, "empty translation must not be cached");
+        assert_eq!(engine.metrics().snapshot().translator_fallbacks, 2);
     }
 }

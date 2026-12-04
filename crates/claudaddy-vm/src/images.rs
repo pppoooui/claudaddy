@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,8 +11,20 @@ use sha2::{Digest, Sha256};
 
 use crate::backend::{VmError, VmResult};
 
+mod bundle;
+mod publish;
+
+use bundle::install_from_bundle_blocking;
+
 pub const DEFAULT_RELEASE_MANIFEST_URL: &str =
     "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.tar.xz";
+pub const ROOTFS_FILENAME: &str = "debian-arm64-base.raw";
+pub const KERNEL_FILENAME: &str = "vmlinuz";
+pub const INITRD_FILENAME: &str = "initrd.img";
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageFileEntry {
@@ -20,6 +33,10 @@ pub struct ImageFileEntry {
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compressed_name: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub compressed_size_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +58,104 @@ pub struct BaseImageStatus {
     pub missing_files: Vec<String>,
     pub installed_version: Option<String>,
     pub default_manifest_url: String,
+    pub bundled_available: bool,
+    pub bundled_version: Option<String>,
+}
+
+fn is_valid_bundle_dir(dir: &Path) -> bool {
+    if !dir.is_dir() || !dir.join("manifest.json").is_file() {
+        return false;
+    }
+    dir.join("debian-arm64-base.raw.zst").is_file() || dir.join(ROOTFS_FILENAME).is_file()
+}
+
+/// Locate the offline pre-baked VM base image bundled inside `ClauDaddy.app/Contents/Resources/vm-image/`
+/// (or overridden via `CLAUDADDY_BUNDLED_IMAGE_DIR` for testing/dev).
+pub fn resolve_bundled_image_dir() -> Option<PathBuf> {
+    if let Some(env_dir) = std::env::var_os("CLAUDADDY_BUNDLED_IMAGE_DIR") {
+        let candidate = PathBuf::from(env_dir);
+        if is_valid_bundle_dir(&candidate) {
+            return Some(candidate);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(macos_dir) = exe.parent()
+    {
+        if let Some(contents_dir) = macos_dir.parent() {
+            let candidate = contents_dir.join("Resources").join("vm-image");
+            if is_valid_bundle_dir(&candidate) {
+                return Some(candidate);
+            }
+        }
+        let sibling = macos_dir.join("vm-image");
+        if is_valid_bundle_dir(&sibling) {
+            return Some(sibling);
+        }
+    }
+
+    None
+}
+
+pub(crate) fn validate_safe_filename(name: &str) -> VmResult<()> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(VmError::Runtime(format!(
+            "unsafe manifest filename rejected: {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that an image manifest contains the required boot files before publishing:
+/// - Must include `debian-arm64-base.raw` (no empty/diskless manifests).
+/// - If either `vmlinuz` or `initrd.img` is listed, BOTH must be present.
+/// - No duplicate or unsafe filenames; when `require_sha256` is true, every file needs a valid hex SHA-256.
+pub(crate) fn validate_manifest_completeness(
+    manifest: &ImageManifest,
+    require_sha256: bool,
+) -> VmResult<()> {
+    if manifest.files.is_empty() {
+        return Err(VmError::Runtime(
+            "image manifest has empty file list (missing required root disk)".into(),
+        ));
+    }
+
+    let mut seen = HashSet::new();
+    for entry in &manifest.files {
+        validate_safe_filename(&entry.name)?;
+        if !seen.insert(entry.name.as_str()) {
+            return Err(VmError::Runtime(format!(
+                "duplicate file entry in image manifest: {}",
+                entry.name
+            )));
+        }
+        if require_sha256 {
+            let hex_s = entry.sha256.trim();
+            if hex_s.len() != 64 || !hex_s.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(VmError::Runtime(format!(
+                    "manifest entry '{}' has missing or invalid SHA-256 checksum",
+                    entry.name
+                )));
+            }
+        }
+    }
+
+    if !seen.contains(ROOTFS_FILENAME) {
+        return Err(VmError::Runtime(format!(
+            "image manifest missing required root disk '{ROOTFS_FILENAME}'"
+        )));
+    }
+
+    let has_kernel = seen.contains(KERNEL_FILENAME);
+    let has_initrd = seen.contains(INITRD_FILENAME);
+    if has_kernel != has_initrd {
+        return Err(VmError::Runtime(
+            "image manifest must include both 'vmlinuz' and 'initrd.img' for direct Linux boot"
+                .into(),
+        ));
+    }
+
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,7 +167,7 @@ pub struct ImageDownloadProgress {
 }
 
 /// Manages the local Debian arm64 (macOS) / x64 (Windows) base image store with
-/// atomic downloads and strict SHA-256 verification.
+/// staged atomic publication and strict SHA-256 verification.
 #[derive(Debug, Clone)]
 pub struct BaseImageManager {
     image_dir: PathBuf,
@@ -81,60 +196,109 @@ impl BaseImageManager {
     }
 
     pub fn kernel_path(&self) -> PathBuf {
-        self.image_dir.join("vmlinuz")
+        publish::active_dir(&self.image_dir).join(KERNEL_FILENAME)
     }
 
     pub fn initrd_path(&self) -> PathBuf {
-        self.image_dir.join("initrd.img")
+        publish::active_dir(&self.image_dir).join(INITRD_FILENAME)
     }
 
     pub fn rootfs_path(&self) -> PathBuf {
-        self.image_dir.join("debian-arm64-base.raw")
+        publish::active_dir(&self.image_dir).join(ROOTFS_FILENAME)
     }
 
     pub fn manifest_path(&self) -> PathBuf {
-        self.image_dir.join("manifest.json")
+        publish::active_dir(&self.image_dir).join("manifest.json")
     }
 
     pub fn inspect_local_status(&self) -> BaseImageStatus {
-        let has_rootfs = self.rootfs_path().exists();
-        let has_kernel = self.kernel_path().exists() && self.initrd_path().exists();
+        let generation = publish::active_dir(&self.image_dir);
+        let has_rootfs = generation.join(ROOTFS_FILENAME).exists();
+        let has_kernel = generation.join(KERNEL_FILENAME).exists() && generation.join(INITRD_FILENAME).exists();
 
-        // Single-disk UEFI Debian 12 arm64 image (`debian-arm64-base.raw`) boots directly via
-        // VZEFIBootLoader without requiring separate kernel/initrd extraction!
         let (ready, boot_mode, missing) = if has_rootfs && has_kernel {
             (true, "linux".to_string(), Vec::new())
         } else if has_rootfs {
             (true, "efi".to_string(), Vec::new())
         } else {
-            (
-                false,
-                "efi".to_string(),
-                vec!["debian-arm64-base.raw".to_string()],
-            )
+            (false, "efi".to_string(), vec![ROOTFS_FILENAME.to_string()])
         };
 
-        let installed_version = fs::read_to_string(self.manifest_path())
-            .ok()
+        let installed_version = if ready {
+            fs::read_to_string(generation.join("manifest.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<ImageManifest>(&raw).ok())
+                .map(|m| m.version)
+                .or_else(|| Some("debian-12-arm64".to_string()))
+        } else {
+            None
+        };
+
+        let bundled_dir = resolve_bundled_image_dir();
+        let bundled_version = bundled_dir
+            .as_ref()
+            .and_then(|d| fs::read_to_string(d.join("manifest.json")).ok())
             .and_then(|raw| serde_json::from_str::<ImageManifest>(&raw).ok())
-            .map(|m| m.version)
-            .or_else(|| has_rootfs.then(|| "debian-12-arm64".to_string()));
+            .map(|m| m.version);
 
         BaseImageStatus {
             ready,
             boot_mode,
             image_dir: self.image_dir.display().to_string(),
-            kernel_path: self.kernel_path().display().to_string(),
-            initrd_path: self.initrd_path().display().to_string(),
-            rootfs_path: self.rootfs_path().display().to_string(),
+            kernel_path: generation.join(KERNEL_FILENAME).display().to_string(),
+            initrd_path: generation.join(INITRD_FILENAME).display().to_string(),
+            rootfs_path: generation.join(ROOTFS_FILENAME).display().to_string(),
             missing_files: missing,
             installed_version,
             default_manifest_url: DEFAULT_RELEASE_MANIFEST_URL.to_string(),
+            bundled_available: bundled_dir.is_some(),
+            bundled_version,
         }
     }
 
+    pub async fn install_from_bundle<F>(
+        &self,
+        bundle_dir: &Path,
+        on_progress: F,
+    ) -> VmResult<BaseImageStatus>
+    where
+        F: Fn(ImageDownloadProgress) + Send + Sync + 'static,
+    {
+        let image_dir = self.image_dir.clone();
+        let bundle_dir = bundle_dir.to_path_buf();
+        let mgr = self.clone();
+
+        tokio::task::spawn_blocking(move || {
+            install_from_bundle_blocking(&image_dir, &bundle_dir, &on_progress)?;
+            let status = mgr.inspect_local_status();
+            if !status.ready {
+                return Err(VmError::Runtime(
+                    "bundled image installation did not produce a bootable root disk".into(),
+                ));
+            }
+            Ok(status)
+        })
+        .await
+        .map_err(|e| VmError::Runtime(format!("bundle extraction task failed: {e}")))?
+    }
+
+    pub async fn install_bundled_if_available<F>(
+        &self,
+        on_progress: F,
+    ) -> VmResult<Option<BaseImageStatus>>
+    where
+        F: Fn(ImageDownloadProgress) + Send + Sync + 'static,
+    {
+        let Some(bundle_dir) = resolve_bundled_image_dir() else {
+            return Ok(None);
+        };
+        let status = self.install_from_bundle(&bundle_dir, on_progress).await?;
+        Ok(Some(status))
+    }
+
     /// Download either a direct `.tar.xz` official Debian arm64 cloud image OR a `manifest.json`
-    /// multi-file release bundle, verifying checksums and unpacking atomically.
+    /// multi-file release bundle, verifying every file inside an isolated staging directory
+    /// before switching the active image files.
     pub async fn download_and_verify<F>(
         &self,
         source_url: Option<&str>,
@@ -152,111 +316,12 @@ impl BaseImageManager {
             .build()
             .map_err(|e| VmError::Runtime(e.to_string()))?;
 
-        // Path A: Direct `.tar.xz` official Debian cloud image
         if url.ends_with(".tar.xz") {
-            let archive_url =
-                reqwest::Url::parse(url).map_err(|e| VmError::Runtime(e.to_string()))?;
-            if archive_url.scheme() != "https" {
-                return Err(VmError::Runtime("image archives require HTTPS".into()));
-            }
-            let filename = archive_url
-                .path_segments()
-                .and_then(|mut parts| parts.next_back())
-                .ok_or_else(|| VmError::Runtime("missing archive name".into()))?;
-            let sums_url = archive_url
-                .join("SHA512SUMS")
-                .map_err(|e| VmError::Runtime(e.to_string()))?;
-            let sums = client
-                .get(sums_url)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| VmError::Runtime(e.to_string()))?
-                .text()
-                .await
-                .map_err(|e| VmError::Runtime(e.to_string()))?;
-            let expected = sums
-                .lines()
-                .find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    let hash = fields.next()?;
-                    let name = fields.next()?.trim_start_matches('*');
-                    (name == filename
-                        && hash.len() == 128
-                        && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .then_some(hash)
-                })
-                .ok_or_else(|| VmError::Runtime("missing archive SHA-512 checksum".into()))?;
-            let staging = tempfile::tempdir_in(&self.image_dir)
-                .map_err(|e| VmError::Runtime(e.to_string()))?;
-            let archive_part = staging.path().join("archive.part");
-            let mut digest = sha2::Sha512::new();
-            let resp = client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| VmError::Runtime(format!("download failed: {e}")))?
-                .error_for_status()
-                .map_err(|e| VmError::Runtime(format!("HTTP error: {e}")))?;
-
-            let total = resp.content_length().unwrap_or(0);
-            let mut out =
-                File::create(&archive_part).map_err(|e| VmError::Runtime(e.to_string()))?;
-            let mut downloaded = 0u64;
-            let mut stream = resp.bytes_stream();
-
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk.map_err(|e| VmError::Runtime(format!("stream error: {e}")))?;
-                digest.update(&bytes);
-                out.write_all(&bytes)
-                    .map_err(|e| VmError::Runtime(e.to_string()))?;
-                downloaded += bytes.len() as u64;
-                on_progress(ImageDownloadProgress {
-                    file_name: "debian-12-nocloud-arm64.tar.xz".into(),
-                    downloaded_bytes: downloaded,
-                    total_bytes: total,
-                    stage: "downloading".into(),
-                });
-            }
-            out.flush().map_err(|e| VmError::Runtime(e.to_string()))?;
-            drop(out);
-            if !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected) {
-                return Err(VmError::Runtime("archive SHA-512 mismatch".into()));
-            }
-
-            on_progress(ImageDownloadProgress {
-                file_name: "debian-arm64-base.raw".into(),
-                downloaded_bytes: downloaded,
-                total_bytes: total,
-                stage: "extracting".into(),
-            });
-
-            let status = tokio::process::Command::new("tar")
-                .arg("-xJf")
-                .arg(&archive_part)
-                .arg("-C")
-                .arg(staging.path())
-                .arg("disk.raw")
-                .status()
-                .await
-                .map_err(|e| VmError::Runtime(format!("tar extraction failed: {e}")))?;
-            let _ = fs::remove_file(&archive_part);
-            if !status.success() {
-                return Err(VmError::Runtime("tar returned non-zero status".into()));
-            }
-
-            let extracted = staging.path().join("disk.raw");
-            let metadata =
-                fs::symlink_metadata(&extracted).map_err(|e| VmError::Runtime(e.to_string()))?;
-            if !metadata.is_file() || metadata.len() == 0 {
-                return Err(VmError::Runtime("invalid disk.raw in image archive".into()));
-            }
-            fs::rename(&extracted, self.rootfs_path())
-                .map_err(|e| VmError::Runtime(e.to_string()))?;
-            return Ok(self.inspect_local_status());
+            return self
+                .download_tar_xz(&client, url, &mut on_progress)
+                .await;
         }
 
-        // Path B: JSON manifest with per-file SHA-256 verification
         on_progress(ImageDownloadProgress {
             file_name: "manifest.json".into(),
             downloaded_bytes: 0,
@@ -275,15 +340,18 @@ impl BaseImageManager {
             .await
             .map_err(|e| VmError::Runtime(format!("invalid manifest JSON: {e}")))?;
 
+        validate_manifest_completeness(&manifest, true)?;
+
+        // Stage ALL downloads into a temporary directory so a failure on any later file
+        // NEVER leaves a mismatched mix of new kernel + old rootfs in `self.image_dir`.
+        let staging =
+            tempfile::tempdir_in(&self.image_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
+        let previous = publish::active_dir(&self.image_dir);
         for entry in &manifest.files {
-            if entry.name.contains('/') || entry.name.contains('\\') || entry.name.contains("..") {
-                return Err(VmError::Runtime(format!(
-                    "unsafe manifest filename rejected: {}",
-                    entry.name
-                )));
-            }
-            let target = self.image_dir.join(&entry.name);
-            if target.exists() && verify_file_sha256(&target, &entry.sha256)? {
+            let final_target = previous.join(&entry.name);
+            if final_target.exists() && verify_file_sha256(&final_target, &entry.sha256)? {
+                fs::hard_link(&final_target, staging.path().join(&entry.name))
+                    .map_err(|e| VmError::Runtime(e.to_string()))?;
                 on_progress(ImageDownloadProgress {
                     file_name: entry.name.clone(),
                     downloaded_bytes: entry.size_bytes,
@@ -293,7 +361,7 @@ impl BaseImageManager {
                 continue;
             }
 
-            let part = self.image_dir.join(format!("{}.part", entry.name));
+            let staged_file = staging.path().join(&entry.name);
             let resp = client
                 .get(&entry.url)
                 .send()
@@ -303,7 +371,8 @@ impl BaseImageManager {
                 .map_err(|e| VmError::Runtime(format!("HTTP error for {}: {e}", entry.name)))?;
 
             let total = resp.content_length().unwrap_or(entry.size_bytes);
-            let mut out = File::create(&part).map_err(|e| VmError::Runtime(e.to_string()))?;
+            let mut out =
+                File::create(&staged_file).map_err(|e| VmError::Runtime(e.to_string()))?;
             let mut hasher = Sha256::new();
             let mut downloaded = 0u64;
             let mut stream = resp.bytes_stream();
@@ -323,18 +392,18 @@ impl BaseImageManager {
                 });
             }
             out.flush().map_err(|e| VmError::Runtime(e.to_string()))?;
+            let _ = out.sync_all();
             drop(out);
 
             let actual_hex = hex::encode(hasher.finalize());
             if !actual_hex.eq_ignore_ascii_case(entry.sha256.trim()) {
-                let _ = fs::remove_file(&part);
                 return Err(VmError::Runtime(format!(
                     "SHA-256 mismatch for {}: expected {}, got {}",
                     entry.name, entry.sha256, actual_hex
                 )));
             }
 
-            fs::rename(&part, &target).map_err(|e| VmError::Runtime(e.to_string()))?;
+
             on_progress(ImageDownloadProgress {
                 file_name: entry.name.clone(),
                 downloaded_bytes: downloaded,
@@ -343,11 +412,133 @@ impl BaseImageManager {
             });
         }
 
+        // All files verified! Now publish staged files and manifest atomically.
+        let staged_manifest = staging.path().join("manifest.json");
         let manifest_json =
             serde_json::to_string_pretty(&manifest).map_err(|e| VmError::Runtime(e.to_string()))?;
-        fs::write(self.manifest_path(), manifest_json)
+        fs::write(&staged_manifest, manifest_json)
             .map_err(|e| VmError::Runtime(e.to_string()))?;
 
+        publish::activate(&self.image_dir, staging)?;
+
+        let status = self.inspect_local_status();
+        if !status.ready {
+            return Err(VmError::Runtime(
+                "downloaded image manifest did not leave a bootable root disk".into(),
+            ));
+        }
+        Ok(status)
+    }
+
+    async fn download_tar_xz<F>(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        on_progress: &mut F,
+    ) -> VmResult<BaseImageStatus>
+    where
+        F: FnMut(ImageDownloadProgress),
+    {
+        let archive_url =
+            reqwest::Url::parse(url).map_err(|e| VmError::Runtime(e.to_string()))?;
+        if archive_url.scheme() != "https" {
+            return Err(VmError::Runtime("image archives require HTTPS".into()));
+        }
+        let filename = archive_url
+            .path_segments()
+            .and_then(|mut parts| parts.next_back())
+            .ok_or_else(|| VmError::Runtime("missing archive name".into()))?;
+        let sums_url = archive_url
+            .join("SHA512SUMS")
+            .map_err(|e| VmError::Runtime(e.to_string()))?;
+        let sums = client
+            .get(sums_url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| VmError::Runtime(e.to_string()))?
+            .text()
+            .await
+            .map_err(|e| VmError::Runtime(e.to_string()))?;
+        let expected = sums
+            .lines()
+            .find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let hash = fields.next()?;
+                let name = fields.next()?.trim_start_matches('*');
+                (name == filename
+                    && hash.len() == 128
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then_some(hash)
+            })
+            .ok_or_else(|| VmError::Runtime("missing archive SHA-512 checksum".into()))?;
+
+        let staging =
+            tempfile::tempdir_in(&self.image_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
+        let archive_part = staging.path().join("archive.part");
+        let mut digest = sha2::Sha512::new();
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| VmError::Runtime(format!("download failed: {e}")))?
+            .error_for_status()
+            .map_err(|e| VmError::Runtime(format!("HTTP error: {e}")))?;
+
+        let total = resp.content_length().unwrap_or(0);
+        let mut out = File::create(&archive_part).map_err(|e| VmError::Runtime(e.to_string()))?;
+        let mut downloaded = 0u64;
+        let mut stream = resp.bytes_stream();
+
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk.map_err(|e| VmError::Runtime(format!("stream error: {e}")))?;
+            digest.update(&bytes);
+            out.write_all(&bytes)
+                .map_err(|e| VmError::Runtime(e.to_string()))?;
+            downloaded += bytes.len() as u64;
+            on_progress(ImageDownloadProgress {
+                file_name: "debian-12-nocloud-arm64.tar.xz".into(),
+                downloaded_bytes: downloaded,
+                total_bytes: total,
+                stage: "downloading".into(),
+            });
+        }
+        out.flush().map_err(|e| VmError::Runtime(e.to_string()))?;
+        drop(out);
+        if !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected) {
+            return Err(VmError::Runtime("archive SHA-512 mismatch".into()));
+        }
+
+        on_progress(ImageDownloadProgress {
+            file_name: ROOTFS_FILENAME.into(),
+            downloaded_bytes: downloaded,
+            total_bytes: total,
+            stage: "extracting".into(),
+        });
+
+        let status = tokio::process::Command::new("tar")
+            .arg("-xJf")
+            .arg(&archive_part)
+            .arg("-C")
+            .arg(staging.path())
+            .arg("disk.raw")
+            .status()
+            .await
+            .map_err(|e| VmError::Runtime(format!("tar extraction failed: {e}")))?;
+        let _ = fs::remove_file(&archive_part);
+        if !status.success() {
+            return Err(VmError::Runtime("tar returned non-zero status".into()));
+        }
+
+        let extracted = staging.path().join("disk.raw");
+        let metadata =
+            fs::symlink_metadata(&extracted).map_err(|e| VmError::Runtime(e.to_string()))?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(VmError::Runtime("invalid disk.raw in image archive".into()));
+        }
+        fs::rename(&extracted, staging.path().join(ROOTFS_FILENAME))
+            .map_err(|e| VmError::Runtime(e.to_string()))?;
+        publish::activate(&self.image_dir, staging)?;
         Ok(self.inspect_local_status())
     }
 }
@@ -370,31 +561,4 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> VmResult<bool> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn verifies_sha256_and_local_status() {
-        let tmp = TempDir::new().unwrap();
-        let mgr = BaseImageManager::from_dir(tmp.path());
-        assert!(!mgr.inspect_local_status().ready);
-
-        // Single-disk UEFI rootfs alone is ready in "efi" mode
-        fs::write(mgr.rootfs_path(), b"rootfs-test").unwrap();
-        let efi_st = mgr.inspect_local_status();
-        assert!(efi_st.ready);
-        assert_eq!(efi_st.boot_mode, "efi");
-
-        // Adding kernel + initrd switches to "linux" mode
-        fs::write(mgr.kernel_path(), b"kernel-test").unwrap();
-        fs::write(mgr.initrd_path(), b"initrd-test").unwrap();
-        let linux_st = mgr.inspect_local_status();
-        assert!(linux_st.ready);
-        assert_eq!(linux_st.boot_mode, "linux");
-
-        let expected = hex::encode(Sha256::digest(b"kernel-test"));
-        assert!(verify_file_sha256(&mgr.kernel_path(), &expected).unwrap());
-        assert!(!verify_file_sha256(&mgr.kernel_path(), "0000").unwrap());
-    }
-}
+mod tests;

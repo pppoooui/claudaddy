@@ -1,23 +1,31 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use claudaddy_core::{AppPaths, ProfileConfig, Utf8StreamDecoder};
+use claudaddy_core::{AppPaths, ProfileConfig, ResolvedProjectMount};
 #[cfg(unix)]
 use claudaddy_gateway::{HostForwardSpec, RunningUnixGateway, ZeroLeakGatewayConfig};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tracing::{info, warn};
 
 use crate::apfs::clone_disk_image;
 use crate::backend::{GuestExecResult, MountSpec, VmBackend, VmError, VmResult, VmState, VmStatus};
-use crate::chromium::build_guest_mcp_config;
 use crate::images::BaseImageManager;
+
+#[cfg(unix)]
+mod apple_bridge_server;
+#[cfg(unix)]
+mod console;
+mod guest_config;
+
+use guest_config::{
+    HelperLaunchConfig, HelperSharedDir, generate_agent_token, write_guest_config_bundle,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VzHostCapabilities {
@@ -27,32 +35,6 @@ pub struct VzHostCapabilities {
     pub max_cpus: u32,
     pub min_memory_mb: u64,
     pub max_memory_mb: u64,
-}
-
-#[derive(Debug, Serialize)]
-struct HelperSharedDir {
-    host_path: String,
-    guest_name: String,
-    read_only: bool,
-}
-
-#[derive(Debug, Serialize)]
-struct HelperLaunchConfig {
-    profile_id: String,
-    boot_mode: String,
-    kernel_path: Option<String>,
-    initrd_path: Option<String>,
-    efi_vars_path: String,
-    machine_id_path: String,
-    disk_path: String,
-    cmdline: Option<String>,
-    cpus: u32,
-    memory_mb: u64,
-    net_socket_fd: Option<i32>,
-    mac_address: Option<String>,
-    shared_dirs: Vec<HelperSharedDir>,
-    guest_config_dir: String,
-    status_file_path: String,
 }
 
 struct RunningMacVm {
@@ -65,13 +47,19 @@ struct RunningMacVm {
     exit_ip: Option<String>,
     timezone: Option<String>,
     cdp_port: Option<u16>,
+    agent_port: Option<u16>,
+    agent_token: String,
     status_file: PathBuf,
+    cpus: u32,
+    memory_mb: u64,
+    active_mounts: Vec<ResolvedProjectMount>,
+    watchdog_handle: Option<tokio::task::JoinHandle<()>>,
+    bridge_handle: Option<tokio::task::JoinHandle<()>>,
+    bridge_socket_path: Option<PathBuf>,
 }
 
 /// Real macOS Apple Silicon backend driving Apple `Virtualization.framework` via
-/// the signed `claudaddy-vz-helper` native Swift sidecar + Rust `RunningUnixGateway`
-/// zero-leak L2/L3 network stack + APFS CoW disk cloning + VirtioFS + Host->Guest CDP forward
-/// + interactive Virtio serial console streaming.
+/// the signed `claudaddy-vz-helper` native Swift sidecar + Rust `RunningUnixGateway`.
 pub struct MacVzBackend {
     paths: AppPaths,
     helper_binary: Option<PathBuf>,
@@ -150,7 +138,6 @@ impl MacVzBackend {
         BaseImageManager::new(&self.paths)
     }
 
-    /// Subscribe to a running VM's interactive Virtio serial console stream + recent scrollback.
     pub async fn subscribe_console(
         &self,
         profile_id: &str,
@@ -159,11 +146,10 @@ impl MacVzBackend {
         let vm = guard
             .get(profile_id)
             .ok_or_else(|| VmError::Runtime(format!("VM '{profile_id}' is not running")))?;
-        let history = vm.console_scrollback.lock().await.clone();
-        Ok((history, vm.console_out.subscribe()))
+        let history = vm.console_scrollback.lock().await;
+        Ok((history.clone(), vm.console_out.subscribe()))
     }
 
-    /// Write raw keyboard/command bytes directly into the running VM's Virtio serial console.
     pub async fn write_console(&self, profile_id: &str, data: &[u8]) -> VmResult<()> {
         let tx = {
             let guard = self.instances.lock().await;
@@ -177,13 +163,44 @@ impl MacVzBackend {
             .map_err(|e| VmError::Runtime(format!("console stdin closed: {e}")))
     }
 
-    /// Return the actual host loopback port forwarding to the VM's Chromium CDP (`10.200.0.2:9222`).
     pub async fn host_cdp_port(&self, profile_id: &str) -> Option<u16> {
         let guard = self.instances.lock().await;
         guard.get(profile_id).and_then(|vm| vm.cdp_port)
     }
 
-    /// Gracefully stop all running VMs (e.g. when the desktop app closes).
+    pub async fn host_agent_endpoint(&self, profile_id: &str) -> Option<(u16, String)> {
+        let guard = self.instances.lock().await;
+        guard
+            .get(profile_id)
+            .and_then(|vm| vm.agent_port.map(|p| (p, vm.agent_token.clone())))
+    }
+
+    /// Return the exact list of project directories currently mounted inside the running VM
+    /// (None if the VM is not running), so UI can surface pending mount/unmount changes accurately.
+    pub async fn active_mounts(&self, profile_id: &str) -> Option<Vec<ResolvedProjectMount>> {
+        let guard = self.instances.lock().await;
+        guard.get(profile_id).map(|vm| vm.active_mounts.clone())
+    }
+
+    pub async fn update_static_proxy(
+        &self,
+        profile_id: &str,
+        static_proxy: claudaddy_core::StaticProxyConfig,
+    ) {
+        #[cfg(unix)]
+        {
+            let guard = self.instances.lock().await;
+            if let Some(vm) = guard.get(profile_id) {
+                vm.gateway.update_static_proxy(static_proxy).await;
+                info!(profile = %profile_id, "hot-updated running VM zero-leak gateway proxy config");
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (profile_id, static_proxy);
+        }
+    }
+
     pub async fn stop_all(&self) {
         let ids: Vec<String> = self.instances.lock().await.keys().cloned().collect();
         for id in ids {
@@ -236,12 +253,27 @@ impl VmBackend for MacVzBackend {
                     timezone: existing.timezone.clone(),
                     chromium_cdp_port: existing.cdp_port,
                     claude_cli_version: None,
+                    cpu_percent: None,
+                    memory_used_mb: None,
+                    memory_limit_mb: Some(existing.memory_mb),
+                    vcpu_count: Some(existing.cpus),
                 });
             }
 
-            let helper = self.resolve_helper_binary().ok_or_else(|| {
-                VmError::Runtime("claudaddy-vz-helper binary not found".into())
-            })?;
+            // Reject duplicate guest mount tags before starting the hypervisor.
+            let mut seen_tags = HashSet::new();
+            for m in mounts {
+                if m.guest_tag.trim().is_empty() || !seen_tags.insert(m.guest_tag.as_str()) {
+                    return Err(VmError::Runtime(format!(
+                        "duplicate or empty guest mount name '{}'",
+                        m.guest_tag
+                    )));
+                }
+            }
+
+            let helper = self
+                .resolve_helper_binary()
+                .ok_or_else(|| VmError::Runtime("claudaddy-vz-helper binary not found".into()))?;
 
             let img_mgr = self.image_manager();
             let img_status = img_mgr.inspect_local_status();
@@ -254,10 +286,9 @@ impl VmBackend for MacVzBackend {
 
             let disk_path = self.profile_disk_path(&profile.id);
             if !disk_path.exists() {
-                clone_disk_image(&img_mgr.rootfs_path(), &disk_path)?;
+                clone_disk_image(std::path::Path::new(&img_status.rootfs_path), &disk_path)?;
             }
 
-            // 1. Create AF_UNIX SOCK_DGRAM socketpair for zero-leak L2 Ethernet attachment
             let (host_sock, guest_sock) = UnixDatagram::pair()
                 .map_err(|e| VmError::Runtime(format!("socketpair failed: {e}")))?;
 
@@ -265,10 +296,16 @@ impl VmBackend for MacVzBackend {
                 profile_id: profile.id.clone(),
                 static_proxy: profile.static_proxy.clone(),
                 allowed_host_proxy_port: profile.proxy_port,
-                host_forwards: vec![HostForwardSpec {
-                    host_port: profile.vm.chromium_cdp_port, // 0 = auto-assign clean loopback port
-                    guest_port: 9222,                        // VM Chromium CDP!
-                }],
+                host_forwards: vec![
+                    HostForwardSpec {
+                        host_port: profile.vm.chromium_cdp_port,
+                        guest_port: 9222,
+                    },
+                    HostForwardSpec {
+                        host_port: 0,
+                        guest_port: 9223,
+                    },
+                ],
                 connect_timeout: Duration::from_secs(15),
             };
             let gateway = RunningUnixGateway::spawn_on_datagram(host_sock, gw_cfg)
@@ -276,37 +313,16 @@ impl VmBackend for MacVzBackend {
                 .map_err(|e| VmError::Runtime(format!("zero-leak gateway start failed: {e}")))?;
 
             let bound_cdp_port = gateway.host_port_for_guest(9222);
+            let bound_agent_port = gateway.host_port_for_guest(9223);
+            let agent_token = generate_agent_token();
 
             let guest_fd = guest_sock.as_raw_fd();
-            // SAFETY: valid open file descriptor owned by `guest_sock`.
-            unsafe {
-                let flags = libc::fcntl(guest_fd, libc::F_GETFD);
-                if flags >= 0 {
-                    libc::fcntl(guest_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-                }
-                let buf_sz: libc::c_int = 4 * 1024 * 1024;
-                libc::setsockopt(
-                    guest_fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_SNDBUF,
-                    (&buf_sz as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-                libc::setsockopt(
-                    guest_fd,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVBUF,
-                    (&buf_sz as *const libc::c_int).cast(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                );
-            }
+            console::prepare_inherited_net_fd(guest_fd);
 
             let mut fp = profile.fingerprint.clone();
             fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
             let tz = fp.timezone.clone();
             let lang = fp.locale.clone();
-            let primary_bcp47 = fp.primary_bcp47_lang();
-            let chrome_accept_langs = fp.chrome_accept_lang_list();
 
             let shared_dirs: Vec<HelperSharedDir> = mounts
                 .iter()
@@ -314,6 +330,14 @@ impl VmBackend for MacVzBackend {
                     host_path: m.host_path.display().to_string(),
                     guest_name: m.guest_tag.clone(),
                     read_only: m.read_only,
+                })
+                .collect();
+            let active_mounts: Vec<ResolvedProjectMount> = mounts
+                .iter()
+                .map(|m| ResolvedProjectMount {
+                    host_path: m.host_path.display().to_string(),
+                    guest_name: m.guest_tag.clone(),
+                    guest_path: m.guest_mount_point.clone(),
                 })
                 .collect();
 
@@ -324,57 +348,24 @@ impl VmBackend for MacVzBackend {
 
             let vm_dir = self.paths.profile_vm_dir(&profile.id);
             let guest_cfg_dir = vm_dir.join("guest-config");
+            let shared_claude_dir = self.paths.shared_claude_dir();
             fs::create_dir_all(&guest_cfg_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
+            fs::create_dir_all(&shared_claude_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
 
-            // Write per-profile runtime environment, device fingerprint, and MCP config into read-only VirtioFS `claudaddy-config`
-            let env_sh = format!(
-                concat!(
-                    "export ANTHROPIC_BASE_URL={}\n",
-                    "export CLAUDADDY_CDP_URL='http://127.0.0.1:9222'\n",
-                    "export TZ={}\n",
-                    "export LANG={}\n",
-                    "export LC_ALL={}\n",
-                    "export CLAUDADDY_WORKDIR={}\n",
-                    "export CLAUDADDY_HOSTNAME={}\n",
-                    "export CLAUDADDY_MACHINE_ID={}\n",
-                    "export CLAUDADDY_ACCEPT_LANG={}\n",
-                    "export CLAUDADDY_CHROME_LANG={}\n",
-                    "export CLAUDADDY_USER_AGENT={}\n",
-                    "export CLAUDADDY_VIEWPORT_W={}\n",
-                    "export CLAUDADDY_VIEWPORT_H={}\n",
-                    "export CLAUDADDY_DPR={}\n",
-                ),
-                sh_quote(&format!("http://10.200.0.1:{}", profile.proxy_port)),
-                sh_quote(&tz),
-                sh_quote(&lang),
-                sh_quote(&lang),
-                sh_quote(first_workdir),
-                sh_quote(&fp.hostname),
-                sh_quote(&fp.machine_id),
-                sh_quote(&chrome_accept_langs),
-                sh_quote(&primary_bcp47),
-                sh_quote(&fp.user_agent),
-                fp.viewport_width,
-                fp.viewport_height,
-                fp.device_scale_factor,
-            );
-            fs::write(guest_cfg_dir.join("env.sh"), env_sh)
-                .map_err(|e| VmError::Runtime(e.to_string()))?;
-            fs::write(
-                guest_cfg_dir.join("fingerprint.json"),
-                serde_json::to_string_pretty(&fp).unwrap_or_default(),
-            )
-            .map_err(|e| VmError::Runtime(e.to_string()))?;
+            write_guest_config_bundle(&guest_cfg_dir, profile, &fp, &agent_token, first_workdir)?;
 
-            let mcp_json = build_guest_mcp_config(
-                "http://127.0.0.1:9222",
-                profile.vm.apple_bridge_enabled,
-            );
-            fs::write(
-                guest_cfg_dir.join("mcp.json"),
-                serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
-            )
-            .map_err(|e| VmError::Runtime(e.to_string()))?;
+            // Wire real Apple Host Bridge Unix socket server when enabled for this profile
+            let (bridge_socket_path, bridge_handle) = if profile.vm.apple_bridge_enabled {
+                let sock_path = vm_dir.join("apple-bridge.sock");
+                let handle = apple_bridge_server::spawn_apple_bridge_server(
+                    &sock_path,
+                    profile.id.clone(),
+                    mounts,
+                )?;
+                (Some(sock_path), Some(handle))
+            } else {
+                (None, None)
+            };
 
             let config_path = vm_dir.join("launch.json");
             let status_file = vm_dir.join("status.json");
@@ -391,7 +382,7 @@ impl VmBackend for MacVzBackend {
                 disk_path: disk_path.display().to_string(),
                 cmdline: (img_status.boot_mode == "linux").then(|| {
                     format!(
-                        "console=hvc0 root=/dev/vda1 ro fastboot arm64.nosme arm64.nosve net.ifnames=0 claudaddy_proxy_port={} claudaddy_tz={} claudaddy_lang={} claudaddy_workdir={}",
+                        "console=hvc0 root=/dev/vda1 rw fastboot arm64.nosme arm64.nosve net.ifnames=0 claudaddy_proxy_port={} claudaddy_tz={} claudaddy_lang={} claudaddy_workdir={}",
                         profile.proxy_port, tz, lang, first_workdir
                     )
                 }),
@@ -401,7 +392,11 @@ impl VmBackend for MacVzBackend {
                 mac_address: Some(fp.mac_address.clone()),
                 shared_dirs,
                 guest_config_dir: guest_cfg_dir.display().to_string(),
+                shared_claude_dir: shared_claude_dir.display().to_string(),
                 status_file_path: status_file.display().to_string(),
+                apple_bridge_socket_path: bridge_socket_path
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
             };
 
             let cfg_bytes = serde_json::to_vec_pretty(&helper_cfg)
@@ -420,84 +415,36 @@ impl VmBackend for MacVzBackend {
 
             drop(guest_sock);
 
-            // Wire live VM Virtio serial console stdin/stdout pumps!
-            let (console_tx, mut console_rx) = mpsc::channel::<Vec<u8>>(128);
-            let (console_out, _) = broadcast::channel::<String>(256);
-            let console_scrollback = Arc::new(Mutex::new(String::new()));
-
-            if let Some(mut child_stdin) = child.stdin.take() {
-                tokio::spawn(async move {
-                    while let Some(data) = console_rx.recv().await {
-                        if child_stdin.write_all(&data).await.is_err() {
-                            break;
-                        }
-                        let _ = child_stdin.flush().await;
-                    }
-                });
-            }
-
-            if let Some(mut child_stdout) = child.stdout.take() {
-                let out_tx = console_out.clone();
-                let scroll = Arc::clone(&console_scrollback);
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let mut decoder = Utf8StreamDecoder::new();
-                    loop {
-                        match child_stdout.read(&mut buf).await {
-                            Ok(0) | Err(_) => {
-                                let tail = decoder.finish();
-                                if !tail.is_empty() {
-                                    let _ = out_tx.send(tail);
-                                }
-                                break;
-                            }
-                            Ok(n) => {
-                                let text = decoder.push(&buf[..n]);
-                                if text.is_empty() {
-                                    continue;
-                                }
-                                {
-                                    let mut s = scroll.lock().await;
-                                    s.push_str(&text);
-                                    if s.len() > 65536 {
-                                        let cut = s.len() - 49152;
-                                        let safe_cut = s.ceil_char_boundary(cut);
-                                        s.drain(..safe_cut);
-                                    }
-                                }
-                                let _ = out_tx.send(text);
-                            }
-                        }
-                    }
-                });
-            }
-
-            if let Some(mut child_stderr) = child.stderr.take() {
-                let pid_log = profile.id.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 2048];
-                    while let Ok(n) = child_stderr.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        let line = String::from_utf8_lossy(&buf[..n]);
-                        info!(profile = %pid_log, helper_stderr = %line.trim());
-                    }
-                });
-            }
+            let channels = console::attach_console_pumps(&mut child, profile.id.clone());
+            let watchdog_handle = bound_agent_port.map(|agent_port| {
+                console::spawn_boot_watchdog(
+                    agent_port,
+                    channels.tx.clone(),
+                    agent_token.clone(),
+                    profile.id.clone(),
+                )
+            });
 
             guard.insert(
                 profile.id.clone(),
                 RunningMacVm {
                     child,
                     gateway,
-                    console_tx,
-                    console_out,
-                    console_scrollback,
+                    console_tx: channels.tx,
+                    console_out: channels.out,
+                    console_scrollback: channels.scrollback,
                     exit_ip: profile.static_proxy.last_exit_ip.clone(),
                     timezone: Some(tz.clone()),
                     cdp_port: bound_cdp_port,
+                    agent_port: bound_agent_port,
+                    agent_token,
                     status_file,
+                    cpus: profile.vm.cpus,
+                    memory_mb: profile.vm.memory_mb,
+                    active_mounts,
+                    watchdog_handle,
+                    bridge_handle,
+                    bridge_socket_path,
                 },
             );
 
@@ -509,6 +456,10 @@ impl VmBackend for MacVzBackend {
                 timezone: Some(tz),
                 chromium_cdp_port: bound_cdp_port,
                 claude_cli_version: None,
+                cpu_percent: None,
+                memory_used_mb: None,
+                memory_limit_mb: Some(profile.vm.memory_mb),
+                vcpu_count: Some(profile.vm.cpus),
             })
         }
     }
@@ -516,9 +467,15 @@ impl VmBackend for MacVzBackend {
     async fn stop(&self, profile_id: &str) -> VmResult<()> {
         let mut guard = self.instances.lock().await;
         if let Some(mut running) = guard.remove(profile_id) {
+            if let Some(wd) = running.watchdog_handle.take() {
+                wd.abort();
+            }
+            if let Some(bh) = running.bridge_handle.take() {
+                bh.abort();
+            }
             #[cfg(unix)]
             {
-                // 1. Ask guest Linux to flush & cleanly unmount ext4 before signaling hypervisor
+                apple_bridge_server::cleanup_bridge_socket(running.bridge_socket_path.as_ref());
                 let _ = running
                     .console_tx
                     .send(b"\x03\nsync && poweroff\n".to_vec())
@@ -532,7 +489,8 @@ impl VmBackend for MacVzBackend {
                             libc::kill(pid as libc::pid_t, libc::SIGTERM);
                         }
                     }
-                    let _ = tokio::time::timeout(Duration::from_secs(4), running.child.wait()).await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(4), running.child.wait()).await;
                     let _ = running.child.kill().await;
                 }
                 running.gateway.shutdown().await;
@@ -545,6 +503,7 @@ impl VmBackend for MacVzBackend {
 
     async fn status(&self, profile_id: &str) -> VmResult<VmStatus> {
         let mut guard = self.instances.lock().await;
+        let mut exited = false;
         if let Some(running) = guard.get_mut(profile_id) {
             let still_alive = match running.child.try_wait() {
                 Ok(None) => true,
@@ -562,7 +521,25 @@ impl VmBackend for MacVzBackend {
                     timezone: running.timezone.clone(),
                     chromium_cdp_port: running.cdp_port,
                     claude_cli_version: None,
+                    cpu_percent: None,
+                    memory_used_mb: None,
+                    memory_limit_mb: Some(running.memory_mb),
+                    vcpu_count: Some(running.cpus),
                 });
+            }
+            exited = true;
+        }
+        if exited && let Some(mut dead) = guard.remove(profile_id) {
+            if let Some(wd) = dead.watchdog_handle.take() {
+                wd.abort();
+            }
+            if let Some(bh) = dead.bridge_handle.take() {
+                bh.abort();
+            }
+            #[cfg(unix)]
+            {
+                apple_bridge_server::cleanup_bridge_socket(dead.bridge_socket_path.as_ref());
+                dead.gateway.shutdown().await;
             }
         }
 
@@ -579,6 +556,10 @@ impl VmBackend for MacVzBackend {
             timezone: None,
             chromium_cdp_port: None,
             claude_cli_version: None,
+            cpu_percent: None,
+            memory_used_mb: None,
+            memory_limit_mb: None,
+            vcpu_count: None,
         })
     }
 
@@ -598,8 +579,4 @@ impl VmBackend for MacVzBackend {
 
 pub fn timezone_to_locale(tz: &str) -> &'static str {
     claudaddy_core::profile::timezone_to_locale_and_accept(tz).0
-}
-
-fn sh_quote(val: &str) -> String {
-    format!("'{}'", val.replace('\'', "'\\''"))
 }

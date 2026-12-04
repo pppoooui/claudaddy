@@ -36,6 +36,7 @@ export interface ProfileView {
   last_country_code: string | null;
   last_timezone: string | null;
   shared_dirs: string[];
+  project_mounts: { host_path: string; guest_path: string; guest_name: string }[];
   vm_cpus: number;
   utc_plus_eight: boolean;
   vm_memory_mb: number;
@@ -63,6 +64,8 @@ export interface BaseImageStatus {
   missing_files: string[];
   installed_version: string | null;
   default_manifest_url: string;
+  bundled_available: boolean;
+  bundled_version: string | null;
 }
 
 export interface BootstrapState {
@@ -71,6 +74,7 @@ export interface BootstrapState {
   host_arch: string;
   data_dir: string;
   profiles: ProfileView[];
+  corrupted_profiles: { id: string; path: string; error: string }[];
   active_profile_id: string | null;
   local_claude_version: string | null;
   apple_bridge_supported: boolean;
@@ -105,6 +109,10 @@ export interface VmStatus {
   timezone: string | null;
   chromium_cdp_port: number | null;
   claude_cli_version: string | null;
+  cpu_percent?: number | null;
+  memory_used_mb?: number | null;
+  memory_limit_mb?: number | null;
+  vcpu_count?: number | null;
 }
 
 export interface ChromiumStatus {
@@ -121,6 +129,7 @@ export interface ChromiumStatus {
 }
 
 export interface ProfileRuntimeStatus {
+  mounts_pending_restart: boolean;
   profile_id: string;
   proxy_running: boolean;
   proxy_url: string;
@@ -142,6 +151,15 @@ export interface ProxyProbeResult {
   error: string | null;
 }
 
+export interface SubscriptionNodeItem {
+  name: string;
+  protocol: string;
+  server: string;
+  port: number;
+  raw_uri: string;
+  redacted_preview: string;
+}
+
 export interface ImageDownloadProgress {
   file_name: string;
   downloaded_bytes: number;
@@ -153,4 +171,62 @@ export interface BridgeExecOutput {
   exit_code: number;
   stdout: string;
   stderr: string;
+}
+
+export interface VmProjectDir {
+  name: string;
+  guest_path: string;
+}
+
+export interface VmAgentStatus {
+  available: boolean;
+  claude_installed?: boolean;
+  claude_version?: string | null;
+  logged_in?: boolean;
+  auth_method?: string | null;
+  account_email?: string | null;
+  account_name?: string | null;
+  subscription_type?: string | null;
+  projects?: VmProjectDir[];
+  installing_claude?: boolean;
+  login_in_progress?: boolean;
+  active_chat?: boolean;
+  error?: string;
+}
+
+export interface NativeSessionSummary {
+  session_id: string;
+  title: string;
+  cwd: string;
+  project_name: string;
+  updated_at_ms: number;
+  message_count: number;
+}
+
+export interface ChatTodoItem {
+  content: string;
+  status: "pending" | "in_progress" | "completed" | string;
+}
+
+export interface ChatDisplayItem {
+  id: string;
+  role: "user" | "assistant";
+  kind: "text" | "thinking" | "tool" | "error";
+  text?: string;
+  tool_name?: string;
+  label?: string;
+  detail?: string;
+  file_path?: string;
+  added?: number;
+  removed?: number;
+  done?: boolean;
+  is_error?: boolean;
+  result_preview?: string;
+}
+
+export interface NativeSessionTranscript {
+  session_id: string;
+  cwd: string;
+  items: ChatDisplayItem[];
+  todos: ChatTodoItem[];
 }

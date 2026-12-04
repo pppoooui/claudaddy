@@ -196,13 +196,12 @@ impl MaskedText {
         ascii_letters >= 2 || han_chars > 0 || kana_chars > 0 || hangul_chars > 0 || other_alpha >= 2
     }
 
-    /// Restore all protected spans into `translated`, verifying every placeholder survived.
+    /// Restore all protected spans into `translated`, verifying every original placeholder
+    /// appears exact count = 1 and no unknown/out-of-range placeholder was introduced.
+    /// Reordering across languages is permitted so natural word order is preserved.
     pub fn restore(&self, translated: &str) -> ProxyResult<String> {
-        if self.spans.is_empty() {
-            return Ok(translated.to_string());
-        }
-
-        let mut seen = vec![false; self.spans.len()];
+        let mut counts = vec![0usize; self.spans.len()];
+        let mut bad_indices = Vec::new();
         let mut out = String::with_capacity(translated.len() + 64);
         let mut last = 0usize;
 
@@ -210,27 +209,31 @@ impl MaskedText {
             let full = caps.get(0).unwrap();
             out.push_str(&translated[last..full.start()]);
             let idx_str = caps.get(1).unwrap().as_str();
-            if let Ok(idx) = idx_str.parse::<usize>() {
-                if let Some(original) = self.spans.get(idx) {
-                    seen[idx] = true;
-                    out.push_str(original);
-                } else {
-                    out.push_str(full.as_str());
+            match idx_str.parse::<usize>() {
+                Ok(idx) if idx < self.spans.len() => {
+                    counts[idx] += 1;
+                    if counts[idx] > 1 {
+                        bad_indices.push(idx);
+                    } else {
+                        out.push_str(&self.spans[idx]);
+                    }
                 }
-            } else {
-                out.push_str(full.as_str());
+                Ok(unknown_idx) => bad_indices.push(unknown_idx),
+                Err(_) => bad_indices.push(usize::MAX),
             }
             last = full.end();
         }
         out.push_str(&translated[last..]);
 
-        let missing: Vec<usize> = seen
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &ok)| (!ok).then_some(i))
-            .collect();
-        if !missing.is_empty() {
-            return Err(ProxyError::PlaceholderMismatch(missing));
+        for (i, &c) in counts.iter().enumerate() {
+            if c != 1 && !bad_indices.contains(&i) {
+                bad_indices.push(i);
+            }
+        }
+        if !bad_indices.is_empty() {
+            bad_indices.sort_unstable();
+            bad_indices.dedup();
+            return Err(ProxyError::PlaceholderMismatch(bad_indices));
         }
 
         Ok(out)
@@ -551,102 +554,4 @@ pub fn is_non_latin_script_char(ch: char) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn masks_and_restores_all_protected_constructs() {
-        let input = concat!(
-            "<system-reminder>\nKeep secret 中文 tag untouched\n</system-reminder>\n",
-            "请检查 @crates/claudaddy-proxy/src/sse.rs 的 `parse_event()`，",
-            "运行 --release 并查看 https://api.anthropic.com/v1/messages 和 Cargo.toml\n",
-            "```rust\n",
-            "fn main() { /* 中文注释 */ println!(\"hi\"); }\n",
-            "```\n"
-        );
-
-        let masked = MaskedText::mask(input);
-        assert!(masked.needs_user_to_english());
-        assert!(!masked.masked.contains("<system-reminder>"));
-        assert!(!masked.masked.contains("parse_event()"));
-        assert!(!masked.masked.contains("println!"));
-        assert!(!masked.masked.contains("https://api.anthropic.com"));
-        assert!(
-            !masked
-                .masked
-                .contains("@crates/claudaddy-proxy/src/sse.rs")
-        );
-        assert!(!masked.masked.contains("Cargo.toml"));
-        assert!(!masked.masked.contains("--release"));
-
-        // Simulate LLM translating only prose while keeping placeholders intact (including a minor spacing quirk)
-        let simulated_llm = masked
-            .masked
-            .replace("请检查", "Please check")
-            .replace("的", "for")
-            .replace("运行", "run")
-            .replace("并查看", "and inspect")
-            .replace("和", "and")
-            .replace("[[CD_0]]", "【【CD_0】】");
-
-        let restored = masked.restore(&simulated_llm).unwrap();
-        assert!(
-            restored
-                .contains("<system-reminder>\nKeep secret 中文 tag untouched\n</system-reminder>")
-        );
-        assert!(restored.contains("@crates/claudaddy-proxy/src/sse.rs"));
-        assert!(restored.contains("`parse_event()`"));
-        assert!(restored.contains("--release"));
-        assert!(restored.contains("https://api.anthropic.com/v1/messages"));
-        assert!(restored.contains("Cargo.toml"));
-        assert!(restored.contains("fn main() { /* 中文注释 */ println!(\"hi\"); }"));
-    }
-
-    #[test]
-    fn skips_pure_english_and_bare_slash_commands() {
-        let m1 = MaskedText::mask("Please refactor src/main.rs and run `cargo test`");
-        assert!(!m1.needs_user_to_english());
-
-        let m2 = MaskedText::mask("/compact");
-        assert!(!m2.needs_user_to_english());
-
-        let m3 = MaskedText::mask("/compact 保留架构设计决策");
-        assert!(m3.needs_user_to_english());
-        assert!(!m3.masked.contains("/compact"));
-        assert!(m3.spans.iter().any(|s| s == "/compact"));
-    }
-
-    #[test]
-    fn detects_dropped_placeholder_safely() {
-        let masked = MaskedText::mask("请检查 `main.rs` 里的函数");
-        let corrupted = "Please check the function"; // dropped [[CD_0]]
-        let res = masked.restore(corrupted);
-        assert!(matches!(res, Err(ProxyError::PlaceholderMismatch(_))));
-    }
-
-    #[test]
-    fn does_not_treat_email_as_at_file_or_and_or_as_path() {
-        let m = MaskedText::mask("请发给 user@example.com 选择 yes/no");
-        assert!(m.spans.is_empty(), "unexpected masked spans: {:?}", m.spans);
-    }
-
-    #[test]
-    fn multilang_upstream_and_downstream_script_detection() {
-        // Chinese -> Japanese / Korean upstream MUST trigger translation
-        let cn = MaskedText::mask("检查文档并修复错误");
-        assert!(cn.needs_user_to_upstream("English"));
-        assert!(cn.needs_user_to_upstream("Japanese"));
-        assert!(cn.needs_user_to_upstream("Korean"));
-
-        // Already Japanese/Korean upstream skips redundant calls
-        let jp = MaskedText::mask("ドキュメントを確認してください");
-        assert!(!jp.needs_user_to_upstream("Japanese"));
-        let kr = MaskedText::mask("문서를 확인해 주세요");
-        assert!(!kr.needs_user_to_upstream("Korean"));
-
-        // Downstream into zh-CN MUST translate Japanese & Korean replies, NEVER re-translate pure Chinese!
-        assert!(jp.needs_english_to_target("zh-CN"));
-        assert!(kr.needs_english_to_target("zh-CN"));
-        assert!(!cn.needs_english_to_target("zh-CN"));
-    }
-}
+mod tests;

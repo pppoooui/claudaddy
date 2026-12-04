@@ -69,4 +69,11 @@ impl AppPaths {
     pub fn profile_vm_dir(&self, profile_id: &str) -> PathBuf {
         self.profile_dir(profile_id).join("vm")
     }
+
+    /// Persistent host directory holding the single shared official `@anthropic-ai/claude-code`
+    /// installation mounted into every VM via VirtioFS (`/opt/claudaddy-claude`) so Claude Code
+    /// is downloaded once and usable simultaneously by all VMs while accounts remain 100% isolated.
+    pub fn shared_claude_dir(&self) -> PathBuf {
+        self.data_dir.join("shared-claude")
+    }
 }

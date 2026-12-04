@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 tempfile.workspace = true
 async-trait.workspace = true
+claudaddy-bridge = { path = "../claudaddy-bridge" }
 claudaddy-core.workspace = true
 claudaddy-gateway.workspace = true
 futures-util.workspace = true
@@ -19,6 +20,7 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zstd.workspace = true
 
 [dev-dependencies]
 base64 = "0.22"

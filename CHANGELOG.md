@@ -1,6 +1,23 @@
 # Changelog
 
-All notable changes to **ClauDaddy** will be documented in this file.
+All notable changes to **Claudaddy** will be documented in this file.
+
+## [v1.1.3] - 2026-12-04
+
+### Highlights
+- 隔离浏览器支持独立全屏和还原。每台虚拟机的终端均可弹出、缩放和收回，保留运行中的命令并同步访客终端行列数。
+- **彻底修复双虚拟机/多虚拟机开机一直转圈的问题**：
+  - 根因定位：`claudaddy-guest.service` 与 `systemd-remount-fs.service` 并发启动形成竞态，导致内核 `ro` 根分区未完成重新挂载前写入 `/etc/machine-id` 报 `Read-only file system` 退出，Chromium 与 Agent 守护进程未拉起。
+  - 修复方案：内核直启挂载 `root=/dev/vda1 rw` 彻底消除竞态，叠加宿主机轻量开机自愈看门狗、Guest Agent 状态请求并发去重、`smoltcp` 半开连接及时回收与多虚拟机错峰启动。
+- **多协议代理节点直贴 + 订阅 / Clash YAML 导入挑节点**：
+  - 内置官方 Apple Silicon `sing-box` v1.14.7 侧车，支持 `vless://`、`vmess://`、`trojan://`、`ss://`、`hysteria2://` / `hy2://` 单条直贴，以及订阅 URL / Clash YAML / Base64 订阅导入搜索挑节点，每台虚拟机独立并行热切换并完整沿用 Kill Switch 与零泄漏网关。
+- **每台虚拟机实时 CPU 与内存占用数值**：
+  - 通过虚拟机内部 `/proc/stat` 与 `/proc/meminfo` 零开销实时采集，在左侧「多虚拟机」每张卡片与「设置 → 隔离虚拟机」面板中实时展示每台虚拟机的 CPU 占用百分比与实际内存用量 / 上限。
+- **美国东西海岸等多时区细分与翻译 Key 自动复用**：
+  - 在「设备指纹与地区」和「新建独立隔离虚拟机」加入按地区分组的默认时区下拉选择器（细化美东、美中、美山、亚利桑那、美西、阿拉斯加、夏威夷及亚太/欧洲/加拿大常用城市）。
+  - 新建虚拟机时默认自动复用已保存的翻译 API Key，同时支持从历史记录下拉切换或填入新 Key，并在翻译设置中提供一键填入历史 Key 与同步到其他虚拟机功能。
+- **Chrome 风格内置隔离浏览器 + 全虚拟机共享单份官方 Claude Code**：
+  - 升级内置隔离浏览器为 Chrome 多标签页与地址栏体验，支持全屏自适配、右键菜单、书签栏与 macOS 快捷键；全部虚拟机共享宿主机唯一一份官方 `@anthropic-ai/claude-code`，各虚拟机账号登录态与配置 100% 隔离。
 
 ## [v1.1.2] - 2026-12-03
 

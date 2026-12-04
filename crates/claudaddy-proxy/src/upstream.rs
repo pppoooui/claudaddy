@@ -14,11 +14,16 @@ pub async fn transform_messages_request(
     mode: TranslationMode,
     engine: &TranslationEngine,
 ) -> crate::error::ProxyResult<Vec<u8>> {
-    if mode == TranslationMode::Off {
-        return Ok(body_bytes.to_vec());
-    }
-
-    let mut json: Value = serde_json::from_slice(body_bytes)?;
+    let mut json: Value = match serde_json::from_slice(body_bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            if mode == TranslationMode::Off {
+                // Keep raw byte passthrough working when debugging non-JSON bodies with translation Off.
+                return Ok(body_bytes.to_vec());
+            }
+            return Err(e.into());
+        }
+    };
 
     let Some(messages) = json.get_mut("messages").and_then(Value::as_array_mut) else {
         return Ok(body_bytes.to_vec());
@@ -32,7 +37,7 @@ pub async fn transform_messages_request(
         };
 
         match role.as_str() {
-            "user" => {
+            "user" if mode != TranslationMode::Off => {
                 if let Some(content) = msg.get_mut("content")
                     && transform_user_content(content, engine).await?
                 {
@@ -40,6 +45,9 @@ pub async fn transform_messages_request(
                 }
             }
             "assistant" => {
+                // Even when translation is switched Off mid-session, restore cached original
+                // assistant turns from local SQLite (zero external API calls) so bilingual/zh
+                // history never leaks back to upstream Claude.
                 if let Some(content) = msg.get_mut("content")
                     && restore_assistant_content(content, engine)
                 {

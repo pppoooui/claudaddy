@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Virtualization
 
@@ -17,7 +18,6 @@ struct SharedDirSpec: Codable {
 
 struct VmLaunchConfig: Codable {
     let profileId: String
-    /// `"efi"` (default, boots standard arm64 Debian .raw images via VZEFIBootLoader) or `"linux"`.
     let bootMode: String?
     let kernelPath: String?
     let initrdPath: String?
@@ -27,16 +27,14 @@ struct VmLaunchConfig: Codable {
     let cmdline: String?
     let cpus: Int
     let memoryMb: UInt64
-    /// Inherited AF_UNIX SOCK_DGRAM file descriptor connected to Rust ZeroLeakGateway.
-    /// When set, the VM has NO host NAT interface and 100% traffic goes through the gateway.
     let netSocketFd: Int32?
-    /// Persistent per-profile locally-administered unicast MAC address (`02:xx:xx:xx:xx:xx`).
     let macAddress: String?
     let sharedDirs: [SharedDirSpec]
-    /// Read-only per-profile config dir mounted at VirtioFS tag `claudaddy-config`
-    /// carrying synced TZ, LANG, ANTHROPIC_BASE_URL port, and guest MCP config.
     let guestConfigDir: String?
+    let sharedClaudeDir: String?
     let statusFilePath: String?
+    /// Host AF_UNIX stream socket served by Rust AppleHostBridge for vsock port 5050 MCP relay.
+    let appleBridgeSocketPath: String?
 
     enum CodingKeys: String, CodingKey {
         case profileId = "profile_id"
@@ -53,7 +51,9 @@ struct VmLaunchConfig: Codable {
         case macAddress = "mac_address"
         case sharedDirs = "shared_dirs"
         case guestConfigDir = "guest_config_dir"
+        case sharedClaudeDir = "shared_claude_dir"
         case statusFilePath = "status_file_path"
+        case appleBridgeSocketPath = "apple_bridge_socket_path"
     }
 }
 
@@ -72,6 +72,17 @@ struct HostCapabilities: Codable {
         case maxCpus = "max_cpus"
         case minMemoryMb = "min_memory_mb"
         case maxMemoryMb = "max_memory_mb"
+    }
+}
+
+enum HelperConfigError: Error, LocalizedError {
+    case duplicateSharedDirName(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .duplicateSharedDirName(let name):
+            return "Duplicate VirtioFS guest directory name '\(name)' rejected to prevent silent overwrite"
+        }
     }
 }
 
@@ -110,13 +121,118 @@ final class VmDelegate: NSObject, VZVirtualMachineDelegate, @unchecked Sendable 
     }
 }
 
+// MARK: - Vsock Port 5050 <-> Host Unix Socket Bidirectional Bridge (Apple Host Bridge MCP)
+
+func connectUnixStream(path: String) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    guard !pathBytes.isEmpty, pathBytes.count <= maxLen else {
+        close(fd)
+        return nil
+    }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+        ptr.withMemoryRebound(to: UInt8.self, capacity: maxLen + 1) { dst in
+            for (idx, byte) in pathBytes.enumerated() {
+                dst[idx] = byte
+            }
+            dst[pathBytes.count] = 0
+        }
+    }
+
+    let addrLen = socklen_t(MemoryLayout<sa_family_t>.size + pathBytes.count + 2)
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            connect(fd, sockPtr, addrLen)
+        }
+    }
+    if rc != 0 {
+        close(fd)
+        return nil
+    }
+    return fd
+}
+
+func pumpAllBytes(from srcFd: Int32, to dstFd: Int32) {
+    var buf = [UInt8](repeating: 0, count: 16384)
+    while true {
+        let n = buf.withUnsafeMutableBytes { raw in
+            read(srcFd, raw.baseAddress, raw.count)
+        }
+        if n <= 0 {
+            break
+        }
+        var written = 0
+        while written < n {
+            let w = buf.withUnsafeBytes { raw in
+                write(dstFd, raw.baseAddress!.advanced(by: written), n - written)
+            }
+            if w <= 0 {
+                return
+            }
+            written += w
+        }
+    }
+}
+
 final class GuestVsockDelegate: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    let bridgeSocketPath: String?
+    private let lock = NSLock()
+    private var activeConnections: [UUID: VZVirtioSocketConnection] = [:]
+
+    init(bridgeSocketPath: String?) {
+        self.bridgeSocketPath = bridgeSocketPath
+    }
+
     func listener(
         _ listener: VZVirtioSocketListener,
         shouldAcceptNewConnection connection: VZVirtioSocketConnection,
         from socketDevice: VZVirtioSocketDevice
     ) -> Bool {
-        fputs("[claudaddy-vz-helper] Accepted guest vsock connection on port \(connection.destinationPort)\n", stderr)
+        guard let sockPath = bridgeSocketPath, !sockPath.isEmpty else {
+            fputs("[claudaddy-vz-helper] Rejected vsock port \(connection.destinationPort): Apple Host Bridge disabled\n", stderr)
+            return false
+        }
+        guard let hostFd = connectUnixStream(path: sockPath) else {
+            fputs("[claudaddy-vz-helper] Failed to connect host Apple bridge socket \(sockPath)\n", stderr)
+            return false
+        }
+
+        let connId = UUID()
+        lock.lock()
+        activeConnections[connId] = connection
+        lock.unlock()
+
+        let vsockFd = connection.fileDescriptor
+        fputs("[claudaddy-vz-helper] Bridging guest vsock port \(connection.destinationPort) <-> \(sockPath)\n", stderr)
+
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            pumpAllBytes(from: vsockFd, to: hostFd)
+            shutdown(hostFd, SHUT_WR)
+            group.leave()
+        }
+
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            pumpAllBytes(from: hostFd, to: vsockFd)
+            shutdown(vsockFd, SHUT_WR)
+            group.leave()
+        }
+
+        group.notify(queue: DispatchQueue.global(qos: .utility)) { [weak self] in
+            close(hostFd)
+            connection.close()
+            guard let self else { return }
+            self.lock.lock()
+            self.activeConnections.removeValue(forKey: connId)
+            self.lock.unlock()
+        }
         return true
     }
 }
@@ -169,7 +285,6 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
     vmConfig.cpuCount = clampedCpus
     vmConfig.memorySize = clampedMem
 
-    // 1. Platform + Bootloader (UEFI default for single-disk Debian arm64, or direct Linux kernel)
     let platform = VZGenericPlatformConfiguration()
     platform.machineIdentifier = loadOrCreateMachineIdentifier(at: cfg.machineIdPath)
     vmConfig.platform = platform
@@ -180,7 +295,7 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
         if let initrd = cfg.initrdPath, !initrd.isEmpty {
             bootLoader.initialRamdiskURL = URL(fileURLWithPath: initrd)
         }
-        bootLoader.commandLine = cfg.cmdline ?? "console=hvc0 root=/dev/vda1 ro fastboot arm64.nosme arm64.nosve net.ifnames=0"
+        bootLoader.commandLine = cfg.cmdline ?? "console=hvc0 root=/dev/vda1 rw fastboot arm64.nosme arm64.nosve net.ifnames=0"
         vmConfig.bootLoader = bootLoader
     } else {
         let efiBoot = VZEFIBootLoader()
@@ -194,9 +309,6 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
         vmConfig.bootLoader = efiBoot
     }
 
-    // 2. Virtio block storage (per-profile APFS CoW cloned Debian arm64 disk)
-    // Use `.automatic` caching + `.full` synchronization (`F_FULLFSYNC`) so APFS CoW sparse extents
-    // never hit `F_NOCACHE` EIO aborts while preserving strict crash-safe ext4 barrier durability.
     let diskURL = URL(fileURLWithPath: cfg.diskPath)
     let diskAttachment = try VZDiskImageStorageDeviceAttachment(
         url: diskURL,
@@ -206,13 +318,13 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
     )
     vmConfig.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: diskAttachment)]
 
-    // 3. VirtioFS shares:
-    //    - `claudaddy-workspace`: ONLY user-authorized project folders
-    //    - `claudaddy-config`: read-only per-profile runtime env (TZ, LANG, proxy port)
     var fsDevices: [VZDirectorySharingDeviceConfiguration] = []
     if !cfg.sharedDirs.isEmpty {
         var dirMap: [String: VZSharedDirectory] = [:]
         for item in cfg.sharedDirs {
+            if dirMap[item.guestName] != nil {
+                throw HelperConfigError.duplicateSharedDirName(item.guestName)
+            }
             let url = URL(fileURLWithPath: item.hostPath)
             dirMap[item.guestName] = VZSharedDirectory(url: url, readOnly: item.readOnly)
         }
@@ -229,9 +341,16 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
         cfgFs.share = share
         fsDevices.append(cfgFs)
     }
+    if let sharedClaudeDir = cfg.sharedClaudeDir, !sharedClaudeDir.isEmpty {
+        let share = VZSingleDirectoryShare(
+            directory: VZSharedDirectory(url: URL(fileURLWithPath: sharedClaudeDir), readOnly: false)
+        )
+        let claudeFs = VZVirtioFileSystemDeviceConfiguration(tag: "claudaddy-claude")
+        claudeFs.share = share
+        fsDevices.append(claudeFs)
+    }
     vmConfig.directorySharingDevices = fsDevices
 
-    // 4. Zero-Leak Network Attachment: ONLY socketpair to Rust ZeroLeakGateway (NEVER host NAT!)
     if let netFd = cfg.netSocketFd, netFd >= 0 {
         let netDevice = VZVirtioNetworkDeviceConfiguration()
         if let macStr = cfg.macAddress, !macStr.isEmpty, let parsedMac = VZMACAddress(string: macStr) {
@@ -242,7 +361,6 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
         vmConfig.networkDevices = [netDevice]
     }
 
-    // 5. Interactive Virtio Serial Console wired to stdin/stdout (bridges to embedded xterm.js)
     let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
     serial.attachment = VZFileHandleSerialPortAttachment(
         fileHandleForReading: FileHandle.standardInput,
@@ -250,9 +368,6 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
     )
     vmConfig.serialPorts = [serial]
 
-    // 6. Vsock + Entropy (intentionally omit VZVirtioTraditionalMemoryBalloonDeviceConfiguration:
-    //    Apple Virtualization.framework balloon reclamation triggers guest page zeroing / kernel Oops
-    //    on Apple Silicon Linux 6.1 under macOS memory pressure.)
     vmConfig.socketDevices = [VZVirtioSocketDeviceConfiguration()]
     vmConfig.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
 
@@ -293,9 +408,12 @@ guard VZVirtualMachine.isSupported else {
     exit(2)
 }
 
+signal(SIGPIPE, SIG_IGN)
 let vmQueue = DispatchQueue(label: "com.claudaddy.vz.\(launchConfig.profileId)")
 let delegate = VmDelegate(profileId: launchConfig.profileId, statusFilePath: launchConfig.statusFilePath)
-let vsockDelegate = GuestVsockDelegate()
+let vsockDelegate = GuestVsockDelegate(bridgeSocketPath: launchConfig.appleBridgeSocketPath)
+nonisolated(unsafe) let vsockListener = VZVirtioSocketListener()
+vsockListener.delegate = vsockDelegate
 
 let vmConfig: VZVirtualMachineConfiguration
 do {
@@ -334,9 +452,7 @@ intSource.resume()
 
 vmQueue.async {
     if let sockDev = vm.socketDevices.first as? VZVirtioSocketDevice {
-        let listener = VZVirtioSocketListener()
-        listener.delegate = vsockDelegate
-        sockDev.setSocketListener(listener, forPort: 5050)
+        sockDev.setSocketListener(vsockListener, forPort: 5050)
     }
 
     vm.start { result in

@@ -1,0 +1,294 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+
+const CLAUDE_PROJECTS_DIR = "/root/.claude/projects";
+
+function extractTextFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const blk of content) {
+    if (!blk || typeof blk !== "object") continue;
+    if (blk.type === "text" && typeof blk.text === "string") {
+      parts.push(blk.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function summarizeTitle(text) {
+  const cleaned = String(text || "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "新工作会话";
+  return cleaned.length > 56 ? `${cleaned.slice(0, 56)}…` : cleaned;
+}
+
+function listNativeSessions() {
+  const sessions = [];
+  if (!fs.existsSync(CLAUDE_PROJECTS_DIR)) return sessions;
+
+  let projectDirs = [];
+  try {
+    projectDirs = fs.readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true });
+  } catch {
+    return sessions;
+  }
+
+  for (const dirent of projectDirs) {
+    if (!dirent.isDirectory()) continue;
+    const pDir = path.join(CLAUDE_PROJECTS_DIR, dirent.name);
+    let files = [];
+    try {
+      files = fs.readdirSync(pDir);
+    } catch {
+      continue;
+    }
+
+    for (const file of files) {
+      if (!file.endsWith(".jsonl") || file.startsWith("agent-")) continue;
+      const fullPath = path.join(pDir, file);
+      let stat;
+      try {
+        stat = fs.statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (!stat.isFile() || stat.size < 20) continue;
+
+      const sessionId = file.slice(0, -6);
+      let cwd = "";
+      let firstTitle = "";
+      let messageCount = 0;
+
+      try {
+        const raw = fs.readFileSync(fullPath, "utf8");
+        for (const line of raw.split("\n")) {
+          if (!line.trim()) continue;
+          let rec;
+          try {
+            rec = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (!cwd && typeof rec.cwd === "string" && rec.cwd) {
+            cwd = rec.cwd;
+          }
+          if (rec.type === "user" && !rec.isMeta && rec.message) {
+            const text = extractTextFromContent(rec.message.content);
+            if (text && !text.startsWith("[Request interrupted")) {
+              messageCount += 1;
+              if (!firstTitle) firstTitle = summarizeTitle(text);
+            }
+          } else if (rec.type === "assistant" && rec.message) {
+            messageCount += 1;
+          }
+        }
+      } catch {
+        continue;
+      }
+
+      if (messageCount === 0) continue;
+
+      const projectName = cwd
+        ? path.basename(cwd) || cwd
+        : dirent.name.replace(/^-workspace-/, "") || "工作区";
+
+      sessions.push({
+        session_id: sessionId,
+        title: firstTitle || "工作会话",
+        cwd: cwd || "/workspace",
+        project_name: projectName,
+        updated_at_ms: Math.floor(stat.mtimeMs),
+        message_count: messageCount,
+      });
+    }
+  }
+
+  sessions.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+  return sessions.slice(0, 80);
+}
+
+function findSessionFile(sessionId) {
+  if (!/^[a-zA-Z0-9_-]{4,128}$/.test(sessionId)) return null;
+  if (!fs.existsSync(CLAUDE_PROJECTS_DIR)) return null;
+  try {
+    for (const dirent of fs.readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true })) {
+      if (!dirent.isDirectory()) continue;
+      const candidate = path.join(CLAUDE_PROJECTS_DIR, dirent.name, `${sessionId}.jsonl`);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function countLines(str) {
+  if (typeof str !== "string" || !str.length) return 0;
+  return str.split("\n").length;
+}
+
+function normalizeToolSummary(name, input) {
+  const inp = input && typeof input === "object" ? input : {};
+  const filePath = inp.file_path || inp.path || inp.notebook_path || "";
+  const baseName = filePath ? path.basename(String(filePath)) : "";
+  let added = 0;
+  let removed = 0;
+  let label = name;
+  let detail = "";
+
+  if (name === "Write") {
+    added = countLines(inp.content || "");
+    label = baseName ? `已建立 ${baseName}` : "已写入文件";
+    detail = filePath;
+  } else if (name === "Edit") {
+    added = countLines(inp.new_string || "");
+    removed = countLines(inp.old_string || "");
+    label = baseName ? `已编辑 ${baseName}` : "已编辑文件";
+    detail = filePath;
+  } else if (name === "MultiEdit" && Array.isArray(inp.edits)) {
+    for (const ed of inp.edits) {
+      added += countLines(ed && ed.new_string);
+      removed += countLines(ed && ed.old_string);
+    }
+    label = baseName ? `已编辑 ${baseName}` : "已批量编辑文件";
+    detail = filePath;
+  } else if (name === "Bash") {
+    const cmd = String(inp.command || "").trim();
+    label = inp.description ? `已执行：${inp.description}` : "已执行终端指令";
+    detail = cmd.length > 180 ? `${cmd.slice(0, 180)}…` : cmd;
+  } else if (name === "Read") {
+    label = baseName ? `已读取 ${baseName}` : "已读取文件";
+    detail = filePath;
+  } else if (name === "Glob" || name === "Grep" || name === "LS") {
+    label = `已检索 ${inp.pattern || inp.path || "工作区"}`;
+    detail = inp.path || "";
+  } else if (name === "TodoWrite") {
+    label = "已更新任务清单";
+  } else if (name.startsWith("mcp__")) {
+    label = `已调用工具 ${name.replace(/^mcp__/, "")}`;
+    detail = JSON.stringify(inp).slice(0, 160);
+  } else {
+    detail = JSON.stringify(inp).slice(0, 160);
+  }
+
+  return { label, detail, file_path: filePath, added, removed };
+}
+
+function loadSessionTranscript(sessionId) {
+  const file = findSessionFile(sessionId);
+  if (!file) return null;
+
+  const items = [];
+  const toolIndexById = new Map();
+  let todos = [];
+  let cwd = "/workspace";
+
+  const raw = fs.readFileSync(file, "utf8");
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof rec.cwd === "string" && rec.cwd) cwd = rec.cwd;
+
+    if (rec.type === "user" && !rec.isMeta && rec.message) {
+      const content = rec.message.content;
+      if (typeof content === "string" && content.trim()) {
+        items.push({
+          id: rec.uuid || `u-${items.length}`,
+          role: "user",
+          kind: "text",
+          text: content.trim(),
+        });
+      } else if (Array.isArray(content)) {
+        const textParts = [];
+        for (const blk of content) {
+          if (!blk || typeof blk !== "object") continue;
+          if (blk.type === "text" && blk.text) {
+            textParts.push(blk.text);
+          } else if (blk.type === "tool_result" && blk.tool_use_id) {
+            const idx = toolIndexById.get(blk.tool_use_id);
+            if (idx !== undefined && items[idx]) {
+              const out =
+                typeof blk.content === "string"
+                  ? blk.content
+                  : extractTextFromContent(blk.content);
+              items[idx].result_preview = out.slice(0, 600);
+              items[idx].is_error = Boolean(blk.is_error);
+              items[idx].done = true;
+            }
+          }
+        }
+        const merged = textParts.join("\n").trim();
+        if (merged) {
+          items.push({
+            id: rec.uuid || `u-${items.length}`,
+            role: "user",
+            kind: "text",
+            text: merged,
+          });
+        }
+      }
+    } else if (rec.type === "assistant" && rec.message && Array.isArray(rec.message.content)) {
+      for (const blk of rec.message.content) {
+        if (!blk || typeof blk !== "object") continue;
+        if (blk.type === "thinking" && blk.thinking) {
+          items.push({
+            id: `${rec.uuid || items.length}-th-${items.length}`,
+            role: "assistant",
+            kind: "thinking",
+            text: String(blk.thinking),
+          });
+        } else if (blk.type === "text" && blk.text && blk.text.trim()) {
+          items.push({
+            id: `${rec.uuid || items.length}-tx-${items.length}`,
+            role: "assistant",
+            kind: "text",
+            text: String(blk.text),
+          });
+        } else if (blk.type === "tool_use") {
+          if (blk.name === "TodoWrite" && blk.input && Array.isArray(blk.input.todos)) {
+            todos = blk.input.todos.map((t) => ({
+              content: String(t.content || t.activeForm || ""),
+              status: String(t.status || "pending"),
+            }));
+          }
+          const summary = normalizeToolSummary(blk.name || "Tool", blk.input);
+          const itemIdx = items.length;
+          items.push({
+            id: blk.id || `tool-${itemIdx}`,
+            role: "assistant",
+            kind: "tool",
+            tool_name: blk.name || "Tool",
+            label: summary.label,
+            detail: summary.detail,
+            file_path: summary.file_path,
+            added: summary.added,
+            removed: summary.removed,
+            done: true,
+            is_error: false,
+            result_preview: "",
+          });
+          if (blk.id) toolIndexById.set(blk.id, itemIdx);
+        }
+      }
+    }
+  }
+
+  return { session_id: sessionId, cwd, items, todos };
+}
+
+module.exports = {
+  listNativeSessions,
+  findSessionFile,
+  loadSessionTranscript,
+  normalizeToolSummary,
+};

@@ -56,18 +56,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let workspace_tmp = tempfile::tempdir()?;
-    fs::write(
-        workspace_tmp.path().join("hello_from_host.txt"),
-        "CLAUDADDY_1_1_1_VIRTIOFS_OK\n",
-    )?;
-
+    for (parent, marker) in [("first", "CLAUDADDY_1_1_1_VIRTIOFS_OK"), ("second", "SECOND_PROJECT_CONFIRMED")] {
+        let dir = workspace_tmp.path().join(parent).join("demo-proj");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("hello_from_host.txt"), format!("{marker}\n"))?;
+        profile.vm.shared_dirs.push(dir.display().to_string());
+    }
+    profile.vm.apple_bridge_enabled = true;
     let backend = MacVzBackend::new(paths.clone(), Some(helper));
-    let mounts = vec![MountSpec {
-        host_path: workspace_tmp.path().to_path_buf(),
-        guest_tag: "demo-proj".into(),
-        guest_mount_point: "/workspace/demo-proj".into(),
-        read_only: false,
-    }];
+    let mounts: Vec<_> = profile.vm.sync_project_mounts().into_iter().map(|m| MountSpec {
+        host_path: PathBuf::from(m.host_path),
+        guest_tag: m.guest_name,
+        guest_mount_point: m.guest_path,
+        read_only: true,
+    }).collect();
 
     println!("[Verify] Booting production MacVzBackend for profile '{profile_id}'...");
     let status = backend.start(&profile, &mounts).await?;
@@ -115,9 +117,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 1. Verify OS/hardware fingerprint + VirtioFS + tools + non-destructive /root/.claude.json merge
     let verify_cmd = concat!(
         "echo __VERIFY_\"\"BEGIN__;",
-        "cat /workspace/demo-proj/hello_from_host.txt;",
+        "cat /workspace/demo-proj*/hello_from_host.txt;",
+        r#"printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"apple_swift","arguments":{"working_dir":"/workspace/demo-proj","args":["--version"]}}}' | timeout 12 python3 /run/claudaddy-config/claudaddy-vsock-mcp-proxy | python3 -c 'import json,sys; r=json.load(sys.stdin)["result"]; assert not r["isError"] and "Swift" in r["content"][0]["text"]; print("BRIDGE_" + "VERIFIED")';"#,
         "echo NODE=$(node -v);",
-        "echo CLAUDE=$(claude --version);",
+        "echo CLAUDE_BUNDLED=$(test -d /usr/local/lib/node_modules/@anthropic-ai/claude-code && echo YES || echo NO);",
+        "echo CLAUDE_LAUNCHER=$(test -x /usr/local/bin/claudaddy-claude && echo OK || echo MISSING);",
         "echo CHROMIUM=$(chromium --version);",
         "echo HOSTNAME=$(hostname);",
         "echo MACHINE_ID=$(cat /etc/machine-id);",
@@ -149,7 +153,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cmd_out.contains("CLAUDADDY_1_1_1_VIRTIOFS_OK"),
         "VirtioFS mount verification failed"
     );
+    assert!(cmd_out.contains("SECOND_PROJECT_CONFIRMED"), "second mount missing");
+    assert!(cmd_out.contains("BRIDGE_VERIFIED"), "guest MCP round trip failed");
     assert!(cmd_out.contains("NODE=v22."), "Node 22 missing in VM");
+    assert!(
+        cmd_out.contains("CLAUDE_BUNDLED=NO"),
+        "Claude Code should not be pre-bundled in the golden image"
+    );
+    assert!(
+        cmd_out.contains("CLAUDE_LAUNCHER=OK"),
+        "/usr/local/bin/claudaddy-claude launcher missing in VM"
+    );
     assert!(cmd_out.contains("CHROMIUM=Chromium"), "Chromium missing in VM");
     assert!(
         cmd_out.contains("HOSTNAME=tok-dev-991a"),
@@ -198,8 +212,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cdp_status = cdp_status.expect("Host -> Guest Chromium CDP not reachable!");
     println!("[Verify] LIVE Host -> Guest CDP status: {cdp_status:#?}");
 
-    // 3. Open real CDP WebSocket session, verify native JS fingerprint & capture PNG screenshot!
+    // 2b. Verify Host -> Guest Agent Daemon (port 9223) with strict Bearer auth
+    let (agent_port, agent_token) = backend
+        .host_agent_endpoint(&profile_id)
+        .await
+        .expect("MacVzBackend must expose host_agent_endpoint");
     let http = reqwest::Client::builder().no_proxy().build()?;
+    let unauth = http
+        .get(format!("http://127.0.0.1:{agent_port}/v1/status"))
+        .send()
+        .await?;
+    assert_eq!(
+        unauth.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "Agent daemon must reject unauthenticated requests!"
+    );
+    let agent_st: Value = http
+        .get(format!("http://127.0.0.1:{agent_port}/v1/status"))
+        .bearer_auth(&agent_token)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    println!("[Verify] LIVE Host -> Guest Agent Daemon /v1/status: {agent_st:#}");
+    http.post(format!("http://127.0.0.1:{agent_port}/v1/console/resize"))
+        .bearer_auth(&agent_token)
+        .json(&json!({ "cols": 113, "rows": 37 }))
+        .send().await?.error_for_status()?;
+    backend.write_console(&profile_id, b"printf 'SIZE=%s\\n' \"$(stty size)\"\n").await?;
+    let mut size_output = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !size_output.contains("SIZE=37 113") {
+            size_output.push_str(&rx.recv().await?);
+        }
+        Ok::<_, tokio::sync::broadcast::error::RecvError>(())
+    }).await??;
+    println!("[Verify] Guest serial terminal size confirmed at 113 columns and 37 rows.");
+    let shared_claude_present = paths.shared_claude_dir().join("bin/claude").exists();
+    assert_eq!(
+        agent_st["claude_installed"].as_bool(),
+        Some(shared_claude_present),
+        "claude_installed must match shared-claude VirtioFS store presence"
+    );
+    if shared_claude_present {
+        assert!(
+            agent_st["claude_version"]
+                .as_str()
+                .is_some_and(|v| !v.trim().is_empty()),
+            "Shared Claude Code must return a valid version string inside the VM"
+        );
+    }
+    assert!(
+        agent_st["projects"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|p| p["name"] == "demo-proj")),
+        "Agent daemon must list VirtioFS mounted workspace folder 'demo-proj'"
+    );
+
+    // 3. Open real CDP WebSocket session, verify native JS fingerprint & capture PNG screenshot!
     let tabs: Vec<Value> = http
         .get(format!("{cdp_base}/json/list"))
         .send()

@@ -10,7 +10,7 @@ pub use backend::{GuestExecResult, MountSpec, VmBackend, VmError, VmResult, VmSt
 pub use chromium::{CdpTargetTab, ChromiumStatus, build_guest_mcp_config, probe_chromium_cdp};
 pub use images::{
     BaseImageManager, BaseImageStatus, DEFAULT_RELEASE_MANIFEST_URL, ImageDownloadProgress,
-    ImageFileEntry, ImageManifest, verify_file_sha256,
+    ImageFileEntry, ImageManifest, resolve_bundled_image_dir, verify_file_sha256,
 };
 pub use macos::{MacVzBackend, VzHostCapabilities, timezone_to_locale};
 pub use windows::Wsl2Backend;

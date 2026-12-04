@@ -88,11 +88,18 @@ impl ProfileCache {
             CREATE TABLE IF NOT EXISTS assistant_roundtrip (
                 emitted_hash TEXT PRIMARY KEY,
                 original_english TEXT NOT NULL,
+                ambiguous INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 last_used_at INTEGER NOT NULL
             );
             "#,
         )?;
+
+        // Idempotent migration for pre-existing databases lacking the `ambiguous` column.
+        let _ = conn.execute(
+            "ALTER TABLE assistant_roundtrip ADD COLUMN ambiguous INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         Ok(Self {
             profile_id,
@@ -124,6 +131,17 @@ impl ProfileCache {
         hex::encode(hasher.finalize())
     }
 
+    /// Exact whitespace-preserving roundtrip hash key.
+    pub fn compute_roundtrip_exact_key(&self, emitted_text: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.profile_id.as_bytes());
+        hasher.update(b"\x1froundtrip-exact\x1f");
+        hasher.update(emitted_text.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    /// Trimmed fallback roundtrip hash key (tolerates trailing/leading newline differences
+    /// when unambiguous across the profile).
     pub fn compute_roundtrip_key(&self, emitted_text: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(self.profile_id.as_bytes());
@@ -194,6 +212,10 @@ impl ProfileCache {
     }
 
     /// Record exact emitted assistant block -> original English block for lossless multi-turn restore.
+    ///
+    /// If two distinct English originals map to the same emitted text, the mapping is marked
+    /// `ambiguous = 1` instead of silently overwriting the prior original, so subsequent lookups
+    /// skip automatic substitution rather than sending the wrong assistant history upstream.
     pub fn put_assistant_roundtrip(
         &self,
         emitted_text: &str,
@@ -202,15 +224,32 @@ impl ProfileCache {
         if emitted_text.trim().is_empty() || original_english.trim().is_empty() {
             return Ok(());
         }
-        let key = self.compute_roundtrip_key(emitted_text);
+        let exact_key = self.compute_roundtrip_exact_key(emitted_text);
+        let trimmed_key = self.compute_roundtrip_key(emitted_text);
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().expect("cache mutex poisoned");
+
+        Self::upsert_roundtrip_key(&conn, &exact_key, original_english, now)?;
+        Self::upsert_roundtrip_key(&conn, &trimmed_key, original_english, now)?;
+        Ok(())
+    }
+
+    fn upsert_roundtrip_key(
+        conn: &Connection,
+        key: &str,
+        original_english: &str,
+        now: i64,
+    ) -> CoreResult<()> {
         conn.execute(
             r#"
-            INSERT INTO assistant_roundtrip (emitted_hash, original_english, created_at, last_used_at)
-            VALUES (?1, ?2, ?3, ?3)
+            INSERT INTO assistant_roundtrip (emitted_hash, original_english, ambiguous, created_at, last_used_at)
+            VALUES (?1, ?2, 0, ?3, ?3)
             ON CONFLICT(emitted_hash) DO UPDATE SET
-                original_english = excluded.original_english,
+                ambiguous = CASE
+                    WHEN assistant_roundtrip.ambiguous = 1 THEN 1
+                    WHEN assistant_roundtrip.original_english != excluded.original_english THEN 1
+                    ELSE 0
+                END,
                 last_used_at = excluded.last_used_at
             "#,
             params![key, original_english, now],
@@ -219,29 +258,52 @@ impl ProfileCache {
     }
 
     /// Restore original English assistant text when Claude Code sends previous assistant turns back.
+    ///
+    /// Lookup prefers the exact whitespace-preserving key first; if absent, falls back to the
+    /// trimmed key only when unambiguous. Returns `Ok(None)` when the key is marked ambiguous.
     pub fn get_assistant_roundtrip(&self, emitted_text: &str) -> CoreResult<Option<String>> {
         if emitted_text.trim().is_empty() {
             return Ok(None);
         }
-        let key = self.compute_roundtrip_key(emitted_text);
+        let exact_key = self.compute_roundtrip_exact_key(emitted_text);
+        let trimmed_key = self.compute_roundtrip_key(emitted_text);
         let conn = self.conn.lock().expect("cache mutex poisoned");
-        let found: Option<String> = conn
-            .query_row(
-                "SELECT original_english FROM assistant_roundtrip WHERE emitted_hash = ?1",
-                params![&key],
-                |row| row.get(0),
-            )
-            .optional()?;
 
-        if found.is_some() {
+        if let Some((original, ambiguous)) = Self::query_roundtrip_key(&conn, &exact_key)? {
+            if ambiguous != 0 {
+                return Ok(None);
+            }
             let now = Utc::now().timestamp();
             let _ = conn.execute(
                 "UPDATE assistant_roundtrip SET last_used_at = ?2 WHERE emitted_hash = ?1",
-                params![&key, now],
+                params![&exact_key, now],
             );
+            return Ok(Some(original));
         }
 
-        Ok(found)
+        if let Some((original, ambiguous)) = Self::query_roundtrip_key(&conn, &trimmed_key)? {
+            if ambiguous != 0 {
+                return Ok(None);
+            }
+            let now = Utc::now().timestamp();
+            let _ = conn.execute(
+                "UPDATE assistant_roundtrip SET last_used_at = ?2 WHERE emitted_hash = ?1",
+                params![&trimmed_key, now],
+            );
+            return Ok(Some(original));
+        }
+
+        Ok(None)
+    }
+
+    fn query_roundtrip_key(conn: &Connection, key: &str) -> CoreResult<Option<(String, i64)>> {
+        conn.query_row(
+            "SELECT original_english, ambiguous FROM assistant_roundtrip WHERE emitted_hash = ?1",
+            params![key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn stats(&self) -> CoreResult<CacheStats> {
@@ -326,5 +388,36 @@ mod tests {
                 .as_deref(),
             Some("I will read the file first.")
         );
+    }
+
+    #[test]
+    fn assistant_roundtrip_marks_collisions_ambiguous_and_preserves_whitespace() {
+        let cache = ProfileCache::open_in_memory("p1").unwrap();
+
+        // Two distinct originals producing the same displayed text -> ambiguous -> None
+        cache.put_assistant_roundtrip("完成了。", "Done.").unwrap();
+        assert_eq!(
+            cache.get_assistant_roundtrip("完成了。").unwrap().as_deref(),
+            Some("Done.")
+        );
+        cache
+            .put_assistant_roundtrip("完成了。", "All finished.")
+            .unwrap();
+        assert_eq!(cache.get_assistant_roundtrip("完成了。").unwrap(), None);
+        assert_eq!(cache.get_assistant_roundtrip("完成了。\n").unwrap(), None);
+
+        // Distinct whitespace with distinct originals still resolves via exact match
+        cache.put_assistant_roundtrip("好的", "Okay").unwrap();
+        cache.put_assistant_roundtrip("  好的  ", "Sure thing").unwrap();
+        assert_eq!(
+            cache.get_assistant_roundtrip("好的").unwrap().as_deref(),
+            Some("Okay")
+        );
+        assert_eq!(
+            cache.get_assistant_roundtrip("  好的  ").unwrap().as_deref(),
+            Some("Sure thing")
+        );
+        // Trimmed fallback for an unstored whitespace variant is ambiguous -> None
+        assert_eq!(cache.get_assistant_roundtrip("好的\n").unwrap(), None);
     }
 }

@@ -8,10 +8,12 @@ pub use cache::{CacheStats, ProfileCache, TranslationDirection};
 pub use error::{CoreError, CoreResult};
 pub use paths::AppPaths;
 pub use profile::{
-    DEFAULT_CHROMIUM_USER_AGENT, DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_MODEL,
-    DEFAULT_PROXY_START_PORT, DEFAULT_UPSTREAM_BASE_URL, DeviceFingerprintConfig, GlobalConfig,
-    ProfileConfig, ProfileStore, StaticProxyConfig, TranslationConfig, TranslationMode,
-    TranslationProviderKind, VmProfileConfig, is_utc_plus_eight_timezone, redact_secret,
+    CorruptedProfile, DEFAULT_CHROMIUM_USER_AGENT, DEFAULT_DEEPSEEK_BASE_URL,
+    DEFAULT_DEEPSEEK_MODEL, DEFAULT_PROXY_START_PORT, DEFAULT_UPSTREAM_BASE_URL,
+    DeviceFingerprintConfig, GlobalConfig, ProfileConfig, ProfileListReport, ProfileStore,
+    ResolvedProjectMount, StaticProxyConfig, TranslationConfig, TranslationMode,
+    TranslationProviderKind, UTC_PLUS_EIGHT_TIMEZONES, VmProfileConfig, is_utc_plus_eight_timezone,
+    redact_secret, resolve_project_mounts, sanitize_mount_basename, sync_project_mount_aliases,
     validate_mac_address, validate_profile_id,
 };
 pub use utf8::Utf8StreamDecoder;

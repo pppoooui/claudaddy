@@ -63,7 +63,6 @@ pub struct SetModeResponse {
 #[derive(Clone)]
 pub struct ProxyState {
     profile: Arc<RwLock<ProfileConfig>>,
-    mode: Arc<RwLock<TranslationMode>>,
     engine: Arc<TranslationEngine>,
     upstream_client: Result<reqwest::Client, String>,
     store: Option<ProfileStore>,
@@ -76,7 +75,6 @@ impl ProxyState {
         translator: Arc<dyn Translator>,
         store: Option<ProfileStore>,
     ) -> Self {
-        let mode = profile.translation.mode;
         let target_lang = profile.translation.target_lang.clone();
         let engine = Arc::new(TranslationEngine::new(translator, cache, target_lang, profile.translation.upstream_lang.clone()));
 
@@ -86,7 +84,6 @@ impl ProxyState {
 
         Self {
             profile: Arc::new(RwLock::new(profile)),
-            mode: Arc::new(RwLock::new(mode)),
             engine,
             upstream_client,
             store,
@@ -94,16 +91,16 @@ impl ProxyState {
     }
 
     pub async fn mode(&self) -> TranslationMode {
-        *self.mode.read().await
+        self.profile.read().await.translation.mode
     }
 
-    pub async fn set_mode(&self, new_mode: TranslationMode) {
-        *self.mode.write().await = new_mode;
-        let mut prof = self.profile.write().await;
-        prof.translation.mode = new_mode;
+    pub async fn set_mode(&self, new_mode: TranslationMode) -> ProxyResult<()> {
+        let mut profile = self.profile.write().await;
         if let Some(store) = &self.store {
-            let _ = store.save_profile(&mut prof);
+            store.update_translation_mode(&profile.id, new_mode)?;
         }
+        profile.translation.mode = new_mode;
+        Ok(())
     }
 
     pub fn engine(&self) -> &Arc<TranslationEngine> {
@@ -124,8 +121,8 @@ impl RunningProxy {
         format!("http://{}", self.listen_addr)
     }
 
-    pub async fn set_mode(&self, mode: TranslationMode) {
-        self.state.set_mode(mode).await;
+    pub async fn set_mode(&self, mode: TranslationMode) -> ProxyResult<()> {
+        self.state.set_mode(mode).await
     }
 
     pub async fn shutdown(mut self) {
@@ -196,7 +193,7 @@ pub async fn start_profile_proxy_with_translator(
 
 async fn handle_health(State(state): State<ProxyState>) -> impl IntoResponse {
     let prof = state.profile.read().await;
-    let mode = *state.mode.read().await;
+    let mode = prof.translation.mode;
     let redacted = prof
         .static_proxy
         .raw_spec
@@ -217,7 +214,7 @@ async fn handle_health(State(state): State<ProxyState>) -> impl IntoResponse {
 
 async fn handle_status(State(state): State<ProxyState>) -> impl IntoResponse {
     let prof = state.profile.read().await;
-    let mode = *state.mode.read().await;
+    let mode = prof.translation.mode;
     let cache_stats = state.engine.cache().stats().unwrap_or_default();
     axum::Json(StatusResponse {
         profile_id: prof.id.clone(),
@@ -236,14 +233,16 @@ async fn handle_set_mode(
     State(state): State<ProxyState>,
     axum::Json(req): axum::Json<SetModeRequest>,
 ) -> impl IntoResponse {
-    state.set_mode(req.mode).await;
+    if let Err(err) = state.set_mode(req.mode).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
     let prof_id = state.profile.read().await.id.clone();
     info!(profile = %prof_id, mode = %req.mode, "translation mode switched live");
     axum::Json(SetModeResponse {
         ok: true,
         profile_id: prof_id,
         mode: req.mode,
-    })
+    }).into_response()
 }
 
 async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Response<Body> {
@@ -259,7 +258,7 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
             return anthropic_error_response(
                 StatusCode::BAD_GATEWAY,
                 "proxy_kill_switch",
-                &format!("ClauDaddy Kill Switch blocked upstream request: {reason}"),
+                &format!("Claudaddy Kill Switch blocked upstream request: {reason}"),
             );
         }
     };
@@ -320,8 +319,9 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
         }
     };
 
-    let has_message_input = is_messages_post || (method == Method::POST && path == "/v1/messages/count_tokens");
-    let outbound_body = if has_message_input && mode != TranslationMode::Off {
+    let has_message_input =
+        is_messages_post || (method == Method::POST && path == "/v1/messages/count_tokens");
+    let outbound_body = if has_message_input {
         match transform_messages_request(&body_bytes, mode, &state.engine).await {
             Ok(body) => Bytes::from(body),
             Err(err) => {

@@ -12,6 +12,7 @@ use tauri::{AppHandle, Emitter};
 pub struct PtyOutputPayload {
     pub session_id: String,
     pub data: String,
+    pub attachment: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -19,7 +20,14 @@ pub struct PtyExitPayload {
     pub session_id: String,
 }
 
+#[derive(Default)]
+struct Transcript {
+    text: String,
+    attachment: Option<String>,
+}
+
 struct PtySession {
+    history: Arc<Mutex<Transcript>>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
@@ -34,6 +42,8 @@ pub struct PtyManager {
 pub struct PtySpawnOptions {
     pub session_id: String,
     pub cwd: Option<String>,
+    pub reuse: bool,
+    pub attachment: Option<String>,
     pub proxy_url: String,
     pub cols: u16,
     pub rows: u16,
@@ -45,16 +55,56 @@ impl PtyManager {
         Self::default()
     }
 
-    pub fn spawn(&self, app: AppHandle, opts: PtySpawnOptions) -> Result<(), String> {
+    pub fn attach(
+        &self,
+        session_id: &str,
+        attachment: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let mut sessions = self.sessions.lock().expect("pty mutex poisoned");
+        Self::attach_existing(sessions.get_mut(session_id), attachment)
+    }
+
+    fn attach_existing(
+        session: Option<&mut PtySession>,
+        attachment: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        if session
+            .child
+            .try_wait()
+            .map_err(|err| err.to_string())?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        let mut history = session.history.lock().expect("pty history poisoned");
+        history.attachment = attachment.map(str::to_owned);
+        Ok(Some(history.text.clone()))
+    }
+
+    pub fn spawn(&self, app: AppHandle, opts: PtySpawnOptions) -> Result<String, String> {
         let PtySpawnOptions {
             session_id,
             cwd,
+            reuse,
+            attachment,
             proxy_url,
             cols,
             rows,
             auto_launch_claude,
         } = opts;
-        self.close(&session_id);
+        let mut guard = self.sessions.lock().expect("pty mutex poisoned");
+        if reuse
+            && let Some(history) =
+                Self::attach_existing(guard.get_mut(&session_id), attachment.as_deref())?
+        {
+            return Ok(history);
+        }
+        if let Some(mut old) = guard.remove(&session_id) {
+            let _ = old.child.kill();
+        }
 
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -104,11 +154,16 @@ impl PtyManager {
 
         // Print a crisp one-line banner and optionally invoke official `claude` CLI directly.
         if auto_launch_claude {
-            let boot = "if command -v claude >/dev/null 2>&1; then clear && claude; else printf '\\n\\033[1;33m[ClauDaddy]\\033[0m ANTHROPIC_BASE_URL=%s 已就绪。\\n未检测到本机 claude CLI，可执行: npm install -g @anthropic-ai/claude-code 或切换到隔离 VM 模式运行。\\n\\n' \"$ANTHROPIC_BASE_URL\"; fi\n";
+            let boot = "if command -v claude >/dev/null 2>&1; then clear && claude; else printf '\\n\\033[1;33m[Claudaddy]\\033[0m ANTHROPIC_BASE_URL=%s 已就绪。\\n未检测到本机 claude CLI，可执行: npm install -g @anthropic-ai/claude-code 或切换到隔离 VM 模式运行。\\n\\n' \"$ANTHROPIC_BASE_URL\"; fi\n";
             let _ = writer.write_all(boot.as_bytes());
             let _ = writer.flush();
         }
 
+        let history = Arc::new(Mutex::new(Transcript {
+            text: String::new(),
+            attachment,
+        }));
+        let output_history = Arc::clone(&history);
         let sid_thread = session_id.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -123,6 +178,7 @@ impl PtyManager {
                                 PtyOutputPayload {
                                     session_id: sid_thread.clone(),
                                     data: tail,
+                                    attachment: output_history.lock().unwrap().attachment.clone(),
                                 },
                             );
                         }
@@ -137,11 +193,23 @@ impl PtyManager {
                     Ok(n) => {
                         let text = utf8.push(&buf[..n]);
                         if !text.is_empty() {
+                            let mut buf = output_history.lock().expect("pty history poisoned");
+                            buf.text.push_str(&text);
+                            if buf.text.len() > 256 * 1024 {
+                                let mut start = buf.text.len() - 192 * 1024;
+                                while !buf.text.is_char_boundary(start) {
+                                    start += 1;
+                                }
+                                buf.text.drain(..start);
+                            }
+                            let attachment = buf.attachment.clone();
+                            drop(buf);
                             let _ = app.emit(
                                 "pty-output",
                                 PtyOutputPayload {
                                     session_id: sid_thread.clone(),
                                     data: text,
+                                    attachment,
                                 },
                             );
                         }
@@ -150,16 +218,16 @@ impl PtyManager {
             }
         });
 
-        let mut guard = self.sessions.lock().expect("pty mutex poisoned");
         guard.insert(
             session_id,
             PtySession {
+                history,
                 master: pair.master,
                 writer,
                 child,
             },
         );
-        Ok(())
+        Ok(String::new())
     }
 
     pub fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
@@ -216,13 +284,12 @@ pub fn open_in_system_terminal(cwd: Option<&str>, proxy_url: &str) -> Result<(),
             _ => String::new(),
         };
         let cmd = format!(
-            "{cd_part}export ANTHROPIC_BASE_URL={} && echo '[ClauDaddy] ANTHROPIC_BASE_URL='$ANTHROPIC_BASE_URL && (command -v claude >/dev/null 2>&1 && claude || echo '请先安装官方 Claude Code: npm i -g @anthropic-ai/claude-code')",
+            "{cd_part}export ANTHROPIC_BASE_URL={} && echo '[Claudaddy] ANTHROPIC_BASE_URL='$ANTHROPIC_BASE_URL && (command -v claude >/dev/null 2>&1 && claude || echo '请先安装官方 Claude Code: npm i -g @anthropic-ai/claude-code')",
             shell_quote(proxy_url)
         );
         let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell"
-        );
+        let script =
+            format!("tell application \"Terminal\"\nactivate\ndo script \"{escaped}\"\nend tell");
         let status = std::process::Command::new("/usr/bin/osascript")
             .arg("-e")
             .arg(&script)

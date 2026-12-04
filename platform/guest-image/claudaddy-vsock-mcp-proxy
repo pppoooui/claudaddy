@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""
+ClauDaddy Guest Vsock MCP Proxy (/usr/local/bin/claudaddy-vsock-mcp-proxy)
+
+Bridges Claude Code's stdio MCP JSON-RPC 2.0 stream inside the isolated Debian VM
+directly over Virtio Vsock (AF_VSOCK, CID=VMADDR_CID_HOST(2), port=5050) to the
+macOS host's whitelisted AppleHostBridge without opening any host network routes.
+"""
+
+import argparse
+import os
+import select
+import socket
+import sys
+
+VMADDR_CID_HOST = 2
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ClauDaddy Vsock MCP stdio proxy")
+    parser.add_argument("--port", type=int, default=5050, help="Host vsock port (default: 5050)")
+    parser.add_argument(
+        "--unix-socket",
+        default="",
+        help="Optional Unix socket path (for local host testing instead of AF_VSOCK)",
+    )
+    return parser.parse_args()
+
+
+def connect_bridge(args: argparse.Namespace) -> socket.socket:
+    if args.unix_socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.connect(args.unix_socket)
+        return sock
+    if not hasattr(socket, "AF_VSOCK"):
+        raise RuntimeError("AF_VSOCK is not supported by this Python/OS runtime")
+    sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    sock.connect((VMADDR_CID_HOST, args.port))
+    return sock
+
+
+def relay(sock: socket.socket) -> int:
+    stdin_fd = sys.stdin.buffer.fileno()
+    stdout_fd = sys.stdout.buffer.fileno()
+    sock_fd = sock.fileno()
+    stdin_open = True
+
+    while True:
+        read_list = [sock_fd]
+        if stdin_open:
+            read_list.append(stdin_fd)
+        readable, _, _ = select.select(read_list, [], [])
+
+        if stdin_fd in readable:
+            chunk = os.read(stdin_fd, 65536)
+            if not chunk:
+                stdin_open = False
+                try:
+                    sock.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            else:
+                sock.sendall(chunk)
+
+        if sock_fd in readable:
+            chunk = sock.recv(65536)
+            if not chunk:
+                return 0
+            view = memoryview(chunk)
+            total = 0
+            while total < len(chunk):
+                written = os.write(stdout_fd, view[total:])
+                if written <= 0:
+                    return 0
+                total += written
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        with connect_bridge(args) as sock:
+            return relay(sock)
+    except Exception as exc:
+        sys.stderr.write(f"[claudaddy-vsock-mcp-proxy] bridge connection failed: {exc}\n")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

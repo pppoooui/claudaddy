@@ -1,17 +1,23 @@
+mod protocol;
+
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use claudaddy_core::DeviceFingerprintConfig;
 use claudaddy_vm::CdpTargetTab;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{Mutex, mpsc};
-use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, warn};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tracing::debug;
+
+use self::protocol::{
+    CdpLoopContext, build_init_commands, resolve_omnibox_url, rewrite_ws_url_to_host_port,
+    spawn_cdp_event_loop,
+};
 
 pub const DEFAULT_VIEWPORT_WIDTH: u32 = 1440;
 pub const DEFAULT_VIEWPORT_HEIGHT: u32 = 900;
@@ -30,11 +36,17 @@ pub struct VmBrowserMetaPayload {
     pub url: String,
     pub connected: bool,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loading: Option<bool>,
+    #[serde(default)]
+    pub tabs_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub new_target_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct MouseInputEvent {
-    pub kind: String, // "mousePressed" | "mouseReleased" | "mouseMoved" | "mouseWheel"
+    pub kind: String,
     pub x: f64,
     pub y: f64,
     pub button: Option<String>,
@@ -45,7 +57,7 @@ pub struct MouseInputEvent {
 
 #[derive(Debug, Deserialize)]
 pub struct KeyInputEvent {
-    pub kind: String, // "rawKeyDown" | "keyUp" | "char" | "insertText"
+    pub kind: String,
     pub key: Option<String>,
     pub code: Option<String>,
     pub text: Option<String>,
@@ -56,14 +68,16 @@ pub struct KeyInputEvent {
 struct ActiveCdpSession {
     cmd_tx: mpsc::Sender<String>,
     next_id: Arc<AtomicU64>,
+    pending_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    viewport_w: Arc<AtomicU32>,
+    viewport_h: Arc<AtomicU32>,
+    screen_w: u32,
+    screen_h: u32,
     task: tokio::task::JoinHandle<()>,
 }
 
 /// Interactive CDP Screencast bridge connecting the Tauri Desktop UI directly to the
 /// VM's native headless Chromium (`127.0.0.1:<cdp_port>` -> zero-leak gateway -> `10.200.0.2:9222`).
-///
-/// Shares the exact same Chromium instance, cookies, and static residential IP as Claude Code's
-/// Playwright / Chrome DevTools MCP, with zero X11/desktop bloat inside the VM.
 #[derive(Clone, Default)]
 pub struct CdpBrowserManager {
     sessions: Arc<Mutex<HashMap<String, ActiveCdpSession>>>,
@@ -85,6 +99,9 @@ impl CdpBrowserManager {
             .send()
             .await
             .map_err(|e| format!("无法连接 VM Chromium CDP (127.0.0.1:{cdp_port}): {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("读取标签页列表失败 (HTTP {})", resp.status().as_u16()));
+        }
         let tabs: Vec<CdpTargetTab> = resp.json().await.map_err(|e| e.to_string())?;
         Ok(tabs
             .into_iter()
@@ -107,13 +124,39 @@ impl CdpBrowserManager {
         if resp.status().is_success() {
             return resp.json::<CdpTargetTab>().await.map_err(|e| e.to_string());
         }
-        // Older Chromium accepts GET /json/new
         let resp2 = client
             .get(&endpoint)
             .send()
             .await
             .map_err(|e| format!("创建标签页失败: {e}"))?;
+        if !resp2.status().is_success() {
+            return Err(format!("创建标签页失败 (HTTP {})", resp2.status().as_u16()));
+        }
         resp2.json::<CdpTargetTab>().await.map_err(|e| e.to_string())
+    }
+
+    pub async fn close_tab(cdp_port: u16, target_id: &str) -> Result<(), String> {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let endpoint = format!("http://127.0.0.1:{cdp_port}/json/close/{target_id}");
+        let resp = client
+            .get(&endpoint)
+            .send()
+            .await
+            .map_err(|e| format!("关闭标签页失败（无法连接 VM 浏览器）: {e}"))?;
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!(
+            "关闭标签页失败 (HTTP {}): {}",
+            status.as_u16(),
+            body.trim()
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -126,6 +169,7 @@ impl CdpBrowserManager {
         hardware_concurrency: u32,
         target_id: Option<String>,
         initial_url: Option<String>,
+        viewport_override: Option<(u32, u32, f64)>,
     ) -> Result<CdpTargetTab, String> {
         self.disconnect(&profile_id).await;
 
@@ -145,7 +189,6 @@ impl CdpBrowserManager {
         let tab = match chosen {
             Some(t) => t,
             None => {
-                // Always open about:blank first so CDP fingerprint overrides are active BEFORE navigating.
                 if pending_nav_url.is_none() {
                     pending_nav_url = Some("https://claude.ai".to_string());
                 }
@@ -155,7 +198,6 @@ impl CdpBrowserManager {
             }
         };
 
-        // Rewrite host/port of webSocketDebuggerUrl to our host-forwarded loopback port
         let ws_url = rewrite_ws_url_to_host_port(
             tab.ws_debugger_url
                 .as_deref()
@@ -167,237 +209,105 @@ impl CdpBrowserManager {
             .await
             .map_err(|e| format!("CDP WebSocket 连接失败 ({ws_url}): {e}"))?;
 
-        let (mut ws_sink, mut ws_source) = ws_stream.split();
-        let (cmd_tx, mut cmd_rx) = mpsc::channel::<String>(128);
+        let (ws_sink, ws_source) = ws_stream.split();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>(256);
         let next_id = Arc::new(AtomicU64::new(20));
+        let pending_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
-        let viewport_w = if fingerprint.viewport_width == 0 {
+        let screen_w = if fingerprint.viewport_width == 0 {
             DEFAULT_VIEWPORT_WIDTH
         } else {
             fingerprint.viewport_width.clamp(800, 3840)
         };
-        let viewport_h = if fingerprint.viewport_height == 0 {
+        let screen_h = if fingerprint.viewport_height == 0 {
             DEFAULT_VIEWPORT_HEIGHT
         } else {
             fingerprint.viewport_height.clamp(600, 2160)
         };
-        let dpr = if fingerprint.device_scale_factor.is_finite()
-            && (1.0..=3.0).contains(&fingerprint.device_scale_factor)
-        {
-            fingerprint.device_scale_factor
+        let (init_w, init_h, dpr) = if let Some((ow, oh, odpr)) = viewport_override {
+            (
+                ow.clamp(640, 2560),
+                oh.clamp(420, 1600),
+                if odpr.is_finite() {
+                    odpr.clamp(1.0, 2.0)
+                } else {
+                    1.0
+                },
+            )
         } else {
-            1.0
+            let fp_dpr = if fingerprint.device_scale_factor.is_finite()
+                && (1.0..=3.0).contains(&fingerprint.device_scale_factor)
+            {
+                fingerprint.device_scale_factor
+            } else {
+                1.0
+            };
+            (screen_w, screen_h, fp_dpr)
         };
-        let primary_lang = fingerprint.primary_bcp47_lang();
-        let languages = parse_accept_languages(&fingerprint.accept_language, &primary_lang);
-        let chrome_major = extract_chrome_major(&fingerprint.user_agent);
-        let init_js = build_fingerprint_init_script(&languages, hardware_concurrency.clamp(1, 32));
 
-        // Apply per-profile timezone, locale, UA/Client Hints, viewport, and stealth overrides BEFORE navigation
-        let init_cmds = [
-            json!({"id": 1, "method": "Page.enable", "params": {}}),
-            json!({"id": 2, "method": "Network.enable", "params": {}}),
-            json!({
-                "id": 3,
-                "method": "Emulation.setDeviceMetricsOverride",
-                "params": {
-                    "width": viewport_w,
-                    "height": viewport_h,
-                    "deviceScaleFactor": dpr,
-                    "mobile": false,
-                    "screenWidth": viewport_w,
-                    "screenHeight": viewport_h
-                }
-            }),
-            json!({
-                "id": 4,
-                "method": "Emulation.setTimezoneOverride",
-                "params": { "timezoneId": fingerprint.timezone }
-            }),
-            json!({
-                "id": 5,
-                "method": "Emulation.setLocaleOverride",
-                "params": { "locale": primary_lang }
-            }),
-            json!({
-                "id": 6,
-                "method": "Network.setUserAgentOverride",
-                "params": {
-                    "userAgent": fingerprint.user_agent,
-                    "acceptLanguage": fingerprint.accept_language,
-                    "platform": "Linux x86_64",
-                    "userAgentMetadata": {
-                        "brands": [
-                            { "brand": "Chromium", "version": chrome_major },
-                            { "brand": "Google Chrome", "version": chrome_major },
-                            { "brand": "Not/A)Brand", "version": "24" }
-                        ],
-                        "fullVersion": format!("{chrome_major}.0.0.0"),
-                        "platform": "Linux",
-                        "platformVersion": "6.1.0",
-                        "architecture": "x86",
-                        "model": "",
-                        "mobile": false,
-                        "bitness": "64"
-                    }
-                }
-            }),
-            json!({
-                "id": 7,
-                "method": "Page.addScriptToEvaluateOnNewDocument",
-                "params": { "source": init_js }
-            }),
-            json!({
-                "id": 8,
-                "method": "Page.startScreencast",
-                "params": {
-                    "format": "jpeg",
-                    "quality": 75,
-                    "maxWidth": viewport_w,
-                    "maxHeight": viewport_h,
-                    "everyNthFrame": 1
-                }
-            }),
-        ];
+        let viewport_w_atomic = Arc::new(AtomicU32::new(init_w));
+        let viewport_h_atomic = Arc::new(AtomicU32::new(init_h));
+        let max_px_w = ((init_w as f64) * dpr).round().clamp(640.0, 2400.0) as u32;
+        let max_px_h = ((init_h as f64) * dpr).round().clamp(420.0, 1600.0) as u32;
 
-        for c in init_cmds {
+        for c in build_init_commands(
+            &fingerprint,
+            hardware_concurrency,
+            init_w,
+            init_h,
+            dpr,
+            screen_w,
+            screen_h,
+            max_px_w,
+            max_px_h,
+        ) {
             let _ = cmd_tx.send(c.to_string()).await;
         }
         if let Some(url) = pending_nav_url
             && (tab.url == "about:blank" || tab.url.is_empty())
         {
+            let resolved = resolve_omnibox_url(&url);
             let _ = cmd_tx
                 .send(
                     json!({
-                        "id": 9,
+                        "id": 10,
                         "method": "Page.navigate",
-                        "params": { "url": url }
+                        "params": { "url": resolved }
                     })
                     .to_string(),
                 )
                 .await;
         }
 
-        let ack_tx = cmd_tx.clone();
-        let pid = profile_id.clone();
-        let ack_id_counter = Arc::clone(&next_id);
-        let init_tab_url = tab.url.clone();
-
         let _ = app.emit(
             "vm-browser-meta",
             VmBrowserMetaPayload {
-                profile_id: pid.clone(),
-                url: init_tab_url,
+                profile_id: profile_id.clone(),
+                url: tab.url.clone(),
                 connected: true,
                 error: None,
+                loading: None,
+                tabs_changed: true,
+                new_target_id: None,
             },
         );
 
-        let task = tokio::spawn(async move {
-            let writer = tokio::spawn(async move {
-                while let Some(msg) = cmd_rx.recv().await {
-                    if ws_sink.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            while let Some(frame_res) = ws_source.next().await {
-                match frame_res {
-                    Ok(Message::Text(txt)) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            let method = v.get("method").and_then(Value::as_str).unwrap_or("");
-                            match method {
-                                "Page.screencastFrame" => {
-                                    if let Some(params) = v.get("params") {
-                                        let session_id = params
-                                            .get("sessionId")
-                                            .and_then(Value::as_i64)
-                                            .unwrap_or(0);
-                                        let data = params
-                                            .get("data")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string();
-
-                                        // Immediately ACK so Chromium keeps streaming next frame!
-                                        let cid = ack_id_counter.fetch_add(1, Ordering::Relaxed);
-                                        let ack = json!({
-                                            "id": cid,
-                                            "method": "Page.screencastFrameAck",
-                                            "params": { "sessionId": session_id }
-                                        });
-                                        let _ = ack_tx.try_send(ack.to_string());
-
-                                        if !data.is_empty() {
-                                            let _ = app.emit(
-                                                "vm-browser-frame",
-                                                VmBrowserFramePayload {
-                                                    profile_id: pid.clone(),
-                                                    data_base64: data,
-                                                    width: viewport_w,
-                                                    height: viewport_h,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                                "Page.frameNavigated" => {
-                                    if let Some(url) = v
-                                        .pointer("/params/frame/url")
-                                        .and_then(Value::as_str)
-                                        && v.pointer("/params/frame/parentId").is_none()
-                                    {
-                                        let _ = app.emit(
-                                            "vm-browser-meta",
-                                            VmBrowserMetaPayload {
-                                                profile_id: pid.clone(),
-                                                url: url.to_string(),
-                                                connected: true,
-                                                error: None,
-                                            },
-                                        );
-                                    }
-                                }
-                                "Page.navigatedWithinDocument" => {
-                                    if let Some(url) =
-                                        v.pointer("/params/url").and_then(Value::as_str)
-                                    {
-                                        let _ = app.emit(
-                                            "vm-browser-meta",
-                                            VmBrowserMetaPayload {
-                                                profile_id: pid.clone(),
-                                                url: url.to_string(),
-                                                connected: true,
-                                                error: None,
-                                            },
-                                        );
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Ok(Message::Close(_)) => break,
-                    Err(e) => {
-                        warn!(profile = %pid, error = %e, "CDP WebSocket stream error");
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
-            writer.abort();
-            let _ = app.emit(
-                "vm-browser-meta",
-                VmBrowserMetaPayload {
-                    profile_id: pid,
-                    url: String::new(),
-                    connected: false,
-                    error: Some("CDP 连接已断开".into()),
-                },
-            );
-        });
+        let task = spawn_cdp_event_loop(
+            ws_sink,
+            ws_source,
+            CdpLoopContext {
+                app,
+                profile_id: profile_id.clone(),
+                current_tab_id: tab.id.clone(),
+                cmd_tx: cmd_tx.clone(),
+                cmd_rx,
+                next_id: Arc::clone(&next_id),
+                pending_calls: Arc::clone(&pending_calls),
+                viewport_w: Arc::clone(&viewport_w_atomic),
+                viewport_h: Arc::clone(&viewport_h_atomic),
+            },
+        );
 
         let mut guard = self.sessions.lock().await;
         guard.insert(
@@ -405,6 +315,11 @@ impl CdpBrowserManager {
             ActiveCdpSession {
                 cmd_tx,
                 next_id,
+                pending_calls,
+                viewport_w: viewport_w_atomic,
+                viewport_h: viewport_h_atomic,
+                screen_w,
+                screen_h,
                 task,
             },
         );
@@ -429,19 +344,131 @@ impl CdpBrowserManager {
             .map_err(|e| format!("发送 CDP 命令失败: {e}"))
     }
 
-    pub async fn navigate(&self, profile_id: &str, raw_url: &str) -> Result<(), String> {
-        let trimmed = raw_url.trim();
-        let url = if trimmed.contains("://") || trimmed.starts_with("about:") {
-            trimmed.to_string()
-        } else {
-            format!("https://{trimmed}")
+    pub async fn call_cdp(
+        &self,
+        profile_id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        let (tx, id, pending) = {
+            let guard = self.sessions.lock().await;
+            let sess = guard
+                .get(profile_id)
+                .ok_or_else(|| "VM 浏览器未连接".to_string())?;
+            (
+                sess.cmd_tx.clone(),
+                sess.next_id.fetch_add(1, Ordering::Relaxed),
+                Arc::clone(&sess.pending_calls),
+            )
         };
+        let (resp_tx, resp_rx) = oneshot::channel();
+        pending.lock().await.insert(id, resp_tx);
+
+        let payload = json!({ "id": id, "method": method, "params": params });
+        if let Err(e) = tx.send(payload.to_string()).await {
+            pending.lock().await.remove(&id);
+            return Err(format!("发送 CDP 命令失败: {e}"));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(3), resp_rx).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(_)) => Err("CDP 响应通道已关闭".into()),
+            Err(_) => {
+                pending.lock().await.remove(&id);
+                Err("CDP 命令响应超时".into())
+            }
+        }
+    }
+
+    pub async fn resize_viewport(
+        &self,
+        profile_id: &str,
+        width: u32,
+        height: u32,
+        dpr: f64,
+    ) -> Result<(), String> {
+        let w = width.clamp(640, 2560);
+        let h = height.clamp(420, 1600);
+        let scale = if dpr.is_finite() { dpr.clamp(1.0, 2.0) } else { 1.0 };
+        let (screen_w, screen_h) = {
+            let guard = self.sessions.lock().await;
+            let sess = guard
+                .get(profile_id)
+                .ok_or_else(|| "VM 浏览器未连接".to_string())?;
+            sess.viewport_w.store(w, Ordering::Relaxed);
+            sess.viewport_h.store(h, Ordering::Relaxed);
+            (sess.screen_w.max(w), sess.screen_h.max(h))
+        };
+
+        let max_px_w = ((w as f64) * scale).round().clamp(640.0, 2400.0) as u32;
+        let max_px_h = ((h as f64) * scale).round().clamp(420.0, 1600.0) as u32;
+
+        self.send_cdp(
+            profile_id,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": scale,
+                "mobile": false,
+                "screenWidth": screen_w,
+                "screenHeight": screen_h
+            }),
+        )
+        .await?;
+
+        self.send_cdp(profile_id, "Page.stopScreencast", json!({}))
+            .await?;
+        self.send_cdp(
+            profile_id,
+            "Page.startScreencast",
+            json!({
+                "format": "jpeg",
+                "quality": 90,
+                "maxWidth": max_px_w,
+                "maxHeight": max_px_h,
+                "everyNthFrame": 1
+            }),
+        )
+        .await
+    }
+
+    pub async fn eval_string(
+        &self,
+        profile_id: &str,
+        expression: &str,
+    ) -> Result<Option<String>, String> {
+        let resp = self
+            .call_cdp(
+                profile_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true
+                }),
+            )
+            .await?;
+        let val = resp.pointer("/result/result/value");
+        Ok(match val {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Null) | None => None,
+            Some(other) => Some(other.to_string()),
+        })
+    }
+
+    pub async fn navigate(&self, profile_id: &str, raw_url: &str) -> Result<(), String> {
+        let url = resolve_omnibox_url(raw_url);
         self.send_cdp(profile_id, "Page.navigate", json!({ "url": url }))
             .await
     }
 
     pub async fn reload(&self, profile_id: &str) -> Result<(), String> {
         self.send_cdp(profile_id, "Page.reload", json!({})).await
+    }
+
+    pub async fn stop_loading(&self, profile_id: &str) -> Result<(), String> {
+        self.send_cdp(profile_id, "Page.stopLoading", json!({}))
+            .await
     }
 
     pub async fn history_delta(&self, profile_id: &str, delta: i32) -> Result<(), String> {
@@ -515,53 +542,44 @@ impl CdpBrowserManager {
     }
 }
 
-fn rewrite_ws_url_to_host_port(ws_url: &str, host_port: u16) -> String {
-    if let Some(idx) = ws_url.find("/devtools/") {
-        return format!("ws://127.0.0.1:{host_port}{}", &ws_url[idx..]);
-    }
-    ws_url.to_string()
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-fn parse_accept_languages(accept_lang: &str, fallback_primary: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in accept_lang.split(',') {
-        let lang = part.split(';').next().unwrap_or("").trim();
-        if !lang.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(lang)) {
-            out.push(lang.to_string());
-        }
+    async fn serve_status_once(status_line: &'static str, body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        port
     }
-    if out.is_empty() {
-        out.push(fallback_primary.to_string());
-    }
-    out
-}
 
-fn extract_chrome_major(ua: &str) -> String {
-    if let Some(idx) = ua.find("Chrome/") {
-        let rest = &ua[idx + "Chrome/".len()..];
-        let major: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !major.is_empty() {
-            return major;
-        }
-    }
-    "156".to_string()
-}
+    #[tokio::test]
+    async fn close_tab_reports_http_and_transport_errors_and_accepts_200_or_404() {
+        let p200 = serve_status_once("200 OK", "Target is closing").await;
+        assert!(CdpBrowserManager::close_tab(p200, "t1").await.is_ok());
 
-fn build_fingerprint_init_script(languages: &[String], hardware_concurrency: u32) -> String {
-    let langs_json = serde_json::to_string(languages).unwrap_or_else(|_| r#"["en-US","en"]"#.into());
-    let primary_json = serde_json::to_string(
-        languages.first().map(String::as_str).unwrap_or("en-US"),
-    )
-    .unwrap_or_else(|_| r#""en-US""#.into());
-    format!(
-        r#"(() => {{
-  try {{
-    const langs = Object.freeze({langs_json});
-    Object.defineProperty(Navigator.prototype, 'webdriver', {{ get: () => false, configurable: true }});
-    Object.defineProperty(Navigator.prototype, 'languages', {{ get: () => langs, configurable: true }});
-    Object.defineProperty(Navigator.prototype, 'language', {{ get: () => {primary_json}, configurable: true }});
-    Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', {{ get: () => {hardware_concurrency}, configurable: true }});
-  }} catch (_e) {{}}
-}})();"#
-    )
+        let p404 = serve_status_once("404 Not Found", "No such target id").await;
+        assert!(CdpBrowserManager::close_tab(p404, "t1").await.is_ok());
+
+        let p500 = serve_status_once("500 Internal Server Error", "boom").await;
+        let err = CdpBrowserManager::close_tab(p500, "t1").await.unwrap_err();
+        assert!(err.contains("500"), "expected HTTP 500 error, got: {err}");
+
+        // Closed port must fail rather than returning Ok(())
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        assert!(CdpBrowserManager::close_tab(dead_port, "t1").await.is_err());
+    }
 }

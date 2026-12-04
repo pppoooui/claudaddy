@@ -1,8 +1,6 @@
 # ClauDaddy
 
-> 面向 **100% 官方原版 Claude Code CLI / TUI** 的多 Profile 硬件级隔离虚拟机、零泄露静态住宅 IP 网关与双向流式翻译桌面客户端。
->
-> *Native isolated multi-profile workspace, zero-leak static residential IP gateway, per-profile device fingerprint alignment, and bidirectional streaming translator for official Claude Code CLI.*
+> 完全模拟一个外国本地人使用claude code
 
 - 官网：[claudaddy.com](https://claudaddy.com)
 - 下载最新安装包：[GitHub Releases](https://github.com/pppoooui/claudaddy/releases/latest)
@@ -72,7 +70,7 @@
 
 ## 快速安装（macOS Apple Silicon）
 
-1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `ClauDaddy_<version>_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
+1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.3_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
 2. 双击打开 DMG，将 `ClauDaddy.app` 拖入「应用程序」。
 3. 首次打开若 macOS Gatekeeper 提示「无法验证开发者」（当前开源版为 ad-hoc 签名），在终端执行一次即可放行：
    ```bash
@@ -111,7 +109,7 @@ cd apps/desktop && npm ci && npm run build
 ./scripts/package_macos_dmg.sh
 ```
 
-打包产物与 SHA-256 校验文件位于 `dist/ClauDaddy_<version>_aarch64.dmg`。
+打包产物与 SHA-256 校验文件位于 `dist/Claudaddy_1.1.3_aarch64.dmg`。
 
 ---
 

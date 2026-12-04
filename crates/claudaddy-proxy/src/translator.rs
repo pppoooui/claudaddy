@@ -180,6 +180,12 @@ impl Translator for OpenAiCompatibleTranslator {
             .and_then(|c| c.message.content)
             .ok_or_else(|| ProxyError::TranslatorInvalidResponse("empty choices".into()))?;
 
+        if !req.text.trim().is_empty() && content.trim().is_empty() {
+            return Err(ProxyError::TranslatorInvalidResponse(
+                "translator returned empty content for non-empty source".into(),
+            ));
+        }
+
         Ok(content)
     }
 

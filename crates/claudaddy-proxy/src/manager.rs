@@ -64,12 +64,9 @@ impl ProxyManager {
 
     pub async fn set_mode(&self, profile_id: &str, mode: TranslationMode) -> ProxyResult<()> {
         if let Some(proxy) = self.running.get(profile_id) {
-            proxy.set_mode(mode).await;
-            Ok(())
+            proxy.set_mode(mode).await
         } else {
-            let mut profile = self.store.load_profile(profile_id)?;
-            profile.translation.mode = mode;
-            self.store.save_profile(&mut profile)?;
+            self.store.update_translation_mode(profile_id, mode)?;
             Ok(())
         }
     }

@@ -1,0 +1,6 @@
+{
+  "identifier": "terminal",
+  "description": "Local detached terminal events",
+  "windows": ["terminal-*"],
+  "permissions": ["core:event:default"]
+}

@@ -6,6 +6,7 @@
 # 4. Brings up isolated eth0 (10.200.0.2 -> 10.200.0.1 Rust ZeroLeakGateway) — zero host direct route.
 # 5. Starts headless Chromium with clean desktop fingerprint + CDP bridge (10.200.0.2:9222 -> 127.0.0.1:9222).
 set -euo pipefail
+mount -o remount,rw / 2>/dev/null || true
 
 CMDLINE="$(cat /proc/cmdline || true)"
 get_param() {
@@ -71,29 +72,59 @@ export TZ="${SYNC_TZ}"
 export LANG="${SAFE_LOCALE}"
 export LC_ALL="${SAFE_LOCALE}"
 
-# 2. Non-destructively merge managed MCP servers into /root/.claude.json
+# 2. Sync guest Vsock MCP proxy and safely merge managed MCP servers into /root/.claude.json
+if [ -f /run/claudaddy-config/claudaddy-vsock-mcp-proxy ]; then
+  install -m 0755 /run/claudaddy-config/claudaddy-vsock-mcp-proxy /usr/local/bin/claudaddy-vsock-mcp-proxy 2>/dev/null || true
+fi
 if [ -f /run/claudaddy-config/mcp.json ]; then
   if command -v node >/dev/null 2>&1; then
     node -e '
       const fs = require("fs");
       const dst = "/root/.claude.json";
       const src = "/run/claudaddy-config/mcp.json";
+      let incoming;
+      try {
+        incoming = JSON.parse(fs.readFileSync(src, "utf8"));
+        if (!incoming?.mcpServers || typeof incoming.mcpServers !== "object" || Array.isArray(incoming.mcpServers)) {
+          throw new Error("incoming mcp.json is not a JSON object");
+        }
+      } catch (err) {
+        console.error("[claudaddy-mcp-merge] skipped invalid incoming mcp.json:", err.message);
+        process.exit(1);
+      }
       let cur = {};
-      try { cur = JSON.parse(fs.readFileSync(dst, "utf8")); } catch {}
-      if (!cur || typeof cur !== "object" || Array.isArray(cur)) cur = {};
-      let incoming = {};
-      try { incoming = JSON.parse(fs.readFileSync(src, "utf8")); } catch {}
+      try {
+        cur = JSON.parse(fs.readFileSync(dst, "utf8"));
+        if (!cur || typeof cur !== "object" || Array.isArray(cur) || ("mcpServers" in cur && (!cur.mcpServers || typeof cur.mcpServers !== "object" || Array.isArray(cur.mcpServers)))) {
+          throw new Error("existing .claude.json is not a JSON object");
+        }
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          cur = {};
+        } else {
+          console.error("[claudaddy-mcp-merge] aborted to preserve existing .claude.json:", err.message);
+          process.exit(1);
+        }
+      }
       const managed = ["chrome-devtools", "playwright", "claudaddy-apple-bridge"];
-      const nextMcp = { ...(cur.mcpServers && typeof cur.mcpServers === "object" ? cur.mcpServers : {}) };
+      const nextMcp = cur.mcpServers && typeof cur.mcpServers === "object" && !Array.isArray(cur.mcpServers)
+        ? { ...cur.mcpServers }
+        : {};
       for (const k of managed) delete nextMcp[k];
-      if (incoming.mcpServers && typeof incoming.mcpServers === "object") {
+      if (incoming.mcpServers && typeof incoming.mcpServers === "object" && !Array.isArray(incoming.mcpServers)) {
         Object.assign(nextMcp, incoming.mcpServers);
       }
       const merged = { ...cur, mcpServers: nextMcp };
-      fs.writeFileSync(dst, JSON.stringify(merged, null, 2) + "\n", { mode: 0o600 });
+      const tmp = `${dst}.tmp.${process.pid}`;
+      const fd = fs.openSync(tmp, "w", 0o600);
+      try {
+        fs.writeFileSync(fd, JSON.stringify(merged, null, 2) + "\n");
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      fs.renameSync(tmp, dst);
     ' || true
-  elif [ ! -f /root/.claude.json ]; then
-    cp /run/claudaddy-config/mcp.json /root/.claude.json
   fi
 fi
 
@@ -135,6 +166,17 @@ if command -v chromium >/dev/null 2>&1; then
     about:blank >/var/log/claudaddy-chromium.log 2>&1 &
   if command -v node >/dev/null 2>&1 && [ -f /usr/local/sbin/claudaddy-cdp-bridge.js ]; then
     nohup node /usr/local/sbin/claudaddy-cdp-bridge.js >/var/log/claudaddy-cdp-bridge.log 2>&1 &
+  fi
+fi
+
+if command -v node >/dev/null 2>&1; then
+  pkill -f "claudaddy-agent-daemon.js" 2>/dev/null || true
+  AGENT_JS="/run/claudaddy-config/claudaddy-agent-daemon.js"
+  [ -f "${AGENT_JS}" ] || AGENT_JS="/usr/local/sbin/claudaddy-agent-daemon.js"
+  if [ -f "${AGENT_JS}" ]; then
+    nohup env TZ="${SYNC_TZ}" LANG="${SAFE_LOCALE}" LC_ALL="${SAFE_LOCALE}" \
+      CLAUDADDY_AGENT_TOKEN="${CLAUDADDY_AGENT_TOKEN:-}" \
+      node "${AGENT_JS}" >/var/log/claudaddy-agent.log 2>&1 &
   fi
 fi
 
