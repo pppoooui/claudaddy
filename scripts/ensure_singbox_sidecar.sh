@@ -15,7 +15,7 @@ DEST="${BIN_DIR}/sing-box-${TARGET}"
 mkdir -p "${BIN_DIR}"
 
 matches_target() {
-  [ -x "$1" ] && lipo -verify_arch "${MACH_ARCH}" "$1" &&
+  [ -x "$1" ] && lipo "$1" -verify_arch "${MACH_ARCH}" &&
     [ "$("$1" version | sed -n '1p')" = "sing-box version ${VERSION}" ]
 }
 
