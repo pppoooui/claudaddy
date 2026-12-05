@@ -148,9 +148,25 @@ pub async fn start_profile_proxy(
     cache: ProfileCache,
     store: Option<ProfileStore>,
 ) -> ProxyResult<RunningProxy> {
-    let translator = Arc::new(OpenAiCompatibleTranslator::new(
-        profile.translation.clone(),
-    )?);
+    // Route translation traffic through the static proxy only when a proxy
+    // spec is actually configured. A locked profile (enabled + kill switch but
+    // no address yet) must still start so requests can receive the typed
+    // `proxy_kill_switch` error instead of failing proxy startup.
+    let has_proxy_spec = profile
+        .static_proxy
+        .raw_spec
+        .as_deref()
+        .is_some_and(|spec| !spec.trim().is_empty());
+    let translator = if profile.static_proxy.enabled && has_proxy_spec {
+        Arc::new(OpenAiCompatibleTranslator::routed(
+            profile.translation.clone(),
+            &profile.static_proxy,
+        )?)
+    } else {
+        Arc::new(OpenAiCompatibleTranslator::new(
+            profile.translation.clone(),
+        )?)
+    };
     start_profile_proxy_with_translator(profile, cache, translator, store).await
 }
 

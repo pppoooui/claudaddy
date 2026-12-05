@@ -148,6 +148,22 @@ export function BrowserToolbar({ profileId, profileName, exitIp, fingerprintTime
 
       {/* Right Chrome Window Controls + Compact Isolation Badge */}
       <div className="flex items-center gap-1.5 mb-[4px] shrink-0">
+        <select key={profileId} aria-label="页面首选语言" title="页面首选语言（跟随节点会与节点地区一致；不是网页翻译）" disabled={!connected}
+          defaultValue={localStorage.getItem(`page-language-${profileId}`) ?? "node"}
+          className="h-6 rounded-full border border-[#C8CCD2] bg-white/75 px-2 text-[12px] font-medium text-[#3C4043] hover:bg-white focus:outline-none disabled:opacity-50 cursor-pointer"
+          onChange={async e => {
+            const select = e.currentTarget;
+            const language = select.value;
+            try {
+              await invoke("vm_browser_language", { profileId, language });
+              localStorage.setItem(`page-language-${profileId}`, language);
+            } catch (err) {
+              select.value = localStorage.getItem(`page-language-${profileId}`) ?? "node";
+              onNotify(String(err), true);
+            }
+          }}>
+          <option value="node">跟随节点</option><option value="zh">中文</option><option value="en">English</option>
+        </select>
         <span
           title={`${profileName} · ${fingerprintTimezone ?? ""} · ${viewportSizeRef.current.w}×${viewportSizeRef.current.h}`}
           className="inline-flex items-center gap-1 rounded-full bg-white/75 border border-[#C8CCD2] px-2.5 py-0.5 text-[11px] text-[#3C4043]"

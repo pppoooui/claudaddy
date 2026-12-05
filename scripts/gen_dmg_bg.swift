@@ -8,7 +8,7 @@ import CoreGraphics
 // - Otherwise writes a 2x Retina (144 DPI) PNG.
 let args = CommandLine.arguments
 let outPath = args.count > 1 ? args[1] : "dmg-bg.tiff"
-let version = args.count > 2 ? args[2] : "1.1.3"
+let version = args.count > 2 ? args[2] : "1.1.4"
 
 let ptW: CGFloat = 660
 let ptH: CGFloat = 420

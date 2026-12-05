@@ -8,24 +8,31 @@ async fn parse_proxy_subscription(
     }
 
     let raw_text = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .user_agent("clash-verge/v1.7.7");
-        if let Some(sys_proxy) = detect_host_system_proxy()
-            && let Ok(p) = sys_proxy.to_reqwest_proxy()
-        {
-            builder = builder.proxy(p);
-        }
-        let client = builder.build().map_err(|e| e.to_string())?;
-        let resp = client.get(trimmed).send().await.map_err(|e| {
-            format!("拉取订阅链接失败（如遇网络拦截可先开启系统代理或直接粘贴 Clash YAML）：{e}")
-        })?;
+        let client = |proxy: Option<reqwest::Proxy>| {
+            let mut builder = reqwest::Client::builder().no_proxy()
+                .timeout(Duration::from_secs(15))
+                .user_agent("clash-verge/v2.2.3")
+                .redirect(reqwest::redirect::Policy::limited(10));
+            if let Some(p) = proxy { builder = builder.proxy(p); }
+            builder.build().map_err(|e| e.without_url().to_string())
+        };
+        let request = |c: reqwest::Client| c.get(trimmed).header(reqwest::header::ACCEPT, "*/*").send();
+        let resp = match request(client(None)?).await {
+            Ok(response) => response,
+            Err(err) if err.is_connect() || err.is_timeout() => {
+                let direct = err.without_url();
+                let proxy = detect_host_system_proxy()
+                    .ok_or_else(|| format!("订阅直连失败：{direct}；未检测到已配置的系统代理"))?;
+                let proxy = proxy.to_reqwest_proxy().map_err(|_| "无法使用已配置的系统代理")?;
+                request(client(Some(proxy))?).await.map_err(|e|
+                    format!("订阅直连失败：{direct}；系统代理重试失败：{}", e.without_url()))?
+            }
+            Err(err) => return Err(format!("订阅请求失败：{}", err.without_url())),
+        };
         if !resp.status().is_success() {
-            return Err(format!("订阅服务器返回状态码 {}", resp.status()));
+            return Err(format!("订阅服务器返回 HTTP {}", resp.status()));
         }
-        resp.text()
-            .await
-            .map_err(|e| format!("读取订阅内容失败: {e}"))?
+        resp.text().await.map_err(|e| format!("读取订阅内容失败：{}", e.without_url()))?
     } else {
         trimmed.to_string()
     };
@@ -52,6 +59,11 @@ async fn save_static_proxy_settings(
         .load_profile(&input.profile_id)
         .map_err(|e| e.to_string())?;
 
+    if (!input.enabled || !input.kill_switch)
+        && state.store.paths().profile_vm_dir(&profile.id).join("official-display").exists()
+        && state.vm_backend.host_agent_endpoint(&profile.id).await.is_some() {
+        return Err("此 VM 已使用官方桌面，请先停止 VM 再关闭代理或断线阻断".into());
+    }
     profile.static_proxy.enabled = input.enabled;
     profile.static_proxy.kill_switch = input.kill_switch;
 

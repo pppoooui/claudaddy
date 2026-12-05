@@ -86,7 +86,7 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
     }
   };
 
-  const handleSendPrompt = async (prompt: string) => {
+  const handleSendPrompt = async (prompt: string, original?: string) => {
     if (!activeProfile) return;
     if (chatRequest.current) return;
     const mount = activeProfile.project_mounts.find(m => m.host_path === selectedDir);
@@ -108,7 +108,7 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
         id: `u-${Date.now()}`,
         role: "user",
         kind: "text",
-        text: prompt,
+        text: original ?? prompt,
       },
     ]);
     setChatStreaming(true);
@@ -121,6 +121,7 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
         profileId: activeProfile.id,
         requestId,
         prompt,
+        isolatedCode: original !== undefined,
         sessionId: activeSessionId,
         cwd: guestCwd,
         model: chatModel,

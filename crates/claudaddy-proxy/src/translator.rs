@@ -45,6 +45,13 @@ impl OpenAiCompatibleTranslator {
         })
     }
 
+    pub fn routed(config: TranslationConfig, route: &claudaddy_core::StaticProxyConfig) -> ProxyResult<Self> {
+        if !route.enabled { return Self::new(config); }
+        let client = claudaddy_gateway::build_upstream_http_client(route, Duration::from_secs(10))?;
+        let limiter = Arc::new(Semaphore::new(config.max_concurrency.max(1)));
+        Ok(Self { client, config, limiter })
+    }
+
     fn endpoint_url(&self) -> String {
         let base = self.config.base_url.trim_end_matches('/');
         if base.ends_with("/chat/completions") {
@@ -73,7 +80,8 @@ impl OpenAiCompatibleTranslator {
                     "1. Preserve EVERY placeholder token like [[CD_0]], [[CD_1]], ... EXACTLY as written (same brackets, spelling, and index). NEVER translate, alter, reorder, or drop them.\n",
                     "2. Preserve Markdown formatting, headings, list markers, emphasis, line breaks, and indentation.\n",
                     "3. Keep technical identifiers, API names, git terms, and error codes natural for developers.\n",
-                    "4. Output ONLY the translated text with zero explanation, preamble, or surrounding quotes."
+                    "4. UI labels and task-list item text must stay short, natural, and on a single line; never add explanations or numbering.\n",
+                    "5. Output ONLY the translated text with zero explanation, preamble, or surrounding quotes."
                 ),
                 lang = req.target_lang
             ),
@@ -153,6 +161,7 @@ impl Translator for OpenAiCompatibleTranslator {
         let resp = self
             .client
             .post(&url)
+            .timeout(Duration::from_millis(self.config.timeout_ms.max(1000)))
             .bearer_auth(&api_key)
             .json(&payload)
             .send()

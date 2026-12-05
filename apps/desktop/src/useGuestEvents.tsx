@@ -207,7 +207,7 @@ export function useGuestEvents({ chatRequest, activeId, setAgentStatus, setActiv
                     ...it,
                     done: true,
                     is_error: isErr,
-                    result_preview: rawOut.slice(0, 600),
+                    result_preview: rawOut.slice(0, 4000),
                   }
                   : it,
               ),

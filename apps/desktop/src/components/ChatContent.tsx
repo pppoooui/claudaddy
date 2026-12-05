@@ -1,13 +1,13 @@
 import {
   ChevronDown,
+  ChevronRight,
   Download,
   FolderOpen,
   LogIn,
   Monitor,
   Play,
   RefreshCw,
-  ShieldCheck,
-  Terminal as TerminalIcon
+  ShieldCheck
 } from "lucide-react";
 import type {
   ChatDisplayItem,
@@ -37,7 +37,7 @@ interface Props {
   streamingThinking: string;
   streaming: boolean;
   streamingLabel: string;
-  onSendPrompt: (prompt: string) => Promise<void>;
+  onSendPrompt: (prompt: string, original?: string) => Promise<void>;
   onConfirmDirectNetwork: () => Promise<void>;
   onInstallClaude: (update?: boolean) => Promise<void>;
   onStartOAuthLogin: (method: "claudeai" | "console") => Promise<void>;
@@ -67,6 +67,8 @@ interface Props {
   handleStartClick: () => Promise<void>;
 }
 
+import {useContext} from "react";
+import {CodeMode} from "../CodeMode";
 export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vmStarting, baseImageReady, bundledAvailable,
   installingAll, installProgressText, fingerprintTimezone, staticProxyEnabled, installingClaude,
   installClaudeLog, loginInProgress, loginStatusText, items, todos, streamingText, streamingThinking,
@@ -75,6 +77,16 @@ export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vm
   startingVm, directStep, setDirectStep, enablingDirect, setEnablingDirect, showDirMenu, setShowDirMenu,
   elapsedSec, scrollEndRef, networkLocked, directModeActive, activeDirName, agentReady, claudeInstalled,
   loggedIn, hasConversation, handleCopyCode, handleStartClick, }: Props) {
+  const code=useContext(CodeMode);
+  if(code.active && code.locked) return <div className="flex-1 grid place-content-center gap-3 text-center text-sm">
+    <strong>{profileName} · Code</strong>
+    <p>为避免使用本机出口，请启用此 VM 的独立代理和断线阻断。</p>
+    <button className="text-[#B85435] cursor-pointer" onClick={onOpenNetworkSettings}>配置网络</button>
+  </div>;
+  if(code.active && !hasConversation && loggedIn && vmRunning) return <div className="flex-1 grid place-content-center gap-3 text-center">
+    <h1 className="text-2xl font-semibold">想构建什么？</h1>
+    <button className="text-sm text-neutral-500" onClick={onPickDir}>{profileName} · {activeDirName}</button>
+  </div>;
   return (<>
     {/* Main Content Area: either Active Conversation (Image 5) or Centered Landing/Setup (Image 1) */}
     {hasConversation ? (
@@ -91,6 +103,8 @@ export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vm
               );
             }
             if (item.kind === "tool") {
+              // TodoWrite is rendered as the dedicated task-progress card below.
+              if (item.tool_name === "TodoWrite") return null;
               return <ToolActionRow key={item.id} item={item} />;
             }
             if (item.kind === "thinking") {
@@ -142,18 +156,17 @@ export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vm
           {/* Image-5 Live Task Checklist Card */}
           <TodoChecklistCard todos={todos} />
 
-          {/* Image-5 Live Active Activity Row (`··· 正在执行… 0分 12秒`) */}
+          {/* Image-5 Live Active Activity Row (`● 正在写入 xxx.ts 1分 20秒 >`) */}
           {streaming && (
             <div className="flex items-center gap-2 pt-1 text-[13px] text-[#6B6862]">
-              <span className="inline-flex items-center gap-0.5 text-[#D97757]">
-                <span className="h-1.5 w-1.5 rounded-full bg-[#D97757] animate-bounce [animation-delay:-0.2s]" />
-                <span className="h-1.5 w-1.5 rounded-full bg-[#D97757] animate-bounce [animation-delay:-0.1s]" />
-                <span className="h-1.5 w-1.5 rounded-full bg-[#D97757] animate-bounce" />
+              <span className="h-1.5 w-1.5 rounded-full bg-[#D97757] animate-pulse shrink-0" />
+              <span className="truncate">
+                {streamingLabel || "正在思考与处理…"}
               </span>
-              <span>{streamingLabel || "正在思考与处理…"}</span>
-              <span className="text-[#8E8A82] font-mono text-[12px]">
+              <span className="text-[#8E8A82] font-mono text-[12px] shrink-0">
                 {formatElapsed(elapsedSec)}
               </span>
+              <ChevronRight className="w-3.5 h-3.5 text-[#B5B0A6] shrink-0" />
             </div>
           )}
 
@@ -242,8 +255,15 @@ export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vm
           {/* Step-aware Action Card */}
           {!vmRunning ? (
             <>
-              <div className="mt-3 rounded-2xl border border-[#E6E4DD] bg-white px-4 py-3 shadow-[0_1px_4px_rgba(31,30,29,0.03)] flex items-center justify-between gap-3">
-                <div className="min-w-0">
+              <div className="relative mt-3">
+                <div
+                  className="pointer-events-none absolute -left-6 -top-2 z-20 origin-center -rotate-45"
+                  aria-hidden="true"
+                >
+                  <PixelMascot />
+                </div>
+                <div className="rounded-2xl border border-[#E6E4DD] bg-white px-4 py-3 shadow-[0_1px_4px_rgba(31,30,29,0.03)] flex items-center justify-between gap-3">
+                  <div className="min-w-0">
                   <div className="text-[13px] font-medium text-[#1F1E1D]">
                     {startingVm || vmStarting
                       ? "正在自动启动隔离工作区…"
@@ -284,8 +304,9 @@ export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vm
                     ? "释放中…"
                     : startingVm || vmStarting
                       ? "启动中…"
-                      : "启动"}
+                      : "启动 Claude Code"}
                 </button>
+                </div>
               </div>
 
               {networkLocked && (
@@ -471,8 +492,8 @@ export function ChatContent({ profileName, workingDir, sharedDirs, vmRunning, vm
               onClick={onOpenRawTerminal}
               className="inline-flex items-center gap-1 hover:text-[#1F1E1D] transition cursor-pointer"
             >
-              <TerminalIcon className="w-3 h-3" />
-              打开原始终端
+              <span className="font-mono text-[11px] leading-none">&gt;_</span>
+              打开终端
             </button>
           </div>
         </div>

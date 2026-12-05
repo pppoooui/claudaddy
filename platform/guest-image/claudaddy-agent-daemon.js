@@ -68,6 +68,117 @@ function sendJson(res, status, data) {
   res.end(payload);
 }
 
+const BROWSER_TRANSLATION_POLICY = {
+  TranslateEnabled: true,
+  ExtensionSettings: {
+    aapbdbdomjkkjkaonfhkkikfgjllcleb: {
+      installation_mode: "force_installed",
+      update_url: "https://clients2.google.com/service/update2/crx",
+    },
+    bpoadfkcbjbfhfodiogcnhhhpibjhbnh: {
+      installation_mode: "force_installed",
+      update_url: "https://clients2.google.com/service/update2/crx",
+    },
+  },
+};
+
+/**
+ * Force-install Google Translate + Immersive Translate while keeping the VM's
+ * Accept-Language / fingerprint untouched, then restart Chromium so the policy
+ * takes effect. Both extensions are installed as fallbacks for each other.
+ */
+function installBrowserTranslationExtensions(forceRestart = true) {
+  const policyDir = "/etc/chromium/policies/managed";
+  fs.mkdirSync(policyDir, { recursive: true });
+  fs.writeFileSync(
+    `${policyDir}/claudaddy-translate.json`,
+    `${JSON.stringify(BROWSER_TRANSLATION_POLICY, null, 2)}\n`,
+  );
+
+  const profileDir = "/var/lib/claudaddy/chromium-profile/Default";
+  fs.mkdirSync(profileDir, { recursive: true });
+  const prefsPath = `${profileDir}/Preferences`;
+  let prefs = {};
+  try {
+    prefs = JSON.parse(fs.readFileSync(prefsPath, "utf8"));
+  } catch {
+    prefs = {};
+  }
+  prefs.translate_recent_target = "zh-CN";
+  const allow = prefs.translate_allowlists && typeof prefs.translate_allowlists === "object"
+    ? prefs.translate_allowlists
+    : {};
+  for (const language of "en ja ko fr de es it pt ru ar hi id th vi tr nl pl sv uk".split(" ")) {
+    allow[language] = "zh-CN";
+  }
+  prefs.translate_allowlists = allow;
+  fs.writeFileSync(prefsPath, `${JSON.stringify(prefs, null, 2)}\n`);
+
+  // The agent runs once per boot. Do not restart Chromium on every boot after the
+  // extensions are already present; a restart during browser use invalidates the
+  // active CDP target and surfaces a spurious 403.
+  const extensionsRoot = "/var/lib/claudaddy/chromium-profile/Default/Extensions";
+  const alreadyInstalled =
+    fs.existsSync(`${extensionsRoot}/aapbdbdomjkkjkaonfhkkikfgjllcleb`) &&
+    fs.existsSync(`${extensionsRoot}/bpoadfkcbjbfhfodiogcnhhhpibjhbnh`);
+  if (!forceRestart && alreadyInstalled) {
+    return {
+      ok: true,
+      restarted: false,
+      extensions: ["google-translate", "immersive-translate"],
+      target_language: "zh-CN",
+    };
+  }
+
+  const env = statusMod.loadRuntimeEnv();
+  const chromeLang = env.CLAUDADDY_CHROME_LANG || "en-US";
+  const chromeAccept = env.CLAUDADDY_ACCEPT_LANG || chromeLang;
+  const chromeUa = env.CLAUDADDY_USER_AGENT ||
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
+  const viewportWidth = env.CLAUDADDY_VIEWPORT_W || "1440";
+  const viewportHeight = env.CLAUDADDY_VIEWPORT_H || "900";
+  const dpr = env.CLAUDADDY_DPR || "1";
+  const args = [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-gpu",
+    "--disable-dev-shm-usage",
+    "--disable-software-rasterizer",
+    "--disable-blink-features=AutomationControlled",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    `--lang=${chromeLang}`,
+    `--accept-lang=${chromeAccept}`,
+    `--user-agent=${chromeUa}`,
+    `--window-size=${viewportWidth},${viewportHeight}`,
+    `--force-device-scale-factor=${dpr}`,
+    "--remote-debugging-address=127.0.0.1",
+    "--remote-debugging-port=9222",
+    "--remote-allow-origins=*",
+    "--user-data-dir=/var/lib/claudaddy/chromium-profile",
+    "about:blank",
+  ];
+  const killer = spawn("bash", ["-c", "pkill -f 'remote-debugging-port=9222' || true"], {
+    stdio: "ignore",
+  });
+  killer.on("exit", () => {
+    setTimeout(() => {
+      const child = spawn("chromium", args, {
+        env,
+        detached: true,
+        stdio: "ignore",
+      });
+      child.unref();
+    }, 800);
+  });
+
+  return {
+    ok: true,
+    restarted: true,
+    extensions: ["google-translate", "immersive-translate"],
+    target_language: "zh-CN",
+  };
+}
+
 const { handleInstallClaude, handleAuthLogin, handleAuthLogout } = createAuthInstallHandlers({
   readJsonBody,
   sendJson,
@@ -134,6 +245,9 @@ async function handleChatStream(req, res) {
   }
   if (typeof body.model === "string" && body.model.trim() && body.model !== "auto") {
     args.push("--model", body.model.trim());
+  }
+  if (typeof body.effort === "string" && ["low", "medium", "high", "xhigh", "max"].includes(body.effort)) {
+    args.push("--effort", body.effort);
   }
 
   const perm = String(body.permission_mode || "auto");
@@ -249,6 +363,29 @@ async function handleChatStream(req, res) {
   });
 }
 
+let provisioning;
+async function setupSSH(key) {
+  if (!/^ssh-ed25519 [A-Za-z0-9+/]{68}$/.test(key)) throw Error("invalid public key");
+  const run = require("util").promisify(require("child_process").execFile);
+  if (!fs.existsSync("/usr/sbin/sshd")) {
+    await run("systemctl", ["mask","ssh.service","ssh.socket"]);
+    await run("apt-get", ["-o","Acquire::Languages=none","-o","Acquire::Retries=1","update"], {timeout:90000});
+    await run("apt-get", ["install","-y","--no-install-recommends","openssh-server"],
+      {timeout:90000,env:{...process.env,DEBIAN_FRONTEND:"noninteractive"}});
+  }
+  const host = "/root/.claudaddy-host";
+  if (!fs.existsSync(host)) await run("ssh-keygen", ["-t","ed25519","-N","","-f",host]);
+  fs.mkdirSync("/run/sshd",{recursive:true});
+  fs.writeFileSync("/run/cd-key",key+"\n",{mode:0o600});
+  fs.writeFileSync("/run/cd-ssh",[
+    "HostKey "+host,"AllowUsers root","UsePAM yes","AuthenticationMethods publickey",
+    "AuthorizedKeysFile /run/cd-key","AllowTcpForwarding local","AllowAgentForwarding no","AllowStreamLocalForwarding local","Subsystem sftp internal-sftp",""
+  ].join("\n"));
+  await run("sync", []);
+  const publicHost = await run("ssh-keygen", ["-y","-f",host]);
+  return {host:publicHost.stdout,projects:statusMod.listWorkspaceProjects()};
+}
+
 const server = http.createServer(async (req, res) => {
   if (AUTH_TOKEN) {
     const hdr = req.headers.authorization || "";
@@ -261,6 +398,13 @@ const server = http.createServer(async (req, res) => {
   const pathname = parsedUrl.pathname;
 
   try {
+    if (AUTH_TOKEN && req.method === "POST" && pathname === "/v1/ssh") {
+      const {key} = await readJsonBody(req);
+      if (provisioning) return sendJson(res,409,{error:"SSH 正在安装"});
+      provisioning = true;
+      try { return sendJson(res,200,await setupSSH(key)); }
+      finally { provisioning = false; }
+    }
     if (req.method === "POST" && pathname === "/v1/console/resize") {
       const { rows, cols } = await readJsonBody(req);
       if (![rows, cols].every(n => Number.isInteger(n) && n > 0 && n <= 65535)) {
@@ -287,6 +431,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && pathname === "/v1/install-claude") {
       return await handleInstallClaude(req, res);
+    }
+    if (req.method === "POST" && pathname === "/v1/browser/translations") {
+      try {
+        return sendJson(res, 200, installBrowserTranslationExtensions());
+      } catch (error) {
+        return sendJson(res, 500, { error: String(error) });
+      }
     }
     if (req.method === "POST" && pathname === "/v1/auth/login") {
       return await handleAuthLogin(req, res);
@@ -356,6 +507,28 @@ if (require.main === module) {
     console.log(`[claudaddy-agent-daemon] listening on http://${BIND_HOST}:${BIND_PORT}`);
     shared.seedSharedClaudeFromLocalAsync();
   });
+  // Apply the two browser translation extensions automatically after boot.
+  // Chromium is already running by now; the helper restarts it once so the policy loads.
+  setTimeout(() => {
+    try {
+      installBrowserTranslationExtensions(false);
+    } catch (error) {
+      console.error("[claudaddy-agent-daemon] browser translation install failed", error);
+    }
+  }, 1500);
 }
 
 module.exports = { resolveChatCwd };
+
+server.on("upgrade",(req,socket,head)=>{
+  if (!AUTH_TOKEN || req.headers.authorization !== "Bearer "+AUTH_TOKEN ||
+      req.url !== "/v1/ssh" || head.length) return socket.destroy();
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ssh\r\n\r\n");
+  const child = spawn("/usr/sbin/sshd",["-i","-f","/run/cd-ssh"],{stdio:["pipe","pipe","inherit"]});
+  socket.on("error",()=>socket.destroy());
+  child.on("error",()=>socket.destroy());
+  child.stdin.on("error",()=>socket.destroy());
+  socket.on("close",()=>child.kill());
+  socket.pipe(child.stdin);
+  child.stdout.pipe(socket);
+});

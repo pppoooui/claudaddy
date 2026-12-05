@@ -27,6 +27,24 @@ export function formatRamMb(mb: number): string {
   return `${Math.round(mb)}M`;
 }
 
+function capToolDetail(text: string, max = 4000): string {
+  return text.length > max ? `${text.slice(0, max)}\n…（已截断）` : text;
+}
+
+function countToolLines(value: unknown): number {
+  if (typeof value !== "string" || value.length === 0) return 0;
+  const normalized = value.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  return normalized ? normalized.split("\n").length : 0;
+}
+
+function countShellCommands(command: string): number {
+  const parts = command
+    .split(/\n|&&|\|\||;/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  return Math.max(1, parts.length);
+}
+
 export function summarizeLiveTool(
   name: string,
   input: Record<string, unknown> | undefined,
@@ -34,37 +52,52 @@ export function summarizeLiveTool(
   const inp = input ?? {};
   const fp = String(inp.file_path ?? inp.path ?? inp.notebook_path ?? "");
   const base = fp ? fp.split("/").filter(Boolean).pop() ?? fp : "";
-  const countLines = (v: unknown) =>
-    typeof v === "string" && v.length > 0 ? v.split("\n").length : 0;
 
   if (name === "Write") {
+    const content = typeof inp.content === "string" ? inp.content : "";
     return {
       label: base ? `已建立 ${base}` : "已写入文件",
-      detail: fp,
-      added: countLines(inp.content),
+      detail: [
+        fp ? `路径：${fp}` : "",
+        content ? capToolDetail(content) : "",
+      ].filter(Boolean).join("\n\n"),
+      added: countToolLines(content),
       removed: 0,
       activeText: base ? `正在写入 ${base}…` : "正在写入文件…",
     };
   }
   if (name === "Edit") {
+    const oldText = typeof inp.old_string === "string" ? inp.old_string : "";
+    const newText = typeof inp.new_string === "string" ? inp.new_string : "";
     return {
       label: base ? `已编辑 ${base}` : "已编辑文件",
-      detail: fp,
-      added: countLines(inp.new_string),
-      removed: countLines(inp.old_string),
+      detail: [
+        fp ? `路径：${fp}` : "",
+        oldText || newText
+          ? `--- 原内容 ---\n${capToolDetail(oldText)}\n+++ 新内容 +++\n${capToolDetail(newText)}`
+          : "",
+      ].filter(Boolean).join("\n\n"),
+      added: countToolLines(newText),
+      removed: countToolLines(oldText),
       activeText: base ? `正在编辑 ${base}…` : "正在编辑文件…",
     };
   }
   if (name === "MultiEdit" && Array.isArray(inp.edits)) {
     let added = 0;
     let removed = 0;
-    for (const ed of inp.edits as Array<Record<string, unknown>>) {
-      added += countLines(ed?.new_string);
-      removed += countLines(ed?.old_string);
+    const diffs: string[] = [];
+    for (const [index, rawEdit] of (inp.edits as Array<Record<string, unknown>>).entries()) {
+      const oldText = typeof rawEdit?.old_string === "string" ? rawEdit.old_string : "";
+      const newText = typeof rawEdit?.new_string === "string" ? rawEdit.new_string : "";
+      added += countToolLines(newText);
+      removed += countToolLines(oldText);
+      if (oldText || newText) {
+        diffs.push(`--- 修改 ${index + 1} · 原内容 ---\n${capToolDetail(oldText)}\n+++ 修改 ${index + 1} · 新内容 +++\n${capToolDetail(newText)}`);
+      }
     }
     return {
       label: base ? `已编辑 ${base}` : "已批量编辑文件",
-      detail: fp,
+      detail: [fp ? `路径：${fp}` : "", ...diffs].filter(Boolean).join("\n\n"),
       added,
       removed,
       activeText: base ? `正在编辑 ${base}…` : "正在编辑文件…",
@@ -74,8 +107,8 @@ export function summarizeLiveTool(
     const cmd = String(inp.command ?? "").trim();
     const desc = typeof inp.description === "string" ? inp.description : "";
     return {
-      label: desc ? `已执行：${desc}` : "已执行终端指令",
-      detail: cmd.slice(0, 220),
+      label: `已执行 ${countShellCommands(cmd)} 个指令`,
+      detail: cmd ? capToolDetail(`$ ${cmd}`) : "",
       added: 0,
       removed: 0,
       activeText: desc ? `正在执行：${desc}…` : "正在执行指令…",
@@ -101,7 +134,7 @@ export function summarizeLiveTool(
   }
   return {
     label: name.startsWith("mcp__") ? `已调用 ${name.slice(5)}` : `已调用 ${name}`,
-    detail: JSON.stringify(inp).slice(0, 180),
+    detail: capToolDetail(JSON.stringify(inp), 1200),
     added: 0,
     removed: 0,
     activeText: `正在调用 ${name}…`,

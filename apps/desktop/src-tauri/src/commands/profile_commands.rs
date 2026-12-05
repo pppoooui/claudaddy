@@ -178,10 +178,16 @@ async fn save_translation_settings(
         .load_profile(&input.profile_id)
         .map_err(|e| e.to_string())?;
 
-    if !matches!(input.upstream_lang.as_str(), "English" | "Japanese" | "Korean") {
-        return Err("不支持的上行语言".into());
+    let upstream_lang = input.upstream_lang.trim().to_string();
+    if upstream_lang.is_empty()
+        || upstream_lang.chars().count() > 40
+        || !upstream_lang
+            .chars()
+            .all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '(' | ')' | '/'))
+    {
+        return Err("无效的上行语言名称（仅允许字母、空格、连字符，最长 40 字符）".into());
     }
-    profile.translation.upstream_lang = input.upstream_lang;
+    profile.translation.upstream_lang = upstream_lang;
     profile.translation.mode = input.mode;
     profile.translation.provider = input.provider;
     profile.translation.base_url = input.base_url.trim().to_string();

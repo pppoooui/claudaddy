@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use claudaddy_core::{ProfileCache, TranslationDirection, TranslationMode};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -242,6 +243,23 @@ impl TranslationEngine {
                 format_bilingual_segment(original, &translated)
             }
         }
+    }
+
+    /// Translate short display-only strings (e.g. TodoWrite task labels) into
+    /// `target_lang` through the same masked, SQLite-cached downstream pipeline.
+    ///
+    /// This never touches the upstream request payload or the tool JSON: callers
+    /// receive display copies in the same order and keep the originals untouched.
+    /// Any per-item failure falls back to that item's original text.
+    pub async fn translate_ui_texts(&self, texts: &[String]) -> Vec<String> {
+        join_all(texts.iter().map(|text| async move {
+            if text.trim().is_empty() {
+                text.clone()
+            } else {
+                self.translate_prose_to_target(text).await
+            }
+        }))
+        .await
     }
 
     pub fn record_assistant_roundtrip(&self, emitted_text: &str, original_english: &str) {

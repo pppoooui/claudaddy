@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   KeyRound,
   RefreshCw,
@@ -12,6 +13,95 @@ import type {
 } from "./types";
 import type { WorkspaceState } from "./useWorkspaceState";
 import { MODE_LABELS, displayVmName } from "./workspaceOptions";
+
+const COMMON_UPSTREAM_LANGUAGES = [
+  "English",
+  "Japanese",
+  "Korean",
+  "French",
+  "German",
+  "Spanish",
+  "Portuguese",
+  "Russian",
+  "Arabic",
+  "Hindi",
+] as const;
+
+const MORE_UPSTREAM_LANGUAGES = [
+  "Chinese",
+  "Italian",
+  "Dutch",
+  "Turkish",
+  "Polish",
+  "Swedish",
+  "Norwegian",
+  "Danish",
+  "Finnish",
+  "Greek",
+  "Czech",
+  "Romanian",
+  "Hungarian",
+  "Ukrainian",
+  "Hebrew",
+  "Thai",
+  "Vietnamese",
+  "Indonesian",
+  "Malay",
+  "Filipino",
+  "Bengali",
+  "Urdu",
+  "Persian",
+  "Swahili",
+  "Tamil",
+  "Telugu",
+] as const;
+
+const UPSTREAM_LANGUAGE_LABELS: Record<string, string> = {
+  English: "英语 (English)",
+  Japanese: "日语 (Japanese)",
+  Korean: "韩语 (Korean)",
+  French: "法语 (French)",
+  German: "德语 (German)",
+  Spanish: "西班牙语 (Spanish)",
+  Portuguese: "葡萄牙语 (Portuguese)",
+  Russian: "俄语 (Russian)",
+  Arabic: "阿拉伯语 (Arabic)",
+  Hindi: "印地语 (Hindi)",
+  Chinese: "中文 (Chinese)",
+  Italian: "意大利语 (Italian)",
+  Dutch: "荷兰语 (Dutch)",
+  Turkish: "土耳其语 (Turkish)",
+  Polish: "波兰语 (Polish)",
+  Swedish: "瑞典语 (Swedish)",
+  Norwegian: "挪威语 (Norwegian)",
+  Danish: "丹麦语 (Danish)",
+  Finnish: "芬兰语 (Finnish)",
+  Greek: "希腊语 (Greek)",
+  Czech: "捷克语 (Czech)",
+  Romanian: "罗马尼亚语 (Romanian)",
+  Hungarian: "匈牙利语 (Hungarian)",
+  Ukrainian: "乌克兰语 (Ukrainian)",
+  Hebrew: "希伯来语 (Hebrew)",
+  Thai: "泰语 (Thai)",
+  Vietnamese: "越南语 (Vietnamese)",
+  Indonesian: "印尼语 (Indonesian)",
+  Malay: "马来语 (Malay)",
+  Filipino: "菲律宾语 (Filipino)",
+  Bengali: "孟加拉语 (Bengali)",
+  Urdu: "乌尔都语 (Urdu)",
+  Persian: "波斯语 (Persian)",
+  Swahili: "斯瓦希里语 (Swahili)",
+  Tamil: "泰米尔语 (Tamil)",
+  Telugu: "泰卢固语 (Telugu)",
+};
+
+const ALL_UPSTREAM_LANGUAGES: string[] = [
+  ...COMMON_UPSTREAM_LANGUAGES,
+  ...MORE_UPSTREAM_LANGUAGES,
+];
+
+const isCommonUpstreamLanguage = (language: string) =>
+  (COMMON_UPSTREAM_LANGUAGES as readonly string[]).includes(language);
 
 type Props = Pick<WorkspaceState,
   "runtime" | "settingsTab" | "transProvider" | "setTransProvider"
@@ -33,6 +123,16 @@ export function TranslationSettings({ boot, runtime, settingsTab, transProvider,
   transModel, setTransModel, upstreamLang, setUpstreamLang, transLang, setTransLang, transKeyInput,
   setTransKeyInput, syncingTransKeys, activeProfile, handleHotSwitchMode, handleSaveTranslation,
   handleReuseTranslationFrom, handleSyncTranslationToOthers, otherTranslationSources, otherMissingTransCount, }: Props) {
+  const [showMoreLanguages, setShowMoreLanguages] = useState(
+    () => !isCommonUpstreamLanguage(upstreamLang),
+  );
+  const commonLanguageSelected = isCommonUpstreamLanguage(upstreamLang);
+  const showExtendedLanguages = showMoreLanguages || !commonLanguageSelected;
+  const customUpstreamLanguage =
+    upstreamLang && !ALL_UPSTREAM_LANGUAGES.includes(upstreamLang)
+      ? upstreamLang
+      : null;
+
   return (<>
     {/* TAB 1: Translation */}
     {settingsTab === "translate" && (
@@ -104,14 +204,51 @@ export function TranslationSettings({ boot, runtime, settingsTab, transProvider,
               发给 Claude 的语言
             </label>
             <select
-              value={upstreamLang}
-              onChange={(e) => setUpstreamLang(e.target.value)}
+              value={showExtendedLanguages ? "__more__" : upstreamLang}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value === "__more__") {
+                  setShowMoreLanguages(true);
+                  return;
+                }
+                setShowMoreLanguages(false);
+                setUpstreamLang(value);
+              }}
               className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
             >
-              <option value="English">英语 (English)</option>
-              <option value="Japanese">日语 (Japanese)</option>
-              <option value="Korean">韩语 (Korean)</option>
+              {COMMON_UPSTREAM_LANGUAGES.map((language) => (
+                <option key={language} value={language}>
+                  {UPSTREAM_LANGUAGE_LABELS[language] ?? language}
+                </option>
+              ))}
+              <option value="__more__">更多语言（共 36 种）…</option>
             </select>
+            {showExtendedLanguages && (
+              <select
+                value={commonLanguageSelected ? "" : upstreamLang}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (!value) return;
+                  setUpstreamLang(value);
+                  setShowMoreLanguages(true);
+                }}
+                className="mt-1.5 w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[13px] text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+              >
+                <option value="" disabled>
+                  选择更多语言…
+                </option>
+                {MORE_UPSTREAM_LANGUAGES.map((language) => (
+                  <option key={language} value={language}>
+                    {UPSTREAM_LANGUAGE_LABELS[language] ?? language}
+                  </option>
+                ))}
+                {customUpstreamLanguage && (
+                  <option value={customUpstreamLanguage}>
+                    {customUpstreamLanguage}（当前）
+                  </option>
+                )}
+              </select>
+            )}
           </div>
           <div>
             <label className="block text-[12px] text-[#57544F] mb-1.5">

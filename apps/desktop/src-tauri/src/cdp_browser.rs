@@ -83,6 +83,18 @@ pub struct CdpBrowserManager {
     sessions: Arc<Mutex<HashMap<String, ActiveCdpSession>>>,
 }
 
+/// Chrome extension pages, internal chrome:// pages and error pages cannot be
+/// attached to by our external CDP client (Chromium returns HTTP 403) and they
+/// must never appear as user tabs in the custom browser toolbar.
+fn is_user_visible_tab_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    !(lower.starts_with("chrome-extension://")
+        || lower.starts_with("chrome://")
+        || lower.starts_with("chrome-error://")
+        || lower.starts_with("devtools://")
+        || lower.starts_with("edge://"))
+}
+
 impl CdpBrowserManager {
     pub fn new() -> Self {
         Self::default()
@@ -105,7 +117,7 @@ impl CdpBrowserManager {
         let tabs: Vec<CdpTargetTab> = resp.json().await.map_err(|e| e.to_string())?;
         Ok(tabs
             .into_iter()
-            .filter(|t| t.target_type == "page")
+            .filter(|t| t.target_type == "page" && is_user_visible_tab_url(&t.url))
             .collect())
     }
 

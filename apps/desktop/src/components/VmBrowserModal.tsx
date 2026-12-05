@@ -39,7 +39,10 @@ export function VmBrowserModal({
     webkitExitFullscreen?: () => void;
   };
   useEffect(() => {
-    const sync = () => setMaximized((document.fullscreenElement ?? fullscreenDocument.webkitFullscreenElement) === browserSurface.current);
+    const sync = () => {
+      setMaximized((document.fullscreenElement ?? fullscreenDocument.webkitFullscreenElement) === browserSurface.current);
+      imeInputRef.current?.focus({ preventScroll: true });
+    };
     document.addEventListener("fullscreenchange", sync);
     document.addEventListener("webkitfullscreenchange", sync);
     return () => {

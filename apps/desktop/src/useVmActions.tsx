@@ -31,6 +31,16 @@ export function useVmActions({ currentProfile, boot, setBoot, activeId, agentSta
   refreshAgentStatus, isVmRunning, }: Props) {
   const handleStartVmFor = useCallback(
     async (pid: string, silent = false) => {
+      const profile = boot?.profiles.find((p) => p.id === pid);
+      if (profile && !profile.static_proxy_enabled && profile.kill_switch) {
+        if (!silent) {
+          notify(
+            "请先为当前虚拟机选择联网方式：配置静态/服务器 IP，或完成本机网络直连两次确认",
+            true,
+          );
+        }
+        return;
+      }
       userStoppedVmIdsRef.current.delete(pid);
       setStartingVmIds((prev) => ({ ...prev, [pid]: true }));
       try {
@@ -54,7 +64,7 @@ export function useVmActions({ currentProfile, boot, setBoot, activeId, agentSta
         });
       }
     },
-    [notify, refreshRuntime],
+    [boot, notify, refreshRuntime],
   );
 
   const handleStopVmFor = async (pid: string) => {
@@ -118,7 +128,7 @@ export function useVmActions({ currentProfile, boot, setBoot, activeId, agentSta
   const baseImageReady = Boolean(boot?.base_image.ready);
   useEffect(() => {
     if (!baseImageReady || !profileIdsKey || downloadingImage) return;
-    const allIds = profileIdsKey.split(",").filter(Boolean);
+    const allIds = (boot?.profiles ?? []).filter(p => p.static_proxy_enabled && p.kill_switch).map(p => p.id);
     const ordered = [
       ...allIds.filter((id) => id === activeId),
       ...allIds.filter((id) => id !== activeId),

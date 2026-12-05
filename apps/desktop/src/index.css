@@ -53,3 +53,9 @@
 .xterm-viewport {
   background-color: transparent !important;
 }
+
+[data-code=true] aside { width: 270px; background: #fafaf9; }
+[data-code=true] main, [data-code=true] main > div { background: #fcfcfb; }
+[data-code=true] main .max-w-\[760px\] { max-width: 940px; }
+[data-code=true] main div:has(> textarea) { border-radius: 16px; box-shadow: 0 3px 16px #26231c0d; }
+[data-code=true] textarea { min-height: 76px; }

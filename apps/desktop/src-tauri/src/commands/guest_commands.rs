@@ -138,12 +138,20 @@ async fn vm_agent_chat_send(
     state: State<'_, AppState>,
     profile_id: String,
     prompt: String,
+    isolated_code: Option<bool>,
     request_id: Option<String>,
     session_id: Option<String>,
     cwd: Option<String>,
     model: Option<String>,
     permission_mode: Option<String>,
+    effort: Option<String>,
 ) -> Result<(), String> {
+    if isolated_code == Some(true) {
+        let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
+        if !profile.static_proxy.enabled || !profile.static_proxy.kill_switch {
+            return Err("请启用独立代理和断线阻断".into());
+        }
+    }
     let _ = state.ensure_proxy_started(&profile_id).await?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     if let Some(active) = state.vm_backend.active_mounts(&profile_id).await {
@@ -172,6 +180,7 @@ async fn vm_agent_chat_send(
             "cwd": cwd,
             "model": model.unwrap_or_else(|| "auto".into()),
             "permission_mode": permission_mode.unwrap_or_else(|| "auto".into()),
+            "effort": effort.unwrap_or_else(|| "auto".into()),
         }),
     )
     .await
@@ -203,6 +212,7 @@ async fn vm_browser_connect(
     profile_id: String,
     target_id: Option<String>,
     initial_url: Option<String>,
+    page_language: Option<String>,
     viewport_width: Option<u32>,
     viewport_height: Option<u32>,
     device_scale_factor: Option<f64>,
@@ -211,6 +221,7 @@ async fn vm_browser_connect(
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let mut fp = profile.fingerprint.clone();
     fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
+    fp.accept_language = browser_accept_language(page_language.as_deref(), &fp.accept_language).to_owned();
     let vp_override = match (viewport_width, viewport_height) {
         (Some(w), Some(h)) if w >= 640 && h >= 420 => {
             Some((w, h, device_scale_factor.unwrap_or(1.0)))
@@ -257,6 +268,7 @@ async fn vm_browser_new_tab(
     state: State<'_, AppState>,
     profile_id: String,
     url: Option<String>,
+    page_language: Option<String>,
     viewport_width: Option<u32>,
     viewport_height: Option<u32>,
     device_scale_factor: Option<f64>,
@@ -266,6 +278,7 @@ async fn vm_browser_new_tab(
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let mut fp = profile.fingerprint.clone();
     fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
+    fp.accept_language = browser_accept_language(page_language.as_deref(), &fp.accept_language).to_owned();
     let target_url = url.as_deref().unwrap_or("https://www.google.com").to_string();
     let vp_override = match (viewport_width, viewport_height) {
         (Some(w), Some(h)) if w >= 640 && h >= 420 => {
@@ -328,6 +341,23 @@ async fn vm_browser_navigate(
     url: String,
 ) -> Result<(), String> {
     state.cdp_browser.navigate(&profile_id, &url).await
+}
+
+fn browser_accept_language<'a>(choice: Option<&str>, node: &'a str) -> &'a str {
+    match choice {
+        Some("zh") => "zh-CN,zh;q=0.9,en;q=0.6",
+        Some("en") => "en-US,en;q=0.9",
+        _ => node,
+    }
+}
+
+#[tauri::command]
+async fn vm_browser_language(state: State<'_, AppState>, profile_id: String, language: String) -> Result<(), String> {
+    let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
+    let header = browser_accept_language(Some(&language), &profile.fingerprint.accept_language);
+    state.cdp_browser.send_cdp(&profile_id, "Network.setExtraHTTPHeaders",
+        serde_json::json!({ "headers": { "Accept-Language": header } })).await?;
+    state.cdp_browser.reload(&profile_id).await
 }
 
 #[tauri::command]

@@ -1,5 +1,8 @@
+
 import {
   Check,
+  FolderOpen,
+  Globe,
   Play,
   Plus,
   RefreshCw,
@@ -10,14 +13,16 @@ import {
 } from "lucide-react";
 import type {
   BootstrapState,
-  ProfileView
+  ProfileView,
+  TranslationMode
 } from "./types";
 import type { WorkspaceState } from "./useWorkspaceState";
-import { displayVmName, formatRamMb, type SettingsTab } from "./workspaceOptions";
+import { displayVmName, formatRamMb, MODE_LABELS, type SettingsTab } from "./workspaceOptions";
+import { openWorkspaceWindow } from "./components/workspaceWindow";
 
 type Props = Pick<WorkspaceState,
   "runtimeMap" | "setOauthUrl" | "setOauthModalMode" | "setShowSettingsModal"
-  | "setSettingsTab" | "setShowVmBrowser" | "startingVmIds"
+  | "setSettingsTab" | "setShowVmBrowser" | "startingVmIds" | "notify"
 > & {
   boot: BootstrapState;
   activeProfile: ProfileView;
@@ -26,11 +31,16 @@ type Props = Pick<WorkspaceState,
   handleDeleteProfile: (pid: string) => Promise<void>;
   handleStartVmFor: (pid: string, silent?: boolean) => Promise<void>;
   handleStopVmFor: (pid: string) => Promise<void>;
+  handleVmTranslationMode: (pid: string, mode: TranslationMode) => Promise<void>;
+  handleVmOpenTerminal: (pid: string) => Promise<void>;
+  handleVmOpenBrowser: (pid: string) => Promise<void>;
+  handleVmPickProjectDir: (pid: string) => Promise<void>;
 };
 
 export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setShowSettingsModal, setSettingsTab, setShowVmBrowser,
   startingVmIds, activeProfile, handleSelectProfile, openCreateModal, handleDeleteProfile,
-  handleStartVmFor, handleStopVmFor, }: Props) {
+  handleStartVmFor, handleStopVmFor, handleVmTranslationMode, handleVmOpenTerminal, handleVmOpenBrowser,
+  handleVmPickProjectDir, notify, }: Props) {
   return (<>
     {/* Per-VM Stacked Cards: Each VM has Image-1 status bar immediately followed by Image-2 Settings + 4 ✓/✕ + 检测 */}
     <div className="space-y-2 pt-1">
@@ -83,7 +93,7 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
             tab: "proxy" as SettingsTab,
           },
           {
-            label: "译",
+            label: "翻译",
             ok: p.has_translator_key || p.translation_mode === "off",
             warnOnly: false,
             title: p.has_translator_key
@@ -94,7 +104,7 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
             tab: "translate" as SettingsTab,
           },
           {
-            label: "浏",
+            label: "浏览器",
             ok: pBrowserOnline,
             warnOnly: pRunning && !pBrowserOnline,
             title: pBrowserOnline
@@ -112,11 +122,31 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
             onClick={() => {
               if (!isSelected) handleSelectProfile(p.id);
             }}
-            className={`rounded-xl border px-2.5 py-2 space-y-1.5 transition cursor-pointer ${isSelected
+            className={`group relative rounded-xl border px-2.5 py-2 space-y-1.5 transition cursor-pointer ${isSelected
                 ? "bg-white border-[#D97757] ring-1 ring-[#D97757]/20 shadow-[0_1px_4px_rgba(217,119,87,0.10)]"
-                : "bg-[#EFECE6]/75 border-[#E5E2DA] hover:bg-white/80"
+                : "bg-[#EFECE6]/75 border-transparent hover:bg-white/80"
               }`}
           >
+            {!isSelected && (
+              <svg
+                className="pointer-events-none absolute inset-0 h-full w-full overflow-visible opacity-80 transition-opacity group-hover:opacity-100"
+                aria-hidden="true"
+              >
+                <rect
+                  x="0"
+                  y="0"
+                  width="100%"
+                  height="100%"
+                  rx="11"
+                  ry="11"
+                  fill="none"
+                  stroke="#D97757"
+                  strokeWidth="1.5"
+                  strokeDasharray="10 12"
+                />
+              </svg>
+            )}
+
             {/* Line 1: #N + ● VM Name + Running/Starting/Stopped + Stop/Start */}
             <div className="flex items-center justify-between gap-1.5 text-[11.5px]">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -168,7 +198,16 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
                     onClick={async (e) => {
                       e.stopPropagation();
                       if (!isSelected) await handleSelectProfile(p.id);
+                      if (!p.static_proxy_enabled && p.kill_switch) {
+                        setSettingsTab("proxy");
+                        setShowSettingsModal(true);
+                        return;
+                      }
                       await handleStartVmFor(p.id);
+                      void openWorkspaceWindow({
+                        profileId: p.id,
+                        profileName: displayVmName(p.name),
+                      }).catch((err) => notify(`打开独立工作区失败: ${String(err)}`, true));
                     }}
                     className="inline-flex items-center gap-0.5 text-[11px] font-medium text-[#D97757] hover:text-[#B85435] transition cursor-pointer"
                   >
@@ -237,34 +276,22 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
               )}
             </div>
 
-            {/* Line 2 (Image 2 right under Image 1): ⚙ 设置 + 4 ✓/✕ + 检测 */}
-            <div className="flex items-center justify-between gap-1 pt-0.5 border-t border-[#F2F0EA]">
-              <button
-                type="button"
-                onClick={async (e) => {
-                  e.stopPropagation();
-                  if (!isSelected) await handleSelectProfile(p.id);
-                  setShowSettingsModal(true);
-                }}
-                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[#4A4742] hover:text-[#1F1E1D] cursor-pointer shrink-0"
-              >
-                <Settings className="w-3.5 h-3.5 text-[#6B6862]" />
-                设置
-              </button>
-
-              <div className="flex items-center gap-1 shrink-0">
+            {/* Line 2: 4 ✓/✕ + 检测 — stretch across the full card width */}
+            <div className="flex items-center gap-1 pt-0.5 border-t border-[#F2F0EA]">
+              <div className="flex items-center gap-1 w-full min-w-0">
                 {badges.map((item) => (
                   <button
                     key={item.label}
                     type="button"
                     title={item.title}
+                    style={{ flexGrow: item.label === "浏览器" ? 1.3 : 1 }}
                     onClick={async (e) => {
                       e.stopPropagation();
                       if (!isSelected) await handleSelectProfile(p.id);
                       setSettingsTab(item.tab);
                       setShowSettingsModal(true);
                     }}
-                    className={`inline-flex items-center gap-0.5 rounded-md px-1 py-0.5 text-[10px] font-medium border transition cursor-pointer ${item.ok && !item.warnOnly
+                    className={`inline-flex flex-1 min-w-0 items-center justify-center gap-0.5 rounded-md px-0.5 py-0.5 text-[9.5px] font-medium border transition cursor-pointer ${item.ok && !item.warnOnly
                         ? "bg-[#EDF7F0] border-[#CBEAD5] text-[#1D7A4C]"
                         : item.warnOnly
                           ? "bg-[#FFF8EB] border-[#F2D59B] text-[#9A6700]"
@@ -296,11 +323,90 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
                     setOauthUrl("https://ip.net.coffee/claude/");
                     setShowVmBrowser(true);
                   }}
-                  className="inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-medium border border-[#E5C9BE] bg-[#FDF3EF] text-[#B85435] hover:bg-[#F9E4DC] transition cursor-pointer shrink-0"
+                  className="inline-flex flex-1 min-w-0 items-center justify-center rounded-md px-0.5 py-0.5 text-[9.5px] font-medium border border-[#F2D59B] bg-[#FFF8EB] text-[#9A6700] hover:bg-[#FFF3D6] transition cursor-pointer"
                 >
                   检测
                 </button>
               </div>
+            </div>
+
+            {/* Line 3: ⚙ 设置 + per-VM translation display mode */}
+            <div className="flex items-center gap-1.5 pt-1 border-t border-[#F2F0EA]">
+              <button
+                type="button"
+                onClick={async (e) => {
+                  e.stopPropagation();
+                  if (!isSelected) await handleSelectProfile(p.id);
+                  setShowSettingsModal(true);
+                }}
+                className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[#4A4742] hover:text-[#1F1E1D] cursor-pointer shrink-0"
+              >
+                <Settings className="w-3 h-3 text-[#6B6862]" />
+                设置
+              </button>
+              <span className="h-3 w-px bg-[#E2DFD7] shrink-0" aria-hidden />
+              <span className="text-[10.5px] text-[#8E8A82] shrink-0">翻译：</span>
+              <div className="inline-flex items-center rounded-md bg-[#F5F4F0] p-0.5">
+                {(["zh_only", "bilingual", "off"] as TranslationMode[]).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleVmTranslationMode(p.id, mode);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-medium transition cursor-pointer ${p.translation_mode === mode
+                        ? "bg-white text-[#1F1E1D] shadow-2xs"
+                        : "text-[#78746D] hover:text-[#1F1E1D]"
+                      }`}
+                  >
+                    {MODE_LABELS[mode]}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Line 4: per-VM quick tools (raw terminal / isolated browser / project directory) */}
+            <div className="flex items-center gap-1.5 text-[10.5px] text-[#6B6862]">
+              <span className="text-[#8E8A82] shrink-0">工具：</span>
+              <button
+                type="button"
+                title="打开此虚拟机的原始终端"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleVmOpenTerminal(p.id);
+                }}
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-[#F2F0EA] hover:text-[#1F1E1D] transition cursor-pointer"
+              >
+                <span className="font-mono text-[10px] leading-none">&gt;_</span>
+                终端
+              </button>
+              <span className="text-[#DCDAD2]">|</span>
+              <button
+                type="button"
+                title="打开此虚拟机的隔离 Chromium 浏览器"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleVmOpenBrowser(p.id);
+                }}
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-[#F2F0EA] hover:text-[#1F1E1D] transition cursor-pointer"
+              >
+                <Globe className="w-3 h-3" />
+                浏览器
+              </button>
+              <span className="text-[#DCDAD2]">|</span>
+              <button
+                type="button"
+                title="为此虚拟机添加并授权新的项目目录"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleVmPickProjectDir(p.id);
+                }}
+                className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 hover:bg-[#F2F0EA] hover:text-[#1F1E1D] transition cursor-pointer"
+              >
+                <FolderOpen className="w-3 h-3" />
+                目录
+              </button>
             </div>
           </div>
         );

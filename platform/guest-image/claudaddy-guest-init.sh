@@ -140,6 +140,44 @@ printf 'nameserver 10.200.0.1\n' > /etc/resolv.conf
 if command -v chromium >/dev/null 2>&1; then
   pkill -f "remote-debugging-port=9222" 2>/dev/null || true
   pkill -f "claudaddy-cdp-bridge.js" 2>/dev/null || true
+  mkdir -p /etc/chromium/policies/managed
+  cat > /etc/chromium/policies/managed/claudaddy-translate.json <<'TRANSLATE_POLICY'
+{
+  "TranslateEnabled": true,
+  "ExtensionSettings": {
+    "aapbdbdomjkkjkaonfhkkikfgjllcleb": {
+      "installation_mode": "force_installed",
+      "update_url": "https://clients2.google.com/service/update2/crx"
+    },
+    "bpoadfkcbjbfhfodiogcnhhhpibjhbnh": {
+      "installation_mode": "force_installed",
+      "update_url": "https://clients2.google.com/service/update2/crx"
+    }
+  }
+}
+TRANSLATE_POLICY
+  # The official extension translates selections. Whole-page translation uses Chromium preferences.
+  python3 - <<'TRANSLATE_PREFS' || echo "Could not initialize Chromium translation preferences" >&2
+import json
+import os
+import tempfile
+from pathlib import Path
+
+profile = Path("/var/lib/claudaddy/chromium-profile/Default")
+profile.mkdir(parents=True, exist_ok=True)
+prefs = profile / "Preferences"
+try:
+    settings = json.loads(prefs.read_text())
+except FileNotFoundError:
+    settings = {}
+settings["translate_recent_target"] = "zh-CN"
+pairs = settings.setdefault("translate_allowlists", {})
+for language in "en ja ko fr de es it pt ru ar hi id th vi tr nl pl sv uk".split():
+    pairs.setdefault(language, "zh-CN")
+with tempfile.NamedTemporaryFile(mode="w", dir=profile, delete=False) as output:
+    json.dump(settings, output, ensure_ascii=False)
+os.replace(output.name, prefs)
+TRANSLATE_PREFS
   CHROME_LANG="${CLAUDADDY_CHROME_LANG:-en-US}"
   CHROME_ACCEPT="${CLAUDADDY_ACCEPT_LANG:-${CHROME_LANG}}"
   CHROME_UA="${CLAUDADDY_USER_AGENT:-Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36}"

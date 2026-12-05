@@ -19,7 +19,10 @@ use claudaddy_gateway::{
     ProxyProbeResult, SubscriptionNodeItem, detect_host_system_proxy, parse_subscription_nodes,
     probe_static_proxy, validate_any_proxy_spec,
 };
-use claudaddy_proxy::{EngineMetricsSnapshot, RunningProxy, start_profile_proxy};
+use claudaddy_proxy::{
+    EngineMetricsSnapshot, OpenAiCompatibleTranslator, RunningProxy, TranslationEngine,
+    start_profile_proxy,
+};
 use claudaddy_vm::{
     BaseImageStatus, CdpTargetTab, ChromiumStatus, MacVzBackend, MountSpec, VmBackend, VmState,
     VmStatus, VzHostCapabilities, build_guest_mcp_config, probe_chromium_cdp,
@@ -395,9 +398,169 @@ fn detect_local_claude_version() -> Option<String> {
     None
 }
 
+/// Copy a user-picked host file into the selected project directory so the
+/// guest Claude Code can read it, and return the staged host path. The caller
+/// maps that path to the corresponding guest path and references it in the
+/// prompt. Files are capped to keep chat requests reasonable.
+#[tauri::command]
+fn stage_attachment(host_dir: String, source_path: String) -> Result<String, String> {
+    let source = PathBuf::from(&source_path);
+    if !source.is_file() {
+        return Err("附件不存在或不是文件".into());
+    }
+    let metadata = std::fs::metadata(&source).map_err(|e| format!("读取附件失败: {e}"))?;
+    if metadata.len() > 25 * 1024 * 1024 {
+        return Err("附件不能超过 25MB".into());
+    }
+    let directory = PathBuf::from(&host_dir);
+    if !directory.is_dir() {
+        return Err("项目目录不存在".into());
+    }
+    let raw_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let folder = directory.join(".claudaddy-attachments");
+    std::fs::create_dir_all(&folder).map_err(|e| format!("创建附件目录失败: {e}"))?;
+    let destination = folder.join(format!("{stamp}-{safe_name}"));
+    std::fs::copy(&source, &destination).map_err(|e| format!("复制附件失败: {e}"))?;
+    Ok(destination.to_string_lossy().to_string())
+}
+
+/// Translate short, display-only strings (TodoWrite labels, etc.) into the
+/// profile's configured target language. This reuses the running proxy's
+/// translation engine and SQLite cache when available, never mutates tool JSON,
+/// and falls back to the original strings on any failure.
+#[tauri::command]
+async fn translate_ui_texts(
+    state: State<'_, AppState>,
+    profile_id: String,
+    texts: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if texts.is_empty() {
+        return Ok(texts);
+    }
+    let raw = state
+        .store
+        .load_profile(&profile_id)
+        .map_err(|e| e.to_string())?;
+    if raw.translation.mode == TranslationMode::Off {
+        return Ok(texts);
+    }
+
+    let running_engine = {
+        let proxies = state.proxies.lock().await;
+        proxies
+            .get(&profile_id)
+            .map(|proxy| Arc::clone(proxy.state.engine()))
+    };
+
+    let engine = match running_engine {
+        Some(engine) => engine,
+        None => {
+            let profile = state.resolve_runtime_profile(raw).await?;
+            if profile.translation.effective_api_key().is_none() {
+                return Ok(texts);
+            }
+            let cache = ProfileCache::open(
+                &profile.id,
+                &state.store.paths().profile_cache_path(&profile.id),
+            )
+            .map_err(|e| e.to_string())?;
+            let translator = OpenAiCompatibleTranslator::routed(
+                profile.translation.clone(),
+                &profile.static_proxy,
+            )
+            .map_err(|e| e.to_string())?;
+            Arc::new(TranslationEngine::new(
+                Arc::new(translator),
+                cache,
+                profile.translation.target_lang.clone(),
+                profile.translation.upstream_lang.clone(),
+            ))
+        }
+    };
+
+    Ok(engine.translate_ui_texts(&texts).await)
+}
+
+/// Translate a user prompt into the profile's configured upstream language before
+/// it is sent to the official Claude Code CLI. Code blocks, paths, URLs and command
+/// placeholders are masked by the same protective pipeline used by the proxy.
+#[tauri::command]
+async fn translate_prompt(
+    state: State<'_, AppState>,
+    profile_id: String,
+    text: String,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Ok(text);
+    }
+    let raw = state
+        .store
+        .load_profile(&profile_id)
+        .map_err(|e| e.to_string())?;
+    if raw.translation.mode == TranslationMode::Off {
+        return Ok(text);
+    }
+
+    let running_engine = {
+        let proxies = state.proxies.lock().await;
+        proxies
+            .get(&profile_id)
+            .map(|proxy| Arc::clone(proxy.state.engine()))
+    };
+    let engine = match running_engine {
+        Some(engine) => engine,
+        None => {
+            let profile = state.resolve_runtime_profile(raw).await?;
+            if profile.translation.effective_api_key().is_none() {
+                return Err("尚未配置翻译 API Key".into());
+            }
+            let cache = ProfileCache::open(
+                &profile.id,
+                &state.store.paths().profile_cache_path(&profile.id),
+            )
+            .map_err(|e| e.to_string())?;
+            let translator = OpenAiCompatibleTranslator::routed(
+                profile.translation.clone(),
+                &profile.static_proxy,
+            )
+            .map_err(|e| e.to_string())?;
+            Arc::new(TranslationEngine::new(
+                Arc::new(translator),
+                cache,
+                profile.translation.target_lang.clone(),
+                profile.translation.upstream_lang.clone(),
+            ))
+        }
+    };
+
+    engine
+        .translate_user_to_english(&text)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 include!("commands/profile_commands.rs");
 include!("commands/network_commands.rs");
 include!("commands/vm_commands.rs");
+include!("commands/official.rs");
+include!("commands/guest_display.rs");
 include!("commands/guest_commands.rs");
 include!("commands/terminal_commands.rs");
 
@@ -439,6 +602,11 @@ pub fn run() {
             install_bundled_base_image,
             download_base_image,
             test_apple_bridge,
+            translate_code_draft, guest_display,
+            translate_ui_texts,
+            translate_prompt,
+            stage_attachment,
+            install_browser_translation_extensions,
             vm_agent_status,
             vm_agent_install_claude,
             vm_agent_auth_login,
@@ -456,6 +624,7 @@ pub fn run() {
             vm_browser_close_tab,
             vm_browser_navigate,
             vm_browser_reload,
+            vm_browser_language,
             vm_browser_stop,
             vm_browser_resize,
             vm_browser_eval,

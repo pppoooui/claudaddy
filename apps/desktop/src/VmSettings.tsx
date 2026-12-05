@@ -1,12 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
+import { useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
   Download,
   ExternalLink,
+  FolderOpen,
   Hammer,
+  Plus,
   RefreshCw,
-  Save
+  Save,
+  X
 } from "lucide-react";
 import { LightMetric } from "./LightMetric";
 import type {
@@ -15,14 +19,14 @@ import type {
   ProfileView
 } from "./types";
 import type { WorkspaceState } from "./useWorkspaceState";
-import { formatRamMb } from "./workspaceOptions";
+import { displayVmName, formatRamMb } from "./workspaceOptions";
 
 type Props = Pick<WorkspaceState,
   "runtime" | "setShowSettingsModal" | "settingsTab" | "showAdvancedVmTools"
   | "setShowAdvancedVmTools" | "vmCpus" | "setVmCpus" | "vmMemoryMb"
   | "setVmMemoryMb" | "appleBridgeEnabled" | "setAppleBridgeEnabled" | "manifestUrl"
   | "setManifestUrl" | "downloadProgress" | "downloadingImage" | "bridgeTestOutput"
-  | "savingVmSettings" | "notify"
+  | "savingVmSettings" | "selectedDir" | "notify"
 > & {
   boot: BootstrapState;
   activeProfile: ProfileView;
@@ -33,14 +37,36 @@ type Props = Pick<WorkspaceState,
   handleDownloadBaseImage: () => Promise<BaseImageStatus>;
   handleTestAppleBridge: () => Promise<void>;
   handleOpenSystemTerminal: () => Promise<void>;
+  handleSelectDirectory: (dir: string | null) => void;
+  handlePickProjectDir: () => Promise<void>;
+  handleRemoveDir: (dirPath: string) => Promise<void>;
   vmRunning: boolean;
 };
 
 export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, showAdvancedVmTools, setShowAdvancedVmTools,
   vmCpus, setVmCpus, vmMemoryMb, setVmMemoryMb, appleBridgeEnabled, setAppleBridgeEnabled,
   manifestUrl, setManifestUrl, downloadProgress, downloadingImage, bridgeTestOutput, savingVmSettings,
-  notify, activeProfile, handleSaveVmSettings, handleStartVm, handleStopVm, handleInstallBundledImage,
-  handleDownloadBaseImage, handleTestAppleBridge, handleOpenSystemTerminal, vmRunning, }: Props) {
+  selectedDir, notify, activeProfile, handleSaveVmSettings, handleStartVm, handleStopVm, handleInstallBundledImage,
+  handleDownloadBaseImage, handleTestAppleBridge, handleOpenSystemTerminal, handleSelectDirectory,
+  handlePickProjectDir, handleRemoveDir, vmRunning, }: Props) {
+  const [installingTranslations, setInstallingTranslations] = useState(false);
+
+  const handleInstallBrowserTranslations = async () => {
+    setInstallingTranslations(true);
+    try {
+      await invoke("install_browser_translation_extensions", {
+        profileId: activeProfile.id,
+      });
+      notify(
+        "已安装谷歌翻译 + 沉浸式翻译扩展并重启隔离浏览器，请重新打开浏览器查看；若未生效可点「安装 / 重装」重试",
+      );
+    } catch (err) {
+      notify(`安装浏览器翻译扩展失败: ${String(err)}`, true);
+    } finally {
+      setInstallingTranslations(false);
+    }
+  };
+
   return (<>
     {/* TAB 4: VM, Base Image & Advanced Tools */}
     {settingsTab === "vm" && (
@@ -281,6 +307,103 @@ export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, s
               )}
             </div>
           )}
+        </div>
+
+        {/* Per-VM project directories — moved out of the shared sidebar */}
+        <div className="rounded-xl border border-[#ECEAE3] bg-white p-4 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-[13px] font-medium text-[#1F1E1D]">
+                项目目录（仅「{displayVmName(activeProfile.name)}」）
+              </div>
+              <div className="text-[11px] text-[#8E8A82] mt-0.5">
+                目录授权与工作目录选择仅作用于当前虚拟机；切换目录会开始新的工作会话。
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handlePickProjectDir()}
+              className="inline-flex items-center gap-1 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#1F1E1D] px-3 py-1.5 text-xs font-medium cursor-pointer shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              添加目录
+            </button>
+          </div>
+
+          {runtime?.profile_id === activeProfile.id &&
+            runtime.mounts_pending_restart && (
+              <p className="text-[11.5px] text-[#9A6700]" role="status">
+                共享目录变更待重启虚拟机生效，当前仍使用启动时的授权目录。
+              </p>
+            )}
+
+          {activeProfile.project_mounts.length === 0 ? (
+            <p className="rounded-lg bg-[#FAF9F6] border border-[#ECEAE3] px-3 py-2.5 text-[12px] text-[#8E8A82] leading-relaxed">
+              尚未授权项目目录。可点击「添加目录」，或直接把 Finder
+              文件夹拖入窗口授权给隔离虚拟机。
+            </p>
+          ) : (
+            <div className="space-y-1">
+              {activeProfile.project_mounts.map(({ host_path: dir, guest_name: name }) => {
+                const isSel = selectedDir === dir;
+                return (
+                  <div
+                    key={dir}
+                    className={`group flex items-center gap-2 rounded-lg border px-2.5 py-2 text-[12.5px] transition ${isSel
+                        ? "border-[#E5C9BE] bg-[#FDF3EF]"
+                        : "border-[#ECEAE3] bg-[#FAF9F6] hover:bg-[#F5F4F0]"
+                      }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleSelectDirectory(dir)}
+                      title={dir}
+                      className="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-[#8E8A82] shrink-0" />
+                      <span className="truncate text-[#1F1E1D]">{name}</span>
+                      {isSel && (
+                        <span className="shrink-0 rounded-full bg-white px-1.5 py-0.5 text-[10px] text-[#B85435] border border-[#E5C9BE]">
+                          当前
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveDir(dir)}
+                      title="移除此目录授权"
+                      className="p-0.5 text-[#9B968E] hover:text-[#C93B2B] transition cursor-pointer shrink-0"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-[#ECEAE3] bg-white p-4 flex items-start justify-between gap-3">
+          <div>
+            <div className="text-[13px] font-medium text-[#1F1E1D]">
+              浏览器翻译扩展
+            </div>
+            <div className="text-[11px] text-[#8E8A82] mt-0.5 leading-relaxed">
+              保持「跟随节点」的日文身份，只翻译隔离浏览器中实际显示的文字。
+              将安装谷歌翻译官方扩展 + 沉浸式翻译，二者互为备选；安装后会重启隔离浏览器，请先关闭浏览器窗口。
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={!vmRunning || installingTranslations}
+            onClick={() => void handleInstallBrowserTranslations()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#1F1E1D] px-3 py-1.5 text-xs font-medium whitespace-nowrap cursor-pointer disabled:opacity-50 shrink-0"
+          >
+            {installingTranslations && (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+            )}
+            {installingTranslations ? "正在安装…" : "安装 / 重装"}
+          </button>
         </div>
 
         <div className="flex justify-end pt-1">

@@ -206,6 +206,8 @@ export interface NativeSessionSummary {
 export interface ChatTodoItem {
   content: string;
   status: "pending" | "in_progress" | "completed" | string;
+  /** Display-only translation; never written back to the TodoWrite payload. */
+  translated?: string;
 }
 
 export interface ChatDisplayItem {

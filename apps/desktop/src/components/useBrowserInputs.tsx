@@ -123,10 +123,10 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
           event: { kind: "insertText", text: txt },
         });
       }
-    } catch {
-      // Ignore permission denied
+    } catch (err) {
+      onNotify(`无法读取剪贴板：${String(err)}`, true);
     }
-  }, [profileId]);
+  }, [profileId, onNotify]);
 
   const sendCtrlCombo = useCallback(
     (key: string, code: string, vk: number, shift = false) => {
@@ -321,17 +321,22 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
       return;
     }
 
+    if (!e.altKey && e.key.toLowerCase() === "v") {
+      if (e.metaKey) return; // Native macOS paste event carries the clipboard text.
+      if (e.ctrlKey) {
+        e.preventDefault();
+        void handlePasteFromClipboard();
+        return;
+      }
+    }
+    if (e.nativeEvent.keyCode === 229) return;
+
     // Translate macOS Cmd editing shortcuts cleanly into Linux Chromium + host clipboard
     if (e.metaKey && !e.ctrlKey && !e.altKey) {
       const k = e.key.toLowerCase();
       if (k === "c") {
         e.preventDefault();
         handleCopySelection();
-        return;
-      }
-      if (k === "v") {
-        e.preventDefault();
-        handlePasteFromClipboard();
         return;
       }
       if (k === "x") {
@@ -354,6 +359,7 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
 
     if (e.key === "Process" || e.key === "Dead") return;
 
+    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) return; // Let native input and IME commit text.
     e.preventDefault();
     const modifiers =
       (e.altKey ? 1 : 0) |
@@ -361,21 +367,11 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
       (e.metaKey ? 4 : 0) |
       (e.shiftKey ? 8 : 0);
 
-    if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      invoke("vm_browser_key", {
-        profileId,
-        event: {
-          kind: "insertText",
-          text: e.key,
-        },
-      }).catch(() => { });
-      return;
-    }
-
     invoke("vm_browser_key", {
       profileId,
       event: {
-        kind: "rawKeyDown",
+        kind: e.key === "Enter" ? "keyDown" : "rawKeyDown",
+        text: e.key === "Enter" ? "\r" : undefined,
         key: e.key,
         code: e.code,
         windows_virtual_key_code: e.keyCode || null,
@@ -388,7 +384,7 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
     if (!connected || isComposingRef.current || e.nativeEvent.isComposing) {
       return;
     }
-    if (e.metaKey) return;
+    if (e.metaKey || e.nativeEvent.keyCode === 229 || (e.key.length === 1 && !e.ctrlKey)) return;
     invoke("vm_browser_key", {
       profileId,
       event: {

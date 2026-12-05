@@ -1,12 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowUpCircle,
   ChevronDown,
   Code2,
   Cpu,
   Fingerprint,
-  FolderOpen,
-  Globe,
   Languages,
   LogIn,
   LogOut,
@@ -21,7 +20,9 @@ import { FingerprintSettings } from "./FingerprintSettings";
 import { NetworkSettings } from "./NetworkSettings";
 import { TranslationSettings } from "./TranslationSettings";
 import type {
-  NativeSessionSummary
+  NativeSessionSummary,
+  ProfileView,
+  TranslationMode
 } from "./types";
 import { useChatActions } from "./useChatActions";
 import { useGuestEvents } from "./useGuestEvents";
@@ -35,9 +36,15 @@ import { VmCards } from "./VmCards";
 import { VmSettings } from "./VmSettings";
 import { WorkspaceCanvas } from "./WorkspaceCanvas";
 import { WorkspaceDialogs } from "./WorkspaceDialogs";
+import { openWorkspaceWindow } from "./components/workspaceWindow";
 import { MODE_LABELS, displayVmName, type SettingsTab } from "./workspaceOptions";
 
+import {useState as useLocalState} from "react";
+import {CodeMode} from "./CodeMode";
+
 export default function App() {
+  const [code,setCode]=useLocalState(false);
+  const [query,setQuery]=useLocalState("");
   const state = useWorkspaceState();
   const polling = useProfilePolling(state);
   const live = { ...state, ...polling };
@@ -49,12 +56,12 @@ export default function App() {
   const vm = useVmActions(live);
   const workspace = { ...live, ...profiles, ...region, ...vm, ...chat };
   const {
-    boot, runtime, selectedDir, handleSelectDirectory, sidebarOpen, setSidebarOpen, viewMode, setViewMode,
-    setTerminalTarget, setLaunchNonce, agentStatus, sessions, activeSessionId, activeSessionTitle,
+    boot, runtime, selectedDir, sidebarOpen, setSidebarOpen, viewMode, setViewMode,
+    setTerminalTarget, setLaunchNonce, agentStatus, sessions, activeSessionId,
     installingClaude, setOauthUrl, setOauthModalMode, showSettingsModal, setShowSettingsModal,
     settingsTab, setSettingsTab, showProfileMenu, setShowProfileMenu, setShowVmBrowser, profileMenuRef,
-    subNodes, subSearch, notify, activeProfile, handlePickProjectDir, handleRemoveDir, handleInstallClaude,
-    handleStartOAuthLogin, handleLogoutClaude, handleNewSession, handleSelectSession,
+    subNodes, subSearch, notify, activeProfile, handleInstallClaude,
+    handleStartOAuthLogin, handleLogoutClaude, handleSelectSession,
   } = workspace;
   if (!boot || !activeProfile) {
     return (
@@ -68,10 +75,7 @@ export default function App() {
   const activeDirLabel = selectedDir
     ? selectedDir.split("/").filter(Boolean).pop() ?? selectedDir
     : "新建工作会话";
-  const headerTitle =
-    viewMode === "gui" && activeSessionTitle
-      ? activeSessionTitle
-      : activeDirLabel;
+  const headerTitle = activeDirLabel;
   const activeVmLabel = displayVmName(activeProfile.name);
   const activeVmIndex =
     Math.max(
@@ -123,6 +127,7 @@ export default function App() {
   const groupedSessions = (() => {
     const map = new Map<string, NativeSessionSummary[]>();
     for (const s of sessions) {
+      if (code && ![s.title,s.project_name].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
       const key = s.project_name || "工作区";
       const arr = map.get(key) ?? [];
       arr.push(s);
@@ -131,10 +136,75 @@ export default function App() {
     return Array.from(map.entries());
   })();
 
-  const view = { ...workspace, boot, activeProfile, vmRunning, headerTitle, activeVmLabel, activeVmTaggedLabel, otherTranslationSources, otherMissingTransCount, filteredSubNodes, savedTranslationSources };
+  // Per-VM controls now live inside each VM card (translation / terminal / browser / directory).
+  const handleVmTranslationMode = async (pid: string, mode: TranslationMode) => {
+    try {
+      await invoke("set_translation_mode", { profileId: pid, mode });
+      workspace.setBoot((b) =>
+        b
+          ? {
+            ...b,
+            profiles: b.profiles.map((p) =>
+              p.id === pid ? { ...p, translation_mode: mode } : p,
+            ),
+          }
+          : b,
+      );
+      void workspace.refreshRuntime(pid);
+      const target = boot.profiles.find((p) => p.id === pid);
+      notify(
+        `${target ? `#${boot.profiles.indexOf(target) + 1} ${displayVmName(target.name)}` : "虚拟机"} 已切换为：${MODE_LABELS[mode]}`,
+      );
+    } catch (err) {
+      notify(`切换翻译模式失败: ${String(err)}`, true);
+    }
+  };
+
+  const handleVmOpenTerminal = async (pid: string) => {
+    if (pid !== activeProfile.id) {
+      await profiles.handleSelectProfile(pid);
+    }
+    setViewMode("terminal");
+  };
+
+  const handleVmOpenBrowser = async (pid: string) => {
+    if (pid !== activeProfile.id) {
+      await profiles.handleSelectProfile(pid);
+    }
+    setOauthModalMode(false);
+    setOauthUrl(null);
+    setShowVmBrowser(true);
+  };
+
+  const handleVmPickProjectDir = async (pid: string) => {
+    const target = boot.profiles.find((p) => p.id === pid);
+    if (!target) return;
+    try {
+      const picked = await openDialog({
+        directory: true,
+        multiple: false,
+        title: `选择授权给「${displayVmName(target.name)}」的本机项目目录`,
+      });
+      if (typeof picked === "string" && picked) {
+        const updated = await invoke<ProfileView>("add_project_dir", {
+          profileId: pid,
+          dirPath: picked,
+        });
+        workspace.updateProfileInState(updated);
+        if (pid === activeProfile.id) {
+          chat.handleSelectDirectory(picked);
+        }
+        notify(`已添加目录: ${picked.split("/").filter(Boolean).pop() ?? picked}`);
+      }
+    } catch (err) {
+      notify(`添加目录失败: ${String(err)}`, true);
+    }
+  };
+
+  const view = { ...workspace, boot, activeProfile, vmRunning, headerTitle, activeVmLabel, activeVmTaggedLabel, otherTranslationSources, otherMissingTransCount, filteredSubNodes, savedTranslationSources, handleVmTranslationMode, handleVmOpenTerminal, handleVmOpenBrowser, handleVmPickProjectDir };
 
   return (
-    <div className="h-full w-full flex bg-[#F9F8F6] text-[#1F1E1D] select-none overflow-hidden">
+    <div data-code={code && viewMode==="gui"} className="h-full w-full flex bg-[#F9F8F6] text-[#1F1E1D] select-none overflow-hidden">
       {/* Left Sidebar — Clean Claude Desktop Light Style (Image 5) */}
       {sidebarOpen && (
         <aside className="w-[286px] shrink-0 flex flex-col bg-[#F5F4F0] border-r border-[#E6E4DD]">
@@ -178,13 +248,21 @@ export default function App() {
             </div>
           </div>
 
+          {code && <input type="search" aria-label="搜索会话" placeholder="搜索项目或会话" value={query}
+            onChange={e=>setQuery(e.target.value)} className="mx-3 rounded-lg border border-neutral-200 bg-white px-3 py-1.5 text-sm" />}
           {/* Primary Actions (Clean Claude Desktop Sidebar List — Image 5) */}
           <div className="px-2.5 pt-1.5 space-y-0.5 shrink-0">
             <button
               type="button"
               onClick={() => {
                 if (viewMode === "gui") {
-                  handleNewSession();
+                  void openWorkspaceWindow({
+                    profileId: activeProfile.id,
+                    profileName: activeVmLabel,
+                    dir: selectedDir,
+                    model: workspace.chatModel,
+                    permission: workspace.chatPermMode,
+                  }).catch((err) => notify(`打开 Claude Code 失败: ${String(err)}`, true));
                 } else {
                   setLaunchNonce((n) => n + 1);
                 }
@@ -192,37 +270,7 @@ export default function App() {
               className="w-full flex items-center gap-2.5 rounded-xl bg-[#EAE8E1]/90 hover:bg-[#E2DFD6] px-3 py-2 text-[13px] font-medium text-[#1F1E1D] transition cursor-pointer"
             >
               <Plus className="w-4 h-4 text-[#57544F]" />
-              新增
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setOauthModalMode(false);
-                setOauthUrl(null);
-                setShowVmBrowser(true);
-              }}
-              className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-[13px] text-[#3D3A36] hover:bg-[#EAE8E1]/70 transition cursor-pointer"
-            >
-              <span className="inline-flex items-center gap-2.5">
-                <Globe className="w-4 h-4 text-[#6B6862]" />
-                隔离浏览器
-              </span>
-              {runtime?.chromium.available && (
-                <span
-                  className="h-2 w-2 rounded-full bg-[#1D7A4C]"
-                  title="Chromium CDP 在线"
-                />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={handlePickProjectDir}
-              className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] text-[#3D3A36] hover:bg-[#EAE8E1]/70 transition cursor-pointer"
-            >
-              <FolderOpen className="w-4 h-4 text-[#6B6862]" />
-              添加项目目录
+              {code ? "新对话" : "新增"}
             </button>
 
             <button
@@ -248,9 +296,9 @@ export default function App() {
             </button>
           </div>
 
-          {/* Native Claude Sessions Grouped by Project + Authorized Folders (Image 5) */}
+          {/* Native Claude Sessions + Per-VM Cards (project dirs live in each VM's settings) */}
           <div className="flex-1 min-h-0 overflow-y-auto px-2.5 pt-4 pb-3 space-y-4">
-            {groupedSessions.length > 0 && (
+            {false && groupedSessions.length > 0 && (
               <div className="space-y-3">
                 {groupedSessions.map(([projName, projSessions]) => (
                   <div key={projName} className="space-y-0.5">
@@ -281,66 +329,16 @@ export default function App() {
               </div>
             )}
 
-            <div>
-              <div className="px-2.5 mb-1.5 flex items-center justify-between text-[11px] font-medium text-[#8E8A82]">
-                <span>项目目录</span>
-                {activeProfile.shared_dirs.length > 0 && (
-                  <span>{activeProfile.shared_dirs.length}</span>
-                )}
-              </div>
-
-              {runtime?.profile_id === activeProfile.id && runtime.mounts_pending_restart && (
-                <p className="px-2.5 py-1 text-xs text-amber-800" role="status">
-                  共享目录变更待重启虚拟机生效，当前仍使用启动时的授权目录。
-                </p>
-              )}
-              {activeProfile.shared_dirs.length === 0 ? (
-                <div className="px-2.5 py-1.5 text-[12px] text-[#9B968E] leading-relaxed">
-                  可直接将 Finder 文件夹拖入窗口授权给隔离虚拟机
-                </div>
-              ) : (
-                <div className="space-y-0.5">
-                  {activeProfile.project_mounts.map(({ host_path: dir, guest_name: name }) => {
-                    const isSel = selectedDir === dir;
-                    return (
-                      <div
-                        key={dir}
-                        onClick={() => handleSelectDirectory(dir)}
-                        title={dir}
-                        className={`group flex items-center justify-between rounded-xl px-2.5 py-1.5 text-[13px] cursor-pointer transition ${isSel
-                            ? "bg-[#EAE8E1] text-[#1F1E1D] font-medium"
-                            : "text-[#4A4742] hover:bg-[#EAE8E1]/60"
-                          }`}
-                      >
-                        <span className="truncate">{name}</span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleRemoveDir(dir);
-                          }}
-                          title="移除目录授权"
-                          className="opacity-0 group-hover:opacity-100 p-0.5 text-[#8E8A82] hover:text-[#C93B2B] transition cursor-pointer shrink-0"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            <VmCards {...view} />
+            {code ? <details className="px-2 text-xs"><summary className="cursor-pointer py-2">{activeVmTaggedLabel} · 管理虚拟机</summary><VmCards {...view}/></details> : <VmCards {...view}/>}
           </div>
 
           {/* Pinned Bottom Footer: Official Claude Account scoped clearly to active #N VM */}
-          {agentStatus?.available && agentStatus.claude_installed && (
+          {agentStatus?.available && agentStatus?.claude_installed && (
             <div
               ref={profileMenuRef}
-              className="p-2.5 border-t border-[#E6E4DD] relative shrink-0"
+              className="hidden p-2.5 border-t border-[#E6E4DD] relative shrink-0"
             >
-              {agentStatus.logged_in ? (
+              {agentStatus!.logged_in ? (
                 <>
                   <button
                     type="button"
@@ -375,7 +373,7 @@ export default function App() {
                           当前官方账号（{activeVmTaggedLabel}）
                         </div>
                         <div className="text-[12px] font-medium text-[#1F1E1D] truncate">
-                          {agentStatus.account_email || officialAccountHandle}
+                          {agentStatus?.account_email || officialAccountHandle}
                         </div>
                       </div>
                       <button
@@ -409,7 +407,11 @@ export default function App() {
         </aside>
       )}
 
-      <WorkspaceCanvas {...view} />
+      <CodeMode.Provider value={{active:code,profile:activeProfile.id,session:activeSessionId??"",
+        translate:activeProfile.translation_mode!=="off",locked:!activeProfile.static_proxy_enabled||!activeProfile.kill_switch,
+        toggle:()=>{setCode(!code);setQuery("");}}}>
+        <WorkspaceCanvas {...view} />
+      </CodeMode.Provider>
 
       {/* Unified Settings Modal (opened via the Settings row above bottom Profile pill) */}
       {showSettingsModal && (

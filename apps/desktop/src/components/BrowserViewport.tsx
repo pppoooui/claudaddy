@@ -31,7 +31,7 @@ interface Props {
   isComposingRef: React.RefObject<boolean>;
   lastHoverSentRef: React.RefObject<number>;
   focusViewportInput: () => void;
-  connectBrowser: (targetId?: string, urlOverride?: string, openNewTab?: boolean, reuseBlank?: boolean) => Promise<void>;
+  connectBrowser: (targetId?: string, urlOverride?: string, openNewTab?: boolean, reuseBlank?: boolean, reuseExistingHost?: boolean) => Promise<void>;
   handleNewTab: (url?: string) => Promise<void>;
   handlePasteFromClipboard: () => Promise<void>;
   sendCtrlCombo: (key: string, code: string, vk: number, shift?: boolean) => void;
@@ -78,9 +78,13 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
             }).catch(() => { });
           }
         }}
-        onChange={(e) => {
-          if (!isComposingRef.current) {
-            e.currentTarget.value = "";
+        onInput={(e) => {
+          const input = e.nativeEvent as InputEvent;
+          if (!connected || isComposingRef.current || input.isComposing) return;
+          const text = e.currentTarget.value;
+          e.currentTarget.value = "";
+          if (text && input.inputType !== "insertFromComposition" && input.inputType !== "insertCompositionText") {
+            void invoke("vm_browser_key", { profileId, event: { kind: "insertText", text } }).catch(err => onNotify(String(err), true));
           }
         }}
         onPaste={(e) => {
@@ -104,6 +108,7 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
           alt="Claudaddy Built-in Chrome Viewport"
           draggable={false}
           onMouseDown={(e) => {
+            e.preventDefault();
             setContextMenu(null);
             focusViewportInput();
             sendMouse("mousePressed", e);
@@ -151,6 +156,7 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
                           initialUrl || "https://claude.ai",
                           Boolean(initialUrl),
                           true,
+                          Boolean(initialUrl),
                         ),
                       3500,
                     );
@@ -167,6 +173,7 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
                     initialUrl || "https://claude.ai",
                     Boolean(initialUrl),
                     true,
+                    Boolean(initialUrl),
                   )
                 }
                 className="rounded-full bg-[#202124] hover:bg-[#3C4043] text-white px-4 py-2 text-xs font-medium cursor-pointer"
@@ -316,7 +323,7 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
     {oauthMode && onSubmitAuthCode && (
       <div className="px-4 py-2 bg-[#F8F9FA] border-t border-[#DADCE0] flex flex-wrap items-center justify-between gap-2 text-[12px] shrink-0">
         <span className="text-[#5F6368]">
-          在上方完成官方登录并点击 Authorize 后会自动完成；若页面给出手动授权码，也可粘贴到右侧提交：
+          如遇 Google 快捷登录被拦截，可在网站提供该选项时改用邮箱验证码登录。若页面给出授权码，可在右侧提交。
         </span>
         <form
           onSubmit={async (e) => {

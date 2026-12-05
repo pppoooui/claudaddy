@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect } from "react";
-import { type BookmarkItem, type CdpTargetTab, type ContextMenuState, type FramePayload, loadSavedBookmarks, type MetaPayload } from "./browserModels";
+import { type BookmarkItem, type CdpTargetTab, type ContextMenuState, extractHost, type FramePayload, loadSavedBookmarks, type MetaPayload } from "./browserModels";
 
 interface Props {
   profileId: string;
@@ -102,6 +102,7 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
       urlOverride?: string,
       openNewTab = false,
       reuseBlank = false,
+      reuseExistingHost = false,
     ) => {
       setConnecting(true);
       setErrorMsg(null);
@@ -109,24 +110,64 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
       const { w, h, dpr } = measureViewport();
       lastSentResizeRef.current = { w, h };
       try {
-        const tab =
-          openNewTab && urlOverride
-            ? await invoke<CdpTargetTab>("vm_browser_new_tab", {
+        const pageLanguage = localStorage.getItem(`page-language-${profileId}`) ?? "node";
+        let tab: CdpTargetTab;
+        if (openNewTab && urlOverride && reuseExistingHost) {
+          // OAuth/login reuse: navigate an existing tab on the same host instead of
+          // stacking another identical claude.ai login tab on every login click.
+          const existingTabs = await invoke<CdpTargetTab[]>("vm_browser_list_tabs", {
+            profileId,
+          });
+          const targetHost = extractHost(urlOverride);
+          const existing = targetHost
+            ? existingTabs.find((t) => extractHost(t.url) === targetHost)
+            : undefined;
+          if (existing) {
+            tab = await invoke<CdpTargetTab>("vm_browser_connect", {
               profileId,
-              url: urlOverride,
-              viewportWidth: w,
-              viewportHeight: h,
-              deviceScaleFactor: dpr,
-              reuseBlank,
-            })
-            : await invoke<CdpTargetTab>("vm_browser_connect", {
-              profileId,
-              targetId: targetId ?? null,
-              initialUrl: urlOverride ?? "https://claude.ai",
+              targetId: existing.id,
+              initialUrl: null,
+              pageLanguage,
               viewportWidth: w,
               viewportHeight: h,
               deviceScaleFactor: dpr,
             });
+            await invoke("vm_browser_navigate", {
+              profileId,
+              url: urlOverride,
+            });
+          } else {
+            tab = await invoke<CdpTargetTab>("vm_browser_new_tab", {
+              profileId,
+              url: urlOverride,
+              pageLanguage,
+              viewportWidth: w,
+              viewportHeight: h,
+              deviceScaleFactor: dpr,
+              reuseBlank,
+            });
+          }
+        } else if (openNewTab && urlOverride) {
+          tab = await invoke<CdpTargetTab>("vm_browser_new_tab", {
+            profileId,
+            url: urlOverride,
+            pageLanguage,
+            viewportWidth: w,
+            viewportHeight: h,
+            deviceScaleFactor: dpr,
+            reuseBlank,
+          });
+        } else {
+          tab = await invoke<CdpTargetTab>("vm_browser_connect", {
+            profileId,
+            targetId: targetId ?? null,
+            initialUrl: urlOverride ?? "https://claude.ai",
+            pageLanguage,
+            viewportWidth: w,
+            viewportHeight: h,
+            deviceScaleFactor: dpr,
+          });
+        }
         setActiveTabId(tab.id);
         setZoomPct(100);
         const displayUrl =
@@ -188,11 +229,8 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
       if (ev.payload.error) {
         setErrorMsg(ev.payload.error);
       }
-      if (ev.payload.new_target_id) {
-        const newId = ev.payload.new_target_id;
-        refreshTabs();
-        connectBrowser(newId);
-      } else if (ev.payload.tabs_changed) {
+      if (ev.payload.new_target_id || ev.payload.tabs_changed) {
+        // Keep focus on the current page. A site-created tab can be selected from the strip.
         refreshTabs();
       }
     }).then((fn) => {
@@ -206,6 +244,7 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
         initialUrl || "https://claude.ai",
         Boolean(initialUrl),
         true,
+        Boolean(initialUrl),
       );
       if (initialUrl) {
         openedInitialOauthUrlRef.current = initialUrl;
