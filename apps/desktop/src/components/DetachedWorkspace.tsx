@@ -4,6 +4,7 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   Archive,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -119,6 +120,55 @@ const formatSessionTime = (ms: number) => {
   }
   return date.toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 };
+
+const TZ_COUNTRY_PREFIX_MAP: Array<[string, string]> = [
+  ["America/New_York", "US"],
+  ["America/Detroit", "US"],
+  ["America/Chicago", "US"],
+  ["America/Denver", "US"],
+  ["America/Phoenix", "US"],
+  ["America/Los_Angeles", "US"],
+  ["America/Anchorage", "US"],
+  ["Pacific/Honolulu", "US"],
+  ["America/Toronto", "CA"],
+  ["America/Vancouver", "CA"],
+  ["America/Edmonton", "CA"],
+  ["America/Montreal", "CA"],
+  ["Asia/Tokyo", "JP"],
+  ["Asia/Seoul", "KR"],
+  ["Asia/Singapore", "SG"],
+  ["Asia/Taipei", "TW"],
+  ["Asia/Hong_Kong", "HK"],
+  ["Asia/Shanghai", "CN"],
+  ["Asia/Chongqing", "CN"],
+  ["Europe/London", "GB"],
+  ["Europe/Berlin", "DE"],
+  ["Europe/Paris", "FR"],
+  ["Europe/Amsterdam", "NL"],
+  ["Europe/Madrid", "ES"],
+  ["Europe/Rome", "IT"],
+  ["Europe/Zurich", "CH"],
+  ["Europe/Stockholm", "SE"],
+  ["Europe/Warsaw", "PL"],
+  ["Europe/Dublin", "IE"],
+  ["Australia/Sydney", "AU"],
+  ["Australia/Melbourne", "AU"],
+  ["Pacific/Auckland", "NZ"],
+];
+
+function inferConfiguredCountryCode(fingerprint: ProfileView["fingerprint"]): string {
+  const tz = (fingerprint?.timezone || "").trim();
+  for (const [prefix, code] of TZ_COUNTRY_PREFIX_MAP) {
+    if (tz.toLowerCase() === prefix.toLowerCase()) return code;
+  }
+  const locale = (fingerprint?.locale || "").trim();
+  const localeMatch = locale.match(/[_-]([A-Za-z]{2})(?:\.|$)/);
+  if (localeMatch) return localeMatch[1].toUpperCase();
+  const accept = (fingerprint?.accept_language || "").split(",")[0]?.trim() || "";
+  const acceptMatch = accept.match(/[-_]([A-Za-z]{2})(?:;|$)/);
+  if (acceptMatch) return acceptMatch[1].toUpperCase();
+  return "";
+}
 
 function RunningSessionDots() {
   return (
@@ -1428,6 +1478,20 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const vmDisplayTitle =
     vmIndex >= 0 ? `#${vmIndex + 1} ${displayVmName(profile.name)}` : displayVmName(profile.name);
   const exitIpText = (runtime?.vm.exit_ip || profile.last_exit_ip || "").trim();
+  const configuredCountry = inferConfiguredCountryCode(profile.fingerprint);
+  const actualCountry = (profile.last_country_code || "").trim().toUpperCase();
+  const ipCountryMatched =
+    Boolean(exitIpText) &&
+    Boolean(actualCountry) &&
+    Boolean(configuredCountry) &&
+    actualCountry === configuredCountry;
+  const ipCountryTitle = !exitIpText
+    ? "点击刷新检测出口 IP"
+    : ipCountryMatched
+      ? `出口 IP：${exitIpText}（国家 ${actualCountry} 与设定地区一致 · 点击复制）`
+      : actualCountry && configuredCountry
+        ? `出口 IP：${exitIpText}（警告：出口国家 ${actualCountry} 与设定地区 ${configuredCountry} 不一致 · 点击复制）`
+        : `出口 IP：${exitIpText}（尚未校验出口国家一致性 · 点击复制）`;
 
   return (
     <div className="h-full w-full flex flex-col bg-white text-[#1F1E1D] select-none overflow-hidden">
@@ -1457,10 +1521,17 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
               notify("正在检测出口 IP…");
             }
           }}
-          title={exitIpText ? `当前出口 IP：${exitIpText}（点击复制）` : "点击刷新检测出口 IP"}
-          className="titlebar-no-drag inline-flex items-center rounded-full border-[1.5px] border-[#D97757] bg-white px-3 py-[2px] text-[12px] font-mono font-medium tabular-nums text-[#D97757] hover:bg-[#FFF7F4] transition cursor-pointer"
+          title={ipCountryTitle}
+          className="titlebar-no-drag inline-flex items-center gap-1.5 rounded-full border-[1.5px] border-[#D97757] bg-white px-3 py-[2px] text-[12px] font-mono font-medium tabular-nums text-[#D97757] hover:bg-[#FFF7F4] transition cursor-pointer"
         >
-          {exitIpText || (profile.static_proxy_enabled ? "IP 检测中" : "本机直连")}
+          <span>{exitIpText || (profile.static_proxy_enabled ? "IP 检测中" : "本机直连")}</span>
+          {ipCountryMatched ? (
+            <Check className="w-3.5 h-3.5 text-[#1D7A4C] stroke-[2.8] shrink-0" />
+          ) : (
+            <span className="font-sans font-bold text-[12.5px] leading-none text-[#D97706] shrink-0">
+              !
+            </span>
+          )}
         </button>
       </div>
 

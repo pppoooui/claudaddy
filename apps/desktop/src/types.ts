@@ -35,6 +35,8 @@ export interface ProfileView {
   last_exit_ip: string | null;
   last_country_code: string | null;
   last_timezone: string | null;
+  last_ip_isp?: string | null;
+  last_ip_is_isp?: boolean | null;
   shared_dirs: string[];
   project_mounts: { host_path: string; guest_path: string; guest_name: string }[];
   vm_cpus: number;
@@ -160,6 +162,9 @@ export interface ProxyProbeResult {
   country: string | null;
   country_code: string | null;
   timezone: string | null;
+  isp?: string | null;
+  org?: string | null;
+  is_isp?: boolean | null;
   error: string | null;
 }
 

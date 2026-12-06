@@ -75,6 +75,44 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
             </label>
           </div>
 
+          {/* Dedicated Current Selected Node / IP Summary Row (visible immediately without probing) */}
+          {activeProfile.static_proxy_enabled && activeProfile.static_proxy_preview && (
+            <div className="rounded-xl border border-[#E6E4DD] bg-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1 flex items-center gap-2">
+                <span className="shrink-0 inline-flex items-center rounded-full bg-[#FDF3EF] border border-[#F2CFC2] px-2 py-0.5 text-[10.5px] font-medium text-[#B85435]">
+                  当前已选
+                </span>
+                <span
+                  className="text-[12px] font-mono font-medium text-[#1F1E1D] truncate"
+                  title={activeProfile.static_proxy_preview}
+                >
+                  {activeProfile.static_proxy_preview}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0 text-[11px] font-mono">
+                {(probeResult?.exit_ip ?? activeProfile.last_exit_ip) && (
+                  <span className="rounded-md bg-[#F5F4F0] px-2 py-0.5 text-[#3D3A36]">
+                    出口 {probeResult?.exit_ip ?? activeProfile.last_exit_ip}
+                    {(probeResult?.country_code ?? activeProfile.last_country_code)
+                      ? ` · ${probeResult?.country_code ?? activeProfile.last_country_code}`
+                      : ""}
+                  </span>
+                )}
+                {(probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === true ? (
+                  <span className="inline-flex items-center gap-0.5 rounded-md bg-[#EDF7F0] border border-[#CBEAD5] px-2 py-0.5 text-[#1D7A4C] font-sans font-medium">
+                    住宅 ISP
+                    <Check className="w-3 h-3 stroke-[2.6]" />
+                  </span>
+                ) : (probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === false ? (
+                  <span className="inline-flex items-center gap-0.5 rounded-md bg-[#FFF8EB] border border-[#F2D59B] px-2 py-0.5 text-[#9A6700] font-sans font-medium">
+                    服务器 IP
+                    <Check className="w-3 h-3 stroke-[2.6]" />
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          )}
+
           <div>
             <label className="flex items-center justify-between gap-2 text-[12px] text-[#57544F] mb-1.5">
               <span>
@@ -193,6 +231,24 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
 
                 {subNodes.length > 0 && (
                   <div className="pt-2 border-t border-[#F0EFEA] space-y-2">
+                    {activeProfile.static_proxy_enabled && activeProfile.static_proxy_preview && (
+                      <div className="rounded-lg border border-[#F2CFC2] bg-[#FFFBF9] px-3 py-1.5 flex items-center justify-between gap-2 text-[11.5px]">
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span className="shrink-0 font-medium text-[#B85435]">当前选中：</span>
+                          <span
+                            className="font-mono text-[#1F1E1D] truncate"
+                            title={activeProfile.static_proxy_preview}
+                          >
+                            {activeProfile.static_proxy_preview}
+                          </span>
+                        </div>
+                        {(probeResult?.exit_ip ?? activeProfile.last_exit_ip) && (
+                          <span className="shrink-0 font-mono text-[11px] text-[#57544F]">
+                            {probeResult?.exit_ip ?? activeProfile.last_exit_ip}
+                          </span>
+                        )}
+                      </div>
+                    )}
                     <div className="flex items-center gap-2">
                       <div className="relative flex-1">
                         <Search className="w-3.5 h-3.5 text-[#8E8A82] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -219,10 +275,14 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                         filteredSubNodes.map((node, idx) => {
                           const busy =
                             applyingNodeUri === node.raw_uri;
+                          const isCurrent =
+                            activeProfile.static_proxy_enabled &&
+                            Boolean(activeProfile.static_proxy_preview) &&
+                            activeProfile.static_proxy_preview === node.redacted_preview;
                           return (
                             <div
                               key={`${node.raw_uri}-${idx}`}
-                              className="flex items-center justify-between gap-2.5 px-3 py-2 hover:bg-white transition"
+                              className={`flex items-center justify-between gap-2.5 px-3 py-2 transition ${isCurrent ? "bg-[#FFF8F5]" : "hover:bg-white"}`}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="flex items-center gap-1.5">
@@ -235,6 +295,12 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                                   >
                                     {node.name}
                                   </span>
+                                  {isCurrent && (
+                                    <span className="inline-flex items-center gap-0.5 rounded-full bg-[#EDF7F0] border border-[#CBEAD5] px-1.5 py-0.5 text-[9.5px] font-medium text-[#1D7A4C] shrink-0">
+                                      <Check className="w-2.5 h-2.5 stroke-[2.8]" />
+                                      当前
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[10px] font-mono text-[#8E8A82] truncate mt-0.5">
                                   {node.server}:{node.port}
@@ -246,9 +312,12 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                                 onClick={() =>
                                   handleApplySubscriptionNode(node)
                                 }
-                                className="shrink-0 rounded-lg bg-[#D97757] hover:bg-[#C76545] disabled:opacity-50 text-white px-2.5 py-1 text-[11px] font-medium transition cursor-pointer"
+                                className={`shrink-0 rounded-lg disabled:opacity-50 px-2.5 py-1 text-[11px] font-medium transition cursor-pointer ${isCurrent
+                                  ? "border border-[#D97757] bg-white text-[#D97757] hover:bg-[#FFF5F1]"
+                                  : "bg-[#D97757] hover:bg-[#C76545] text-white"
+                                }`}
                               >
-                                {busy ? "切换中…" : "选用并保存"}
+                                {busy ? "切换中…" : isCurrent ? "重新应用" : "选用并保存"}
                               </button>
                             </div>
                           );
@@ -373,6 +442,19 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
               <span className="text-[#D97757]">
                 {activeProfile.fingerprint.timezone}
               </span>
+            </div>
+            <div>
+              IP 类型：
+              {(probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === true ? (
+                <span className="text-[#1D7A4C] font-sans font-medium">住宅 / ISP IP</span>
+              ) : (probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === false ? (
+                <span className="text-[#9A6700] font-sans font-medium">服务器 / 机房 IP</span>
+              ) : (
+                "—"
+              )}
+            </div>
+            <div className="truncate" title={probeResult?.isp ?? probeResult?.org ?? activeProfile.last_ip_isp ?? ""}>
+              运营商：{probeResult?.isp ?? probeResult?.org ?? activeProfile.last_ip_isp ?? "—"}
             </div>
           </div>
 

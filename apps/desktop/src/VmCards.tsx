@@ -84,9 +84,13 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
           {
             label: pDirectMode ? "直连" : "IP",
             ok: pProxyReady || pDirectMode,
-            warnOnly: pDirectMode,
+            warnOnly: pDirectMode || (pProxyReady && p.last_ip_is_isp !== true),
             title: pProxyReady
-              ? `独立代理 IP 已启用 (${p.last_exit_ip ?? p.static_proxy_preview})`
+              ? p.last_ip_is_isp === true
+                ? `住宅 / ISP IP 已启用 (${p.last_exit_ip ?? p.static_proxy_preview}${p.last_ip_isp ? ` · ${p.last_ip_isp}` : ""})`
+                : p.last_ip_is_isp === false
+                  ? `服务器 / 机房 IP 已启用 (${p.last_exit_ip ?? p.static_proxy_preview}${p.last_ip_isp ? ` · ${p.last_ip_isp}` : ""})`
+                  : `代理节点已启用 (${p.last_exit_ip ?? p.static_proxy_preview}，点击测速确认是否住宅 ISP)`
               : pDirectMode
                 ? "已二次确认本机网络直连"
                 : "尚未选择联网方式（点击设置静态/服务器 IP 或本机直连）",

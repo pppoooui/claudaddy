@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.1.6"
+VERSION="1.1.7"
 APP_NAME="Claudaddy"
 BUILD_NUM="${VERSION}.$(date +%Y%m%d%H%M)"
 BUNDLE_VM_IMAGE="${CLAUDADDY_BUNDLE_VM_IMAGE:-1}"

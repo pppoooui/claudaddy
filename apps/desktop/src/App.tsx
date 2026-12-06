@@ -207,41 +207,44 @@ export default function App() {
       {/* Left Sidebar — Clean Claude Desktop Light Style (Image 5) */}
       {sidebarOpen && (
         <aside className="w-[286px] shrink-0 flex flex-col bg-[#F5F4F0] border-r border-[#E6E4DD]">
-          {/* macOS Traffic-Light Safe Header */}
-          <div className="h-11 pl-[76px] pr-2.5 flex items-center justify-between titlebar-drag shrink-0">
+          {/* macOS Traffic-Light Safe Header (38px aligned with traffic lights, matching secondary window) */}
+          <div
+            data-tauri-drag-region
+            className="h-[38px] pl-[78px] pr-2.5 flex items-center justify-between border-b border-[#E6E4DD]/80 titlebar-drag shrink-0"
+          >
             <button
               type="button"
               onClick={() => setSidebarOpen(false)}
               title="收起侧栏"
-              className="titlebar-no-drag p-1.5 rounded-lg text-[#6B6862] hover:bg-[#EAE8E1] hover:text-[#1F1E1D] transition cursor-pointer"
+              className="titlebar-no-drag p-1 rounded-md text-[#6B6862] hover:bg-[#EAE8E1] hover:text-[#1F1E1D] transition cursor-pointer"
             >
-              <PanelLeft className="w-4 h-4" />
+              <PanelLeft className="w-[15px] h-[15px]" />
             </button>
 
-            {/* Graphical Code / Raw Terminal Segmented Pill (matching Image 5 top-right pill) */}
-            <div className="titlebar-no-drag inline-flex items-center rounded-lg bg-[#EAE8E1] p-0.5">
+            {/* Graphical Code / Raw Terminal Segmented Pill */}
+            <div className="titlebar-no-drag inline-flex items-center rounded-full bg-[#EAE8E1] p-[2px]">
               <button
                 type="button"
                 onClick={() => setViewMode("gui")}
                 title="图形工作区（类似 Claude Desktop）"
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition cursor-pointer ${viewMode === "gui"
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-[3px] text-[11.5px] leading-none font-medium transition cursor-pointer ${viewMode === "gui"
                     ? "bg-white text-[#1F1E1D] shadow-2xs"
                     : "text-[#6B6862] hover:text-[#1F1E1D]"
                   }`}
               >
-                <Code2 className="w-3.5 h-3.5" />
+                <Code2 className="w-3 h-3" />
                 工作区
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode("terminal")}
                 title="原始命令行终端"
-                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition cursor-pointer ${viewMode === "terminal"
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-[3px] text-[11.5px] leading-none font-medium transition cursor-pointer ${viewMode === "terminal"
                     ? "bg-white text-[#1F1E1D] shadow-2xs"
                     : "text-[#6B6862] hover:text-[#1F1E1D]"
                   }`}
               >
-                <TerminalIcon className="w-3.5 h-3.5" />
+                <TerminalIcon className="w-3 h-3" />
                 终端
               </button>
             </div>

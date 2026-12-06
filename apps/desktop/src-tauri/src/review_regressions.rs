@@ -42,6 +42,9 @@ fn probe_merges_into_latest_existing_profile() {
         timezone: Some("Asia/Singapore".into()),
         latency_ms: 5,
         country: None,
+        isp: None,
+        org: None,
+        is_isp: None,
         error: None,
     };
     let save = || {

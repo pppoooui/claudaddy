@@ -158,6 +158,12 @@ async fn save_static_proxy_settings(
             Ok(_) => profile.static_proxy.raw_spec = None,
             Err(e) => return Err(format!("系统凭据存储失败：{e}")),
         }
+        // Clear stale exit telemetry whenever the proxy node/spec changes
+        profile.static_proxy.last_exit_ip = None;
+        profile.static_proxy.last_country_code = None;
+        profile.static_proxy.last_timezone = None;
+        profile.static_proxy.last_ip_isp = None;
+        profile.static_proxy.last_ip_is_isp = None;
     }
 
     // Start/validate sing-box bridge BEFORE updating running proxies so bad nodes fail fast with a clear error
@@ -215,6 +221,8 @@ fn merge_probe_result(
     stored.last_exit_ip = result.exit_ip.clone();
     stored.last_country_code = result.country_code.clone();
     stored.last_timezone = result.timezone.clone();
+    stored.last_ip_isp = result.isp.clone().or_else(|| result.org.clone());
+    stored.last_ip_is_isp = result.is_isp;
     Ok(())
 }
 

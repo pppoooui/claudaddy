@@ -179,6 +179,10 @@ pub struct StaticProxyConfig {
     pub last_country_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip_isp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip_is_isp: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -195,6 +199,8 @@ impl Default for StaticProxyConfig {
             last_exit_ip: None,
             last_country_code: None,
             last_timezone: None,
+            last_ip_isp: None,
+            last_ip_is_isp: None,
         }
     }
 }

@@ -90,7 +90,7 @@
 
 ## 快速安装（macOS Apple Silicon）
 
-1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.6_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
+1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.7_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
 2. 双击打开 DMG，将 `Claudaddy.app` 拖入「应用程序」。
 3. 首次打开若 macOS Gatekeeper 提示「无法验证开发者」（当前开源版为 ad-hoc 签名），在终端执行一次即可放行：
    ```bash
@@ -129,7 +129,7 @@ cd apps/desktop && npm ci && npm run build
 ./scripts/package_macos_dmg.sh
 ```
 
-打包产物与 SHA-256 校验文件位于 `dist/Claudaddy_1.1.6_aarch64.dmg`。
+打包产物与 SHA-256 校验文件位于 `dist/Claudaddy_1.1.7_aarch64.dmg`。
 
 ---
 

@@ -66,8 +66,11 @@ export function WorkspaceCanvas({ boot, selectedDir, handleSelectDirectory, side
   return (<>
     {/* Right Main Canvas — 100% Calm White Workspace */}
     <main className="flex-1 min-w-0 flex flex-col bg-white">
-      {/* Ultra-clean Top Header (matching Image 1) */}
-      <header className="h-11 shrink-0 px-4 border-b border-[#EFECE6] flex items-center titlebar-drag bg-white">
+      {/* Ultra-clean Top Header (38px aligned with sidebar top bar & macOS traffic lights) */}
+      <header
+        data-tauri-drag-region
+        className="h-[38px] shrink-0 px-4 border-b border-[#EFECE6] flex items-center titlebar-drag bg-white"
+      >
         <div
           className={`flex items-center gap-2 min-w-0 ${sidebarOpen ? "" : "pl-[68px]"
             }`}

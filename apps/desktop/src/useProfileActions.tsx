@@ -251,9 +251,24 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
       setKillSwitch(true);
       setProxySpecInput("");
       setDirectNetStep(0);
+      setProbeResult(null);
       notify(
         `已为「${displayVmName(activeProfile.name)}」启用节点：${node.name}（实时热生效）`,
       );
+      // Silently probe exit IP, country, and ISP/server type in the background
+      const targetId = activeProfile.id;
+      void invoke<ProxyProbeResult>("probe_profile_proxy", {
+        profileId: targetId,
+      })
+        .then(async (res) => {
+          if (currentProfile.current === targetId) {
+            setProbeResult(res);
+          }
+          await loadBootstrap();
+        })
+        .catch(() => {
+          // Non-fatal background probe
+        });
     } catch (err) {
       notify(`节点启用失败: ${String(err)}`, true);
     } finally {
