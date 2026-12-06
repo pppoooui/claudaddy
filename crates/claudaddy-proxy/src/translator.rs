@@ -133,8 +133,14 @@ impl Translator for OpenAiCompatibleTranslator {
             .map_err(|e| ProxyError::TranslatorHttp(e.to_string()))?;
 
         let sys_prompt = Self::system_prompt(req);
+        let trimmed_model = self.config.model.trim();
+        let normalized_model = if trimmed_model.to_ascii_lowercase().starts_with("deepseek") {
+            trimmed_model.to_ascii_lowercase()
+        } else {
+            trimmed_model.to_string()
+        };
         let payload = ChatCompletionReq {
-            model: &self.config.model,
+            model: &normalized_model,
             temperature: 0.1,
             stream: false,
             messages: [

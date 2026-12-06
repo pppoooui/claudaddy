@@ -441,6 +441,48 @@ fn stage_attachment(host_dir: String, source_path: String) -> Result<String, Str
     Ok(destination.to_string_lossy().to_string())
 }
 
+#[tauri::command]
+fn stage_attachment_bytes(
+    host_dir: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("附件内容为空".into());
+    }
+    if bytes.len() > 25 * 1024 * 1024 {
+        return Err("附件不能超过 25MB".into());
+    }
+    let directory = PathBuf::from(&host_dir);
+    if !directory.is_dir() {
+        return Err("项目目录不存在".into());
+    }
+    let safe_name: String = file_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let final_name = if safe_name.trim_matches('.').is_empty() {
+        "pasted-image.png".to_string()
+    } else {
+        safe_name
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let folder = directory.join(".claudaddy-attachments");
+    std::fs::create_dir_all(&folder).map_err(|e| format!("创建附件目录失败: {e}"))?;
+    let destination = folder.join(format!("{stamp}-{final_name}"));
+    std::fs::write(&destination, &bytes).map_err(|e| format!("保存附件失败: {e}"))?;
+    Ok(destination.to_string_lossy().to_string())
+}
+
 /// Translate short, display-only strings (TodoWrite labels, etc.) into the
 /// profile's configured target language. This reuses the running proxy's
 /// translation engine and SQLite cache when available, never mutates tool JSON,
@@ -606,6 +648,7 @@ pub fn run() {
             translate_ui_texts,
             translate_prompt,
             stage_attachment,
+            stage_attachment_bytes,
             install_browser_translation_extensions,
             vm_agent_status,
             vm_agent_install_claude,
@@ -615,6 +658,14 @@ pub fn run() {
             vm_agent_auth_logout,
             vm_agent_list_sessions,
             vm_agent_get_session,
+            vm_agent_delete_session,
+            vm_agent_list_models,
+            vm_agent_account_usage,
+            vm_agent_list_plugins,
+            vm_agent_toggle_mcp,
+            vm_agent_add_mcp,
+            vm_agent_remove_mcp,
+            vm_agent_plugin_cli,
             vm_agent_chat_send,
             vm_agent_chat_abort,
             vm_browser_connect,

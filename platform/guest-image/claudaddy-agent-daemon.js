@@ -386,6 +386,486 @@ async function setupSSH(key) {
   return {host:publicHost.stdout,projects:statusMod.listWorkspaceProjects()};
 }
 
+const CLAUDE_JSON_PATH = "/root/.claude.json";
+const CLAUDE_SETTINGS_PATH = "/root/.claude/settings.json";
+const CLAUDE_INSTALLED_PLUGINS_PATH = "/root/.claude/plugins/installed_plugins.json";
+const CLAUDE_SKILLS_DIR = "/root/.claude/skills";
+const CLAUDE_COMMANDS_DIR = "/root/.claude/commands";
+const MANAGED_MCP_NAMES = new Set(["chrome-devtools", "playwright", "claudaddy-apple-bridge"]);
+
+function readJsonFileSafe(filePath, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+function writeJsonAtomic(filePath, data) {
+  const pathMod = require("path");
+  fs.mkdirSync(pathMod.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  const fd = fs.openSync(tmp, "w", 0o600);
+  try {
+    fs.writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, filePath);
+}
+
+function listPluginsState() {
+  const pathMod = require("path");
+  const claudeCfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
+  const settings = readJsonFileSafe(CLAUDE_SETTINGS_PATH, {});
+  const installedRaw = readJsonFileSafe(CLAUDE_INSTALLED_PLUGINS_PATH, {});
+
+  const enabledMcp =
+    claudeCfg && typeof claudeCfg.mcpServers === "object" && !Array.isArray(claudeCfg.mcpServers)
+      ? claudeCfg.mcpServers
+      : {};
+  const disabledMcp =
+    claudeCfg &&
+    typeof claudeCfg.claudaddyDisabledMcpServers === "object" &&
+    !Array.isArray(claudeCfg.claudaddyDisabledMcpServers)
+      ? claudeCfg.claudaddyDisabledMcpServers
+      : {};
+
+  const mcpServers = [];
+  const seenMcp = new Set();
+  for (const [name, cfg] of Object.entries(enabledMcp)) {
+    seenMcp.add(name);
+    mcpServers.push({
+      name,
+      enabled: true,
+      managed: MANAGED_MCP_NAMES.has(name),
+      transport: cfg && typeof cfg.url === "string" ? String(cfg.type || "http") : "stdio",
+      command: cfg && typeof cfg.command === "string" ? cfg.command : "",
+      args: cfg && Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+      url: cfg && typeof cfg.url === "string" ? cfg.url : "",
+    });
+  }
+  for (const [name, cfg] of Object.entries(disabledMcp)) {
+    if (seenMcp.has(name)) continue;
+    mcpServers.push({
+      name,
+      enabled: false,
+      managed: MANAGED_MCP_NAMES.has(name),
+      transport: cfg && typeof cfg.url === "string" ? String(cfg.type || "http") : "stdio",
+      command: cfg && typeof cfg.command === "string" ? cfg.command : "",
+      args: cfg && Array.isArray(cfg.args) ? cfg.args.map(String) : [],
+      url: cfg && typeof cfg.url === "string" ? cfg.url : "",
+    });
+  }
+  mcpServers.sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name));
+
+  const enabledMap =
+    settings && typeof settings.enabledPlugins === "object" && !Array.isArray(settings.enabledPlugins)
+      ? settings.enabledPlugins
+      : {};
+  const pluginEntries =
+    installedRaw && typeof installedRaw.plugins === "object" && !Array.isArray(installedRaw.plugins)
+      ? installedRaw.plugins
+      : installedRaw && typeof installedRaw === "object" && !Array.isArray(installedRaw)
+        ? installedRaw
+        : {};
+  const plugins = [];
+  const seenPlugins = new Set();
+  for (const [id, meta] of Object.entries(pluginEntries)) {
+    if (!id || id === "version") continue;
+    seenPlugins.add(id);
+    const entry = Array.isArray(meta) ? meta[0] || {} : meta || {};
+    plugins.push({
+      id,
+      version: typeof entry.version === "string" ? entry.version : "",
+      scope: typeof entry.scope === "string" ? entry.scope : "user",
+      enabled: enabledMap[id] !== false,
+      installed_at: typeof entry.installedAt === "string" ? entry.installedAt : "",
+    });
+  }
+  for (const [id, enabled] of Object.entries(enabledMap)) {
+    if (seenPlugins.has(id)) continue;
+    plugins.push({
+      id,
+      version: "",
+      scope: "settings",
+      enabled: Boolean(enabled),
+      installed_at: "",
+    });
+  }
+
+  const skills = [];
+  try {
+    if (fs.existsSync(CLAUDE_SKILLS_DIR)) {
+      for (const ent of fs.readdirSync(CLAUDE_SKILLS_DIR, { withFileTypes: true })) {
+        if (ent.name.startsWith(".")) continue;
+        if (ent.isDirectory() || ent.name.endsWith(".md")) {
+          skills.push({
+            name: ent.name.replace(/\.md$/, ""),
+            kind: "skill",
+            path: pathMod.join(CLAUDE_SKILLS_DIR, ent.name),
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore missing skills dir
+  }
+  try {
+    if (fs.existsSync(CLAUDE_COMMANDS_DIR)) {
+      for (const ent of fs.readdirSync(CLAUDE_COMMANDS_DIR, { withFileTypes: true })) {
+        if (ent.name.startsWith(".") || !ent.name.endsWith(".md")) continue;
+        skills.push({
+          name: `/${ent.name.replace(/\.md$/, "")}`,
+          kind: "command",
+          path: pathMod.join(CLAUDE_COMMANDS_DIR, ent.name),
+        });
+      }
+    }
+  } catch {
+    // Ignore missing commands dir
+  }
+
+  return { mcp_servers: mcpServers, plugins, skills };
+}
+
+function toggleMcpServer(name, enabled) {
+  const trimmed = String(name || "").trim();
+  if (!trimmed) throw new Error("缺少 MCP 服务名称");
+  const cfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
+  const active =
+    cfg.mcpServers && typeof cfg.mcpServers === "object" && !Array.isArray(cfg.mcpServers)
+      ? { ...cfg.mcpServers }
+      : {};
+  const disabled =
+    cfg.claudaddyDisabledMcpServers &&
+    typeof cfg.claudaddyDisabledMcpServers === "object" &&
+    !Array.isArray(cfg.claudaddyDisabledMcpServers)
+      ? { ...cfg.claudaddyDisabledMcpServers }
+      : {};
+
+  if (enabled) {
+    if (disabled[trimmed]) {
+      active[trimmed] = disabled[trimmed];
+      delete disabled[trimmed];
+    }
+  } else if (active[trimmed]) {
+    disabled[trimmed] = active[trimmed];
+    delete active[trimmed];
+  }
+  writeJsonAtomic(CLAUDE_JSON_PATH, {
+    ...cfg,
+    mcpServers: active,
+    claudaddyDisabledMcpServers: disabled,
+  });
+  return listPluginsState();
+}
+
+function addMcpServer(body) {
+  const name = String(body.name || "").trim();
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(name)) {
+    throw new Error("MCP 名称仅支持字母、数字、点、横线和下划线（1-64 字符）");
+  }
+  const transport = String(body.transport || "stdio").trim();
+  let entry;
+  if (transport === "http" || transport === "sse") {
+    const url = String(body.url || "").trim();
+    if (!/^https?:\/\//i.test(url)) throw new Error("远程 MCP 地址必须以 http:// 或 https:// 开头");
+    entry = { type: transport, url };
+  } else {
+    const command = String(body.command || "").trim();
+    if (!command) throw new Error("请输入启动命令（例如 npx / uvx / python3）");
+    const args = Array.isArray(body.args)
+      ? body.args.map((a) => String(a).trim()).filter(Boolean)
+      : String(body.args || "")
+          .split(/\s+/)
+          .map((a) => a.trim())
+          .filter(Boolean);
+    entry = { command, args };
+  }
+
+  const cfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
+  const active =
+    cfg.mcpServers && typeof cfg.mcpServers === "object" && !Array.isArray(cfg.mcpServers)
+      ? { ...cfg.mcpServers }
+      : {};
+  const disabled =
+    cfg.claudaddyDisabledMcpServers &&
+    typeof cfg.claudaddyDisabledMcpServers === "object" &&
+    !Array.isArray(cfg.claudaddyDisabledMcpServers)
+      ? { ...cfg.claudaddyDisabledMcpServers }
+      : {};
+  active[name] = entry;
+  delete disabled[name];
+  writeJsonAtomic(CLAUDE_JSON_PATH, {
+    ...cfg,
+    mcpServers: active,
+    claudaddyDisabledMcpServers: disabled,
+  });
+  return listPluginsState();
+}
+
+function removeMcpServer(name) {
+  const trimmed = String(name || "").trim();
+  if (!trimmed) throw new Error("缺少 MCP 服务名称");
+  const cfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
+  const active =
+    cfg.mcpServers && typeof cfg.mcpServers === "object" && !Array.isArray(cfg.mcpServers)
+      ? { ...cfg.mcpServers }
+      : {};
+  const disabled =
+    cfg.claudaddyDisabledMcpServers &&
+    typeof cfg.claudaddyDisabledMcpServers === "object" &&
+    !Array.isArray(cfg.claudaddyDisabledMcpServers)
+      ? { ...cfg.claudaddyDisabledMcpServers }
+      : {};
+  delete active[trimmed];
+  delete disabled[trimmed];
+  writeJsonAtomic(CLAUDE_JSON_PATH, {
+    ...cfg,
+    mcpServers: active,
+    claudaddyDisabledMcpServers: disabled,
+  });
+  return listPluginsState();
+}
+
+async function runPluginCli(body) {
+  const action = String(body.action || "").trim();
+  const target = String(body.target || "").trim();
+  if (!["install", "uninstall", "enable", "disable"].includes(action)) {
+    throw new Error("不支持的插件操作");
+  }
+  if (!target || target.length > 180 || /[\r\n]/.test(target)) {
+    throw new Error("无效的插件名称或来源");
+  }
+  const env = statusMod.loadRuntimeEnv();
+  const res = await statusMod.execFileAsync("claude", ["plugin", action, target], env, 60000);
+  if (!res.ok) {
+    throw new Error(stripAnsi((res.stderr || res.stdout || "").trim()) || `claude plugin ${action} 失败`);
+  }
+  return {
+    ok: true,
+    output: stripAnsi((res.stdout || res.stderr || "").trim()),
+    state: listPluginsState(),
+  };
+}
+
+const DEFAULT_CLAUDE_MODELS = [
+  { id: "opus", label: "Opus (最新)", family: "opus", primary: true },
+  { id: "sonnet", label: "Sonnet (最新)", family: "sonnet", primary: true },
+  { id: "fable", label: "Fable (最新)", family: "fable", primary: true },
+  { id: "haiku", label: "Haiku (最新)", family: "haiku", primary: true },
+  { id: "claude-opus-5-5", label: "Opus 5.5", family: "opus", primary: false },
+  { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "sonnet", primary: false },
+  { id: "claude-fable-5-2", label: "Fable 5.2", family: "fable", primary: false },
+  { id: "claude-haiku-5-5", label: "Haiku 5.5", family: "haiku", primary: false },
+  { id: "claude-haiku-4-5", label: "Haiku 4.5", family: "haiku", primary: false },
+];
+
+function formatClaudeModelLabel(id) {
+  if (!id || typeof id !== "string") return "";
+  const lower = id.toLowerCase();
+  if (lower === "opus") return "Opus (最新)";
+  if (lower === "sonnet") return "Sonnet (最新)";
+  if (lower === "fable") return "Fable (最新)";
+  if (lower === "haiku") return "Haiku (最新)";
+  if (!lower.startsWith("claude-")) return id;
+  const parts = lower.slice("claude-".length).split("-");
+  const family = parts[0];
+  if (!family) return id;
+  const nums = [];
+  for (let i = 1; i < parts.length; i += 1) {
+    if (/^\d{1,2}$/.test(parts[i])) nums.push(parts[i]);
+    else break;
+  }
+  const cap = family.charAt(0).toUpperCase() + family.slice(1);
+  return nums.length > 0 ? `${cap} ${nums.join(".")}` : cap;
+}
+
+function readClaudeOauthToken() {
+  const creds = readJsonFileSafe("/root/.claude/.credentials.json", null);
+  const oauth = creds && creds.claudeAiOauth;
+  if (oauth && typeof oauth.accessToken === "string" && oauth.accessToken.trim()) {
+    return oauth.accessToken.trim();
+  }
+  return "";
+}
+
+function fetchJsonHttp(urlStr, headers, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const mod = u.protocol === "https:" ? require("https") : http;
+    const req = mod.request(
+      u,
+      { method: "GET", headers, timeout: timeoutMs },
+      (resp) => {
+        const chunks = [];
+        resp.on("data", (c) => chunks.push(c));
+        resp.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (resp.statusCode >= 200 && resp.statusCode < 300) {
+            try {
+              resolve(JSON.parse(text));
+            } catch (e) {
+              reject(e);
+            }
+          } else {
+            reject(new Error(`HTTP ${resp.statusCode}`));
+          }
+        });
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("timeout"));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function listAvailableModels() {
+  const env = statusMod.loadRuntimeEnv();
+  const baseUrl = String(env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
+  const apiKey = String(env.ANTHROPIC_API_KEY || "").trim();
+  const oauthToken = readClaudeOauthToken();
+
+  let apiModels = [];
+  let source = "default";
+
+  const headers = {
+    "anthropic-version": "2023-06-01",
+    Accept: "application/json",
+  };
+  if (apiKey) {
+    headers["x-api-key"] = apiKey;
+  } else if (oauthToken) {
+    headers.Authorization = `Bearer ${oauthToken}`;
+    headers["anthropic-beta"] = "oauth-2025-04-20";
+  }
+
+  if (apiKey || oauthToken) {
+    try {
+      const data = await fetchJsonHttp(`${baseUrl}/v1/models?limit=100`, headers, 7000);
+      if (data && Array.isArray(data.data)) {
+        apiModels = data.data
+          .map((item) => {
+            const id = String(item.id || "").trim();
+            if (!id) return null;
+            const rawDisplay = typeof item.display_name === "string" && item.display_name.trim()
+              ? item.display_name.replace(/^Claude\s+/i, "").trim()
+              : formatClaudeModelLabel(id);
+            const familyMatch = id.toLowerCase().match(/^claude-([a-z]+)/);
+            return {
+              id,
+              label: rawDisplay || formatClaudeModelLabel(id),
+              family: familyMatch ? familyMatch[1] : "other",
+            };
+          })
+          .filter(Boolean);
+        if (apiModels.length > 0) source = "api";
+      }
+    } catch {
+      // Fallback to curated latest aliases + known IDs below
+    }
+  }
+
+  if (apiModels.length > 0) {
+    // Promote newest model per family (opus, sonnet, fable, haiku) as primary, rest in "more"
+    const seenPrimaryFamily = new Set();
+    const primary = [];
+    const more = [];
+    const familyOrder = ["opus", "sonnet", "fable", "haiku"];
+    for (const fam of familyOrder) {
+      const match = apiModels.find((m) => m.family === fam);
+      if (match) {
+        seenPrimaryFamily.add(match.id);
+        primary.push({ ...match, primary: true });
+      }
+    }
+    for (const m of apiModels) {
+      if (!seenPrimaryFamily.has(m.id)) {
+        more.push({ ...m, primary: false });
+      }
+    }
+    for (const alias of DEFAULT_CLAUDE_MODELS.slice(0, 4)) {
+      more.push({ ...alias, primary: false });
+    }
+    return { source, models: [...primary, ...more] };
+  }
+
+  // Fallback when API /v1/models is unavailable: show versioned primary + aliases in more
+  return {
+    source,
+    models: [
+      { id: "opus", label: "Opus 5.5", family: "opus", primary: true },
+      { id: "sonnet", label: "Sonnet 5.5", family: "sonnet", primary: true },
+      { id: "fable", label: "Fable 5.2", family: "fable", primary: true },
+      { id: "haiku", label: "Haiku 5.5", family: "haiku", primary: true },
+      ...DEFAULT_CLAUDE_MODELS.slice(4),
+    ],
+  };
+}
+
+let cachedUsage = null;
+let cachedUsageAt = 0;
+
+function normalizeUsageWindow(win) {
+  if (!win || typeof win !== "object") return null;
+  const rawUtil = Number(win.utilization);
+  const utilization = Number.isFinite(rawUtil)
+    ? Math.max(0, Math.min(100, Math.round(rawUtil)))
+    : 0;
+  const resetsAt = typeof win.resets_at === "string" && win.resets_at.trim()
+    ? win.resets_at.trim()
+    : null;
+  return { utilization, resets_at: resetsAt };
+}
+
+async function fetchAccountUsage(force = false) {
+  const now = Date.now();
+  if (!force && cachedUsage && now - cachedUsageAt < 30000) {
+    return cachedUsage;
+  }
+  const oauthToken = readClaudeOauthToken();
+  if (!oauthToken) {
+    return {
+      available: false,
+      error: "当前账号未使用 claude.ai OAuth 登录，暂无方案额度统计",
+      fetched_at_ms: now,
+    };
+  }
+  const env = statusMod.loadRuntimeEnv();
+  const baseUrl = String(env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
+  const headers = {
+    Authorization: `Bearer ${oauthToken}`,
+    "anthropic-beta": "oauth-2025-04-20",
+    "anthropic-version": "2023-06-01",
+    Accept: "application/json",
+    "User-Agent": "claude-code",
+  };
+  try {
+    const data = await fetchJsonHttp(`${baseUrl}/api/oauth/usage`, headers, 8000);
+    const result = {
+      available: true,
+      five_hour: normalizeUsageWindow(data && data.five_hour),
+      seven_day: normalizeUsageWindow(data && data.seven_day),
+      seven_day_opus: normalizeUsageWindow(data && data.seven_day_opus),
+      seven_day_sonnet: normalizeUsageWindow(data && data.seven_day_sonnet),
+      fetched_at_ms: now,
+    };
+    cachedUsage = result;
+    cachedUsageAt = now;
+    return result;
+  } catch (err) {
+    return {
+      available: false,
+      error: `获取账号额度失败: ${err && err.message ? err.message : String(err)}`,
+      fetched_at_ms: now,
+    };
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   if (AUTH_TOKEN) {
     const hdr = req.headers.authorization || "";
@@ -423,11 +903,45 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && pathname === "/v1/sessions") {
       return sendJson(res, 200, { sessions: sessionsMod.listNativeSessions() });
     }
+    if (req.method === "POST" && pathname === "/v1/sessions/delete") {
+      const body = await readJsonBody(req);
+      const sid = String(body.session_id || "").trim();
+      if (!sid) return sendJson(res, 400, { error: "missing session_id" });
+      const result = sessionsMod.deleteSession(sid);
+      if (result.notFound) return sendJson(res, 404, { error: "session not found" });
+      return sendJson(res, 200, result);
+    }
     if (req.method === "GET" && pathname.startsWith("/v1/sessions/")) {
       const sid = decodeURIComponent(pathname.slice("/v1/sessions/".length));
       const data = sessionsMod.loadSessionTranscript(sid);
       if (!data) return sendJson(res, 404, { error: "session not found" });
       return sendJson(res, 200, data);
+    }
+    if (req.method === "GET" && pathname === "/v1/plugins") {
+      return sendJson(res, 200, listPluginsState());
+    }
+    if (req.method === "GET" && pathname === "/v1/models") {
+      return sendJson(res, 200, await listAvailableModels());
+    }
+    if (req.method === "GET" && pathname === "/v1/usage") {
+      const force = parsedUrl.searchParams.get("force") === "1";
+      return sendJson(res, 200, await fetchAccountUsage(force));
+    }
+    if (req.method === "POST" && pathname === "/v1/plugins/mcp/toggle") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, toggleMcpServer(body.name, Boolean(body.enabled)));
+    }
+    if (req.method === "POST" && pathname === "/v1/plugins/mcp/add") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, addMcpServer(body));
+    }
+    if (req.method === "POST" && pathname === "/v1/plugins/mcp/remove") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, removeMcpServer(body.name));
+    }
+    if (req.method === "POST" && pathname === "/v1/plugins/cli") {
+      const body = await readJsonBody(req);
+      return sendJson(res, 200, await runPluginCli(body));
     }
     if (req.method === "POST" && pathname === "/v1/install-claude") {
       return await handleInstallClaude(req, res);

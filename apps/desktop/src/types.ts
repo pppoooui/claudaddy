@@ -215,6 +215,10 @@ export interface ChatDisplayItem {
   role: "user" | "assistant";
   kind: "text" | "thinking" | "tool" | "error";
   text?: string;
+  /** Full translated text sent upstream (display-only in secondary workspace). */
+  translated_text?: string;
+  /** True while user's prompt is being translated before sending to Claude. */
+  translating?: boolean;
   tool_name?: string;
   label?: string;
   detail?: string;

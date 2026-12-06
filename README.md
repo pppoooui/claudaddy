@@ -1,11 +1,30 @@
 # ClauDaddy
 
-> 完全模拟一个外国本地人使用claude code
+> 在隔离虚拟机里运行原生 Claude Code：官方风格独立桌面窗口、双向翻译、独立设备指纹与零泄漏网络。
 
 - 官网：[claudaddy.com](https://claudaddy.com)
 - 下载最新安装包：[GitHub Releases](https://github.com/pppoooui/claudaddy/releases/latest)
 - 架构设计文档：[DESIGN.md](./DESIGN.md)
 - 版本变更记录：[CHANGELOG.md](./CHANGELOG.md)
+
+---
+
+## 界面预览
+
+<p align="center">
+  <a href="./docs/images/C1.png"><img src="./docs/images/C1.png" alt="C1 · ClauDaddy 主界面：隔离虚拟机与一键启动" width="100%"></a>
+</p>
+<p align="center"><sub><b>C1</b> · 主界面：多虚拟机隔离、联网状态与一键启动 Claude Code</sub></p>
+
+<p align="center">
+  <a href="./docs/images/C2.png"><img src="./docs/images/C2.png" alt="C2 · 原生 Claude Code 二级窗口：项目、会话、双语发送与账户" width="100%"></a>
+</p>
+<p align="center"><sub><b>C2</b> · 独立 Claude Code 桌面窗口：项目/会话、工具流、双语发送与账户</sub></p>
+
+<p align="center">
+  <a href="./docs/images/C3.png"><img src="./docs/images/C3.png" alt="C3 · 账户用量与配额" width="100%"></a>
+</p>
+<p align="center"><sub><b>C3</b> · 账户用量：5 小时窗口与每周配额</sub></p>
 
 ---
 
@@ -15,11 +34,12 @@
 - **一字未改官方 CLI / TUI**：直接运行官方 `@anthropic-ai/claude-code`，完整支持原生 `claude update` 自动更新。
 - **双认证模式透明透传**：同时兼容 **Anthropic API Key** 与 **Claude Pro / Max OAuth** 登录态；启动脚本仅非破坏性合并受管 MCP 项，绝不覆盖 `/root/.claude.json` 中的登录凭据。
 - **流式 UTF-8 无乱码终端**：内嵌 `xterm.js` 支持原生隔离 VM 串口与本机 PTY，内置跨块多字节 UTF-8 解码器，彻底杜绝中文/Emoji 断字乱码。
+- **官方风格独立桌面窗口**：项目/会话、外挂程式、模型与投入程度、账户用量圆环、附件与队列集中在独立窗口，主界面只保留虚拟机与启动入口。
 
 ### 2. 双向流式翻译代理（`claudaddy-proxy`）
 - **三种模式实时热切换**：`纯中文 (zh_only)` / `双语对照 (bilingual)` / `关闭 (off)`，无需重启终端。
 - **代码与工具零延迟原样透传**：Markdown 代码块、`inline code`、路径/命令、`tool_use`、`thinking`、系统标签零缓冲透传，仅翻译自然语言。
-- **多语言上行支持**：支持按地区切换发给 Claude 的语言（`English` / `Japanese` / `Korean`），并自动将英/日/韩回复准确译回目标语言；宿主机直连翻译 API（默认 DeepSeek，兼容任意 OpenAI 协议接口），不消耗静态住宅 IP 流量。
+- **多语言上行支持**：支持 36 种发给 Claude 的上行语言，并自动将回复译回目标语言；宿主机直连翻译 API（默认 DeepSeek，兼容任意 OpenAI 协议接口），不消耗静态住宅 IP 流量。
 - **无损英文往返与隔离缓存**：每个 Profile 独立 SQLite 缓存，多轮对话回传时无损还原 Claude 原始英文上下文；翻译异常默认 fail-closed 返回明确中文诊断，防止意外直发原文。
 
 ### 3. Apple Silicon 硬件级隔离 VM 与零泄露网关（`claudaddy-vm` + `claudaddy-gateway`）
@@ -70,7 +90,7 @@
 
 ## 快速安装（macOS Apple Silicon）
 
-1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.4_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
+1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.5_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
 2. 双击打开 DMG，将 `ClauDaddy.app` 拖入「应用程序」。
 3. 首次打开若 macOS Gatekeeper 提示「无法验证开发者」（当前开源版为 ad-hoc 签名），在终端执行一次即可放行：
    ```bash
@@ -109,7 +129,7 @@ cd apps/desktop && npm ci && npm run build
 ./scripts/package_macos_dmg.sh
 ```
 
-打包产物与 SHA-256 校验文件位于 `dist/Claudaddy_1.1.4_aarch64.dmg`。
+打包产物与 SHA-256 校验文件位于 `dist/Claudaddy_1.1.5_aarch64.dmg`。
 
 ---
 

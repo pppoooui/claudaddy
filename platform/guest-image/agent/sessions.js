@@ -286,9 +286,17 @@ function loadSessionTranscript(sessionId) {
   return { session_id: sessionId, cwd, items, todos };
 }
 
+function deleteSession(sessionId) {
+  const file = findSessionFile(sessionId);
+  if (!file) return { ok: false, notFound: true };
+  fs.unlinkSync(file);
+  return { ok: true, deleted: sessionId };
+}
+
 module.exports = {
   listNativeSessions,
   findSessionFile,
   loadSessionTranscript,
+  deleteSession,
   normalizeToolSummary,
 };

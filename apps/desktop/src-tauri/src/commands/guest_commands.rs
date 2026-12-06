@@ -131,6 +131,160 @@ async fn vm_agent_get_session(
     vm_agent::get_json(port, &token, &path, Duration::from_secs(8)).await
 }
 
+#[tauri::command]
+async fn vm_agent_delete_session(
+    state: State<'_, AppState>,
+    profile_id: String,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::post_json(
+        port,
+        &token,
+        "/v1/sessions/delete",
+        serde_json::json!({ "session_id": session_id }),
+        Duration::from_secs(6),
+    )
+    .await
+    .map_err(|err| {
+        if err.contains("not found") && err.contains("404") {
+            "当前虚拟机 Agent 尚未更新：请重启一次该虚拟机以启用删除会话功能".into()
+        } else {
+            err
+        }
+    })
+}
+
+#[tauri::command]
+async fn vm_agent_list_models(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::get_json(port, &token, "/v1/models", Duration::from_secs(10)).await
+}
+
+#[tauri::command]
+async fn vm_agent_account_usage(
+    state: State<'_, AppState>,
+    profile_id: String,
+    force: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    let path = if force.unwrap_or(false) {
+        "/v1/usage?force=1"
+    } else {
+        "/v1/usage"
+    };
+    vm_agent::get_json(port, &token, path, Duration::from_secs(10))
+        .await
+        .map_err(|err| {
+            if err.contains("404") || err.contains("not found") {
+                "当前虚拟机 Agent 尚未更新：请重启一次该虚拟机以启用账号额度统计".into()
+            } else {
+                err
+            }
+        })
+}
+
+#[tauri::command]
+async fn vm_agent_list_plugins(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::get_json(port, &token, "/v1/plugins", Duration::from_secs(8))
+        .await
+        .map_err(|err| {
+            if err.contains("404") || err.contains("not found") {
+                "当前虚拟机 Agent 尚未更新：请重启一次该虚拟机以启用插件与 MCP 管理".into()
+            } else {
+                err
+            }
+        })
+}
+
+#[tauri::command]
+async fn vm_agent_toggle_mcp(
+    state: State<'_, AppState>,
+    profile_id: String,
+    name: String,
+    enabled: bool,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::post_json(
+        port,
+        &token,
+        "/v1/plugins/mcp/toggle",
+        serde_json::json!({ "name": name, "enabled": enabled }),
+        Duration::from_secs(8),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn vm_agent_add_mcp(
+    state: State<'_, AppState>,
+    profile_id: String,
+    name: String,
+    transport: String,
+    command: Option<String>,
+    args: Option<String>,
+    url: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::post_json(
+        port,
+        &token,
+        "/v1/plugins/mcp/add",
+        serde_json::json!({
+            "name": name,
+            "transport": transport,
+            "command": command.unwrap_or_default(),
+            "args": args.unwrap_or_default(),
+            "url": url.unwrap_or_default(),
+        }),
+        Duration::from_secs(8),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn vm_agent_remove_mcp(
+    state: State<'_, AppState>,
+    profile_id: String,
+    name: String,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::post_json(
+        port,
+        &token,
+        "/v1/plugins/mcp/remove",
+        serde_json::json!({ "name": name }),
+        Duration::from_secs(8),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn vm_agent_plugin_cli(
+    state: State<'_, AppState>,
+    profile_id: String,
+    action: String,
+    target: String,
+) -> Result<serde_json::Value, String> {
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::post_json(
+        port,
+        &token,
+        "/v1/plugins/cli",
+        serde_json::json!({ "action": action, "target": target }),
+        Duration::from_secs(65),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn vm_agent_chat_send(
