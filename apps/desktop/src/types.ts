@@ -86,6 +86,12 @@ export interface CacheStats {
   translation_entries: number;
   roundtrip_entries: number;
   total_hits: number;
+  oldest_created_at?: number | null;
+  last_hit_at?: number | null;
+  lifetime_prompt_tokens?: number;
+  lifetime_completion_tokens?: number;
+  lifetime_total_tokens?: number;
+  lifetime_saved_tokens?: number;
 }
 
 export interface EngineMetricsSnapshot {
@@ -99,6 +105,12 @@ export interface EngineMetricsSnapshot {
   translator_calls: number;
   translator_fallbacks: number;
   roundtrip_restores: number;
+  translator_prompt_tokens?: number;
+  translator_completion_tokens?: number;
+  translator_total_tokens?: number;
+  translator_total_latency_ms?: number;
+  cache_saved_tokens?: number;
+  last_cache_hit_at?: number;
 }
 
 export interface VmStatus {

@@ -17,9 +17,64 @@ pub struct TranslationRequest {
     pub target_lang: String,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TranslationUsage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslationOutput {
+    pub text: String,
+    pub usage: TranslationUsage,
+}
+
+/// Rough token estimate used only when an OpenAI-compatible provider omits `usage`
+/// or when estimating tokens saved by a local SQLite cache hit.
+pub fn estimate_text_tokens(text: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut other = 0u64;
+    for ch in text.chars() {
+        let c = ch as u32;
+        if (0x4E00..=0x9FFF).contains(&c)
+            || (0x3040..=0x30FF).contains(&c)
+            || (0xAC00..=0xD7AF).contains(&c)
+        {
+            cjk += 1;
+        } else if !ch.is_whitespace() {
+            other += 1;
+        }
+    }
+    let est = cjk + other.div_ceil(4);
+    if est == 0 && !text.trim().is_empty() {
+        1
+    } else {
+        est
+    }
+}
+
 #[async_trait]
 pub trait Translator: Send + Sync {
     async fn translate(&self, req: &TranslationRequest) -> ProxyResult<String>;
+
+    async fn translate_with_usage(&self, req: &TranslationRequest) -> ProxyResult<TranslationOutput> {
+        let text = self.translate(req).await?;
+        let prompt_tokens = estimate_text_tokens(&req.text);
+        let completion_tokens = estimate_text_tokens(&text);
+        Ok(TranslationOutput {
+            text,
+            usage: TranslationUsage {
+                prompt_tokens,
+                completion_tokens,
+                total_tokens: prompt_tokens.saturating_add(completion_tokens),
+            },
+        })
+    }
+
     fn cache_namespace(&self) -> String;
 }
 
@@ -106,6 +161,8 @@ struct ChatMessage<'a> {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResp {
     choices: Vec<ChatChoice>,
+    #[serde(default)]
+    usage: Option<TranslationUsage>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -121,6 +178,10 @@ struct ChatRespMessage {
 #[async_trait]
 impl Translator for OpenAiCompatibleTranslator {
     async fn translate(&self, req: &TranslationRequest) -> ProxyResult<String> {
+        Ok(self.translate_with_usage(req).await?.text)
+    }
+
+    async fn translate_with_usage(&self, req: &TranslationRequest) -> ProxyResult<TranslationOutput> {
         let api_key = self
             .config
             .effective_api_key()
@@ -201,7 +262,29 @@ impl Translator for OpenAiCompatibleTranslator {
             ));
         }
 
-        Ok(content)
+        let usage = match parsed.usage {
+            Some(mut u) if u.prompt_tokens > 0 || u.completion_tokens > 0 || u.total_tokens > 0 => {
+                if u.total_tokens == 0 {
+                    u.total_tokens = u.prompt_tokens.saturating_add(u.completion_tokens);
+                }
+                u
+            }
+            _ => {
+                let prompt_tokens = estimate_text_tokens(&sys_prompt)
+                    .saturating_add(estimate_text_tokens(&req.text));
+                let completion_tokens = estimate_text_tokens(&content);
+                TranslationUsage {
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                }
+            }
+        };
+
+        Ok(TranslationOutput {
+            text: content,
+            usage,
+        })
     }
 
     fn cache_namespace(&self) -> String {

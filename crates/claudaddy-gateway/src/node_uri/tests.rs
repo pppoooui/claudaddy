@@ -171,3 +171,21 @@ proxies:
     assert_eq!(sub_nodes[0].name, "NodeA");
     assert_eq!(sub_nodes[1].name, "NodeB");
 }
+
+#[test]
+fn handles_clash_verge_duplicate_keys_numeric_fields_anytls_hy2_and_providers() {
+    let broken_siblings = "\u{feff}dns:\n  enable: true\n  enable: true\nproxies:\n  - name: \"JP-AnyTLS\"\n    type: anytls\n    server: jp.example.com\n    port: 443\n    password: 12345678\n    sni: jp.example.com\n    alpn:\n      - h2\n  - name: \"US-Hy2\"\n    type: hy2\n    server: us.example.com\n    ports: \"20000-20010\"\n    password: 99887766\n    sni: us.example.com\n  - name: \"SG-TUIC\"\n    type: tuic\n    server: sg.example.com\n    port: 8443\n    uuid: 11111111-2222-3333-4444-555555555555\n    password: 42\n    congestion-controller: bbr\n";
+    let nodes = parse_subscription_nodes(broken_siblings);
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].protocol, "anytls");
+    assert_eq!(nodes[1].protocol, "hysteria2");
+    assert_eq!(nodes[1].port, 20000);
+    assert_eq!(nodes[2].protocol, "tuic");
+    let anytls = parse_proxy_node(&nodes[0].raw_uri).unwrap();
+    assert_eq!(anytls.outbound["password"], "12345678");
+    assert_eq!(anytls.outbound["tls"]["alpn"][0], "h2");
+
+    let provider_yaml = "proxy-providers:\n  airport:\n    type: http\n    url: \"https://sub.example.com/clash.yaml\"\n";
+    let urls = extract_clash_proxy_provider_urls(provider_yaml);
+    assert_eq!(urls, vec!["https://sub.example.com/clash.yaml"]);
+}

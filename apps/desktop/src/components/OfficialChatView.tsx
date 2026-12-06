@@ -87,6 +87,7 @@ interface Props {
   effort: string;
   translationMode: TranslationMode;
   upstreamLang: string;
+  translationModel?: string;
   translatorReady: boolean;
   claudeVersion?: string | null;
   planBadge: string;
@@ -186,6 +187,30 @@ function formatUpstreamLangLabel(lang: string): string {
   return lang.trim();
 }
 
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 10_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return tokens.toLocaleString("en-US");
+}
+
+function formatDurationSince(unixSec: number | null | undefined, emptyText: string, suffix = "前"): string {
+  if (!unixSec || !Number.isFinite(unixSec) || unixSec <= 0) return emptyText;
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSec);
+  if (diff < 10) return suffix ? "刚刚" : "不足 10 秒";
+  if (diff < 60) return `${diff} 秒${suffix}`;
+  const mins = Math.floor(diff / 60);
+  if (mins < 60) return `${mins} 分钟${suffix}`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  if (hours < 24) {
+    return remMins > 0 ? `${hours} 小时 ${remMins} 分${suffix}` : `${hours} 小时${suffix}`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `${days} 天 ${remHours} 小时${suffix}` : `${days} 天${suffix}`;
+}
+
 function formatResetAt(iso: string | null | undefined, mode: "relative" | "weekly"): string {
   if (!iso) {
     return mode === "relative" ? "从您发送第一条消息时开始计算" : "等待统计";
@@ -274,6 +299,7 @@ export function OfficialChatView({
   effort,
   translationMode,
   upstreamLang,
+  translationModel,
   translatorReady,
   claudeVersion,
   planBadge,
@@ -587,10 +613,31 @@ export function OfficialChatView({
   const memLimit = runtime?.vm.memory_limit_mb ?? 0;
   const memPct = memLimit > 0 ? Math.min(100, Math.round((memUsed / memLimit) * 100)) : 0;
   const cpuPct = Math.min(100, Math.max(0, Math.round(runtime?.vm.cpu_percent ?? 0)));
+  const vcpuCount = runtime?.vm.vcpu_count ?? 0;
   const cacheHits = runtime?.metrics.cache_hits ?? 0;
   const cacheMisses = runtime?.metrics.cache_misses ?? 0;
   const cacheTotal = cacheHits + cacheMisses;
   const cachePct = cacheTotal > 0 ? Math.round((cacheHits / cacheTotal) * 100) : 0;
+  const translatorCalls = runtime?.metrics.translator_calls ?? 0;
+  const translatorFallbacks = runtime?.metrics.translator_fallbacks ?? 0;
+  const roundtripRestores = runtime?.metrics.roundtrip_restores ?? 0;
+  const runPromptTok = runtime?.metrics.translator_prompt_tokens ?? 0;
+  const runCompletionTok = runtime?.metrics.translator_completion_tokens ?? 0;
+  const runTotalTok = runtime?.metrics.translator_total_tokens ?? (runPromptTok + runCompletionTok);
+  const runAvgLatencyMs =
+    translatorCalls > 0
+      ? Math.round((runtime?.metrics.translator_total_latency_ms ?? 0) / translatorCalls)
+      : 0;
+  const runSavedTok = runtime?.metrics.cache_saved_tokens ?? 0;
+  const cacheEntries = runtime?.cache.translation_entries ?? 0;
+  const cacheTotalHits = runtime?.cache.total_hits ?? 0;
+  const lifetimeTotalTok = runtime?.cache.lifetime_total_tokens ?? 0;
+  const lifetimeSavedTok = runtime?.cache.lifetime_saved_tokens ?? 0;
+  const effectiveLastHitAt = Math.max(
+    runtime?.metrics.last_cache_hit_at ?? 0,
+    runtime?.cache.last_hit_at ?? 0,
+  );
+  const oldestCacheAt = runtime?.cache.oldest_created_at ?? null;
   const ringPct = Math.max(12, memPct || cpuPct || 25);
   const ringCircumference = 2 * Math.PI * 6;
   const ringDashOffset = ringCircumference * (1 - ringPct / 100);
@@ -1546,7 +1593,7 @@ export function OfficialChatView({
                 </button>
 
                 {openMenu === "runtime" && (
-                  <div className="absolute bottom-full right-0 mb-2 z-30 w-[348px] rounded-2xl border border-[#E8E8E6] bg-white p-4 shadow-xl space-y-3.5 text-[13px]">
+                  <div className="absolute bottom-full right-0 mb-2 z-30 w-[376px] rounded-2xl border border-[#E8E8E6] bg-white p-4 shadow-xl space-y-3 text-[13px]">
                     <div className="flex items-center justify-between">
                       <span className="text-[12.5px] text-[#6E6B65]">
                         工作区运行状态 · {planBadge}
@@ -1578,20 +1625,91 @@ export function OfficialChatView({
 
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-[13px]">
-                        <span className="font-medium text-[#1F1E1D]">虚拟机 CPU 与翻译缓存</span>
+                        <span className="font-medium text-[#1F1E1D]">虚拟机 CPU</span>
                         <span className="text-[12px] text-[#6E6B65] tabular-nums">
-                          CPU {cpuPct}% · 缓存命中 {cachePct}%
+                          CPU {cpuPct}%{vcpuCount > 0 ? ` · ${vcpuCount} vCPU` : ""}
                         </span>
                       </div>
                       <div className="h-1.5 w-full rounded-full bg-[#ECECE9] overflow-hidden">
                         <div
                           className="h-full rounded-full bg-[#0EA5E9] transition-all"
-                          style={{ width: `${cacheTotal > 0 ? cachePct : cpuPct}%` }}
+                          style={{ width: `${cpuPct}%` }}
                         />
                       </div>
                     </div>
 
-                    <div className="pt-1 border-t border-[#F0EFEC] flex items-center justify-between text-[11.5px] text-[#8A8A86]">
+                    {/* Row 3: Translation Token Details */}
+                    <div className="pt-2.5 border-t border-[#F0EFEC] space-y-1">
+                      <div className="flex items-center justify-between text-[13px]">
+                        <span className="font-medium text-[#1F1E1D]">翻译 Token 消耗</span>
+                        <span className="text-[12px] text-[#1F1E1D] font-medium tabular-nums">
+                          本次 {formatCompactTokens(runTotalTok)} tok
+                          {lifetimeTotalTok > runTotalTok
+                            ? ` · 累计 ${formatCompactTokens(lifetimeTotalTok)}`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11.5px] text-[#6E6B65] tabular-nums">
+                        <span>
+                          输入 {formatCompactTokens(runPromptTok)} / 输出 {formatCompactTokens(runCompletionTok)}
+                        </span>
+                        <span>
+                          调用 {translatorCalls} 次
+                          {runAvgLatencyMs > 0 ? ` · 均耗时 ${runAvgLatencyMs}ms` : ""}
+                          {translatorFallbacks > 0 ? ` · 回退 ${translatorFallbacks}` : ""}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-[#8A8A86]">
+                        <span className="truncate font-mono">
+                          {translationModel ? translationModel : "未指定翻译模型"}
+                        </span>
+                        <span className="shrink-0">
+                          {translationMode === "off"
+                            ? "翻译已关闭"
+                            : `${activeTranslationLabel} · 中⇄${upstreamLangLabel}`}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Row 4: Translation Cache & Hit Duration Details */}
+                    <div className="pt-2.5 border-t border-[#F0EFEC] space-y-1.5">
+                      <div className="flex items-center justify-between text-[13px]">
+                        <span className="font-medium text-[#1F1E1D]">翻译缓存与命中</span>
+                        <span className="text-[12px] text-[#6E6B65] tabular-nums">
+                          命中率 {cachePct}%
+                          {Math.max(runSavedTok, lifetimeSavedTok) > 0
+                            ? ` · 省约 ${formatCompactTokens(Math.max(runSavedTok, lifetimeSavedTok))} tok`
+                            : ""}
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#ECECE9] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#0EA5E9] transition-all"
+                          style={{ width: `${cachePct}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[11.5px] text-[#6E6B65] tabular-nums">
+                        <span>
+                          本次 {cacheHits} 命中 / {cacheMisses} 未命中
+                        </span>
+                        <span>
+                          缓存 {cacheEntries} 条 · 累计命中 {cacheTotalHits} 次
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] text-[#8A8A86] tabular-nums">
+                        <span>
+                          最近命中：{formatDurationSince(effectiveLastHitAt, "暂无命中")}
+                        </span>
+                        <span>
+                          {oldestCacheAt
+                            ? `已持久缓存 ${formatDurationSince(oldestCacheAt, "0 秒", "")}`
+                            : "本地持久缓存（不自动过期）"}
+                          {roundtripRestores > 0 ? ` · 还原 ${roundtripRestores}` : ""}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-[#F0EFEC] flex items-center justify-between text-[11.5px] text-[#8A8A86]">
                       <span className="truncate font-mono">{claudeVersion || "Claude Code"}</span>
                       <span className="shrink-0">
                         {runtime?.vm.exit_ip ? `IP ${runtime.vm.exit_ip}` : "隔离代理就绪"}

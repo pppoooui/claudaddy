@@ -16,7 +16,8 @@ use claudaddy_core::{
     validate_mac_address,
 };
 use claudaddy_gateway::{
-    ProxyProbeResult, SubscriptionNodeItem, detect_host_system_proxy, parse_subscription_nodes,
+    ProxyProbeResult, SubscriptionNodeItem, detect_host_system_proxy,
+    extract_clash_proxy_provider_urls, parse_subscription_nodes_with_warnings,
     probe_static_proxy, validate_any_proxy_spec,
 };
 use claudaddy_proxy::{

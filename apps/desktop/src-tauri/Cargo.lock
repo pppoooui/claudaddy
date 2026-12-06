@@ -465,7 +465,7 @@ dependencies = [
 
 [[package]]
 name = "claudaddy-bridge"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "libc",
  "serde",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "claudaddy-core"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "chrono",
  "directories",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "claudaddy-desktop"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "base64 0.22.1",
  "claudaddy-bridge",
@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "claudaddy-gateway"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "base64 0.22.1",
  "claudaddy-core",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "claudaddy-proxy"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "async-trait",
  "axum",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "claudaddy-vm"
-version = "1.1.5"
+version = "1.1.6"
 dependencies = [
  "async-trait",
  "claudaddy-bridge",

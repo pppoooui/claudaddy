@@ -1,7 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
-  ArrowUpCircle,
   ChevronDown,
   Code2,
   Cpu,
@@ -57,10 +56,10 @@ export default function App() {
   const workspace = { ...live, ...profiles, ...region, ...vm, ...chat };
   const {
     boot, runtime, selectedDir, sidebarOpen, setSidebarOpen, viewMode, setViewMode,
-    setTerminalTarget, setLaunchNonce, agentStatus, sessions, activeSessionId,
-    installingClaude, setOauthUrl, setOauthModalMode, showSettingsModal, setShowSettingsModal,
+    setLaunchNonce, agentStatus, sessions, activeSessionId,
+    setOauthUrl, setOauthModalMode, showSettingsModal, setShowSettingsModal,
     settingsTab, setSettingsTab, showProfileMenu, setShowProfileMenu, setShowVmBrowser, profileMenuRef,
-    subNodes, subSearch, notify, activeProfile, handleInstallClaude,
+    subNodes, subSearch, notify, activeProfile,
     handleStartOAuthLogin, handleLogoutClaude, handleSelectSession,
   } = workspace;
   if (!boot || !activeProfile) {
@@ -271,28 +270,6 @@ export default function App() {
             >
               <Plus className="w-4 h-4 text-[#57544F]" />
               {code ? "新对话" : "新增"}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (agentStatus?.available) {
-                  handleInstallClaude(Boolean(agentStatus.claude_installed));
-                } else if (vmRunning) {
-                  setViewMode("terminal");
-                  setTerminalTarget("vm");
-                  void invoke("vm_console_write", {
-                    profileId: activeProfile.id,
-                    data: "command -v claude >/dev/null 2>&1 && claude update || npm install -g @anthropic-ai/claude-code\n",
-                  }).catch(err => notify(String(err), true));
-                } else {
-                  notify("请先启动隔离工作区", true);
-                }
-              }}
-              className="w-full flex items-center gap-2.5 rounded-xl px-3 py-2 text-[13px] text-[#3D3A36] hover:bg-[#EAE8E1]/70 transition cursor-pointer"
-            >
-              <ArrowUpCircle className="w-4 h-4 text-[#6B6862]" />
-              {installingClaude ? "正在更新 Claude…" : "安装 / 更新 Claude"}
             </button>
           </div>
 

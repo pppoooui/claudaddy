@@ -2,6 +2,16 @@
 
 All notable changes to **Claudaddy** will be documented in this file.
 
+## [v1.1.6] - 2026-12-06
+
+### Highlights
+- **翻译 Token 消耗与缓存命中时长实时监控**：翻译引擎自动采集真实 API 返回的 `prompt_tokens` / `completion_tokens` / `total_tokens`、平均耗时与缓存节省估算 Token，并在每台虚拟机独立的 SQLite 缓存中持久化累计消耗、最早缓存时间与最近命中时间；二级窗口右下角工作区运行状态弹层新增「翻译 Token 消耗」与「翻译缓存与命中」两行完整详情。
+- **运行中会话四蓝点交叉动画升级**：强化侧边栏运行中会话的 4 点对角交叉位移与呼吸高亮效果；会话运行中由四蓝点占据行尾最右侧，停止后再自动恢复 `...` 操作按钮（运行中仍支持右键菜单）。
+- **历史会话文件修改 Diff 完整呈现**：Guest Agent 加载历史会话时同步保留 `Edit` / `MultiEdit` / `Write` 的改动内容，重开历史会话点击 `>` 即可与实时会话一样查看红绿代码 diff。
+- **二级窗口浅色沉浸顶栏与棕红双胶囊**：移除深色原生标题栏，改为 macOS `overlay` 浅色一体顶栏，红绿灯右侧依次展示实心棕红虚拟机胶囊（如 `#2 jp02 · Claude Code`）与白底棕红框/棕红字出口 IP 胶囊（点击可复制 IP）。
+- **机场 HTTPS 订阅与节点解析对齐 Clash Verge**：支持任意直连异常/空结果自动回退系统代理、多 User-Agent 兜底（`clash-verge` / `clash.meta` / `ClashforWindows`）、自动拉取 `proxy-providers` 远程列表；增强 Clash YAML 容错（BOM、锚点合并、重复键无关区块隔离、纯数字密码/`short-id` 兼容），并新增支持 `anytls`、`tuic`、`hy2`、`ports` 与 `alpn`。
+- **主界面侧边栏精简**：移除主窗口侧边栏多余的「安装 / 更新 Claude」按钮。
+
 ## [v1.1.5] - 2026-12-06
 
 ### Highlights

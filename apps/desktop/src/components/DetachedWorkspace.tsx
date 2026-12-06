@@ -122,11 +122,11 @@ const formatSessionTime = (ms: number) => {
 
 function RunningSessionDots() {
   return (
-    <span className="grid grid-cols-2 gap-[2.5px] w-3 h-3 shrink-0" aria-label="运行中">
-      <span className="w-[4px] h-[4px] rounded-full bg-[#0EA5E9] animate-pulse [animation-delay:0ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[#0EA5E9] animate-pulse [animation-delay:150ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[#0EA5E9] animate-pulse [animation-delay:450ms]" />
-      <span className="w-[4px] h-[4px] rounded-full bg-[#0EA5E9] animate-pulse [animation-delay:300ms]" />
+    <span className="cd-running-dots" aria-label="运行中" title="正在运行中">
+      <span />
+      <span />
+      <span />
+      <span />
     </span>
   );
 }
@@ -1424,8 +1424,47 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     );
   }
 
+  const vmIndex = (boot.profiles ?? []).findIndex((p) => p.id === profile.id);
+  const vmDisplayTitle =
+    vmIndex >= 0 ? `#${vmIndex + 1} ${displayVmName(profile.name)}` : displayVmName(profile.name);
+  const exitIpText = (runtime?.vm.exit_ip || profile.last_exit_ip || "").trim();
+
   return (
-    <div className="h-full w-full flex bg-white text-[#1F1E1D] select-none overflow-hidden">
+    <div className="h-full w-full flex flex-col bg-white text-[#1F1E1D] select-none overflow-hidden">
+      {/* Seamless Light Overlay Titlebar with Dual Terracotta Pills */}
+      <div
+        data-tauri-drag-region
+        className="h-[38px] shrink-0 bg-[#F7F7F6] border-b border-[#E8E8E6] pl-[78px] pr-4 flex items-center gap-2 titlebar-drag"
+      >
+        <span
+          className="titlebar-no-drag inline-flex items-center gap-1.5 rounded-full bg-[#D97757] px-3 py-[3px] text-[12px] font-medium text-white shadow-[0_1px_2px_rgba(217,119,87,0.24)]"
+          title={`${vmDisplayTitle} · Claude Code`}
+        >
+          <span>{vmDisplayTitle}</span>
+          <span className="opacity-75">·</span>
+          <span>Claude Code</span>
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            if (exitIpText) {
+              void navigator.clipboard
+                ?.writeText(exitIpText)
+                .then(() => notify(`已复制出口 IP：${exitIpText}`))
+                .catch(() => notify("复制失败", true));
+            } else {
+              void refreshAgentStatus();
+              notify("正在检测出口 IP…");
+            }
+          }}
+          title={exitIpText ? `当前出口 IP：${exitIpText}（点击复制）` : "点击刷新检测出口 IP"}
+          className="titlebar-no-drag inline-flex items-center rounded-full border-[1.5px] border-[#D97757] bg-white px-3 py-[2px] text-[12px] font-mono font-medium tabular-nums text-[#D97757] hover:bg-[#FFF7F4] transition cursor-pointer"
+        >
+          {exitIpText || (profile.static_proxy_enabled ? "IP 检测中" : "本机直连")}
+        </button>
+      </div>
+
+      <div className="flex-1 min-h-0 flex overflow-hidden">
       {!sidebarHidden && (
         <aside className="w-[264px] shrink-0 flex flex-col bg-[#F7F7F6] border-r border-[#E8E8E6]">
           {/* Sidebar top controls (115255.png) */}
@@ -1687,25 +1726,30 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
                                   <Pin className="w-3 h-3 text-[#8A8A86] shrink-0" />
                                 )}
                                 <span className="truncate flex-1">{title}</span>
-                                {isRunning && <RunningSessionDots />}
                               </button>
 
-                              <button
-                                type="button"
-                                onClick={(event) => {
-                                  event.stopPropagation();
-                                  const rect = event.currentTarget.getBoundingClientRect();
-                                  openSessionMenuAt(rect.right + 8, rect.top);
-                                }}
-                                title="会话操作"
-                                className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#5C5A55] hover:bg-[#DCDCD9] hover:text-[#1F1E1D] transition cursor-pointer ${
-                                  isActive || menuOpen
-                                    ? "opacity-100"
-                                    : "opacity-0 group-hover/sess:opacity-100"
-                                }`}
-                              >
-                                <MoreHorizontal className="w-4 h-4" />
-                              </button>
+                              {isRunning ? (
+                                <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center justify-center">
+                                  <RunningSessionDots />
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={(event) => {
+                                    event.stopPropagation();
+                                    const rect = event.currentTarget.getBoundingClientRect();
+                                    openSessionMenuAt(rect.right + 8, rect.top);
+                                  }}
+                                  title="会话操作"
+                                  className={`absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded-lg text-[#5C5A55] hover:bg-[#DCDCD9] hover:text-[#1F1E1D] transition cursor-pointer ${
+                                    isActive || menuOpen
+                                      ? "opacity-100"
+                                      : "opacity-0 group-hover/sess:opacity-100"
+                                  }`}
+                                >
+                                  <MoreHorizontal className="w-4 h-4" />
+                                </button>
+                              )}
                             </div>
                           );
                         })
@@ -2058,6 +2102,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             effort={effort}
             translationMode={translationMode}
             upstreamLang={profile.upstream_lang || "English"}
+            translationModel={profile.translation_model || ""}
             translatorReady={translatorReady}
             claudeVersion={agentStatus?.claude_version}
             planBadge={planBadge}
@@ -2604,6 +2649,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           {notice.text}
         </div>
       )}
+      </div>
     </div>
   );
 }

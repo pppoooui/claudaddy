@@ -11,6 +11,7 @@ use crate::proxy_spec::{GatewayError, GatewayResult, StaticProxySpec, percent_de
 mod clash;
 mod protocols;
 
+pub use clash::extract_clash_proxy_provider_urls;
 use clash::parse_clash_yaml_proxies_with_warnings;
 use protocols::{
     parse_hysteria2_uri, parse_ss_uri, parse_trojan_uri, parse_vless_uri, parse_vmess_uri,
@@ -156,7 +157,7 @@ pub fn parse_subscription_nodes(raw_content: &str) -> Vec<SubscriptionNodeItem> 
 /// Parse subscription text and return both valid nodes and human-readable warnings for skipped
 /// entries (such as unsupported Shadowsocks plugins).
 pub fn parse_subscription_nodes_with_warnings(raw_content: &str) -> SubscriptionParseReport {
-    let trimmed = raw_content.trim();
+    let trimmed = raw_content.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return SubscriptionParseReport::default();
     }

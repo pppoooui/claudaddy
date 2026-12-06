@@ -132,6 +132,12 @@ function countLines(str) {
   return str.split("\n").length;
 }
 
+function capToolText(str, maxLen = 1600) {
+  const s = String(str || "");
+  if (s.length <= maxLen) return s;
+  return `${s.slice(0, maxLen)}\n…（已截断，共 ${s.length} 字符）`;
+}
+
 function normalizeToolSummary(name, input) {
   const inp = input && typeof input === "object" ? input : {};
   const filePath = inp.file_path || inp.path || inp.notebook_path || "";
@@ -142,25 +148,49 @@ function normalizeToolSummary(name, input) {
   let detail = "";
 
   if (name === "Write") {
-    added = countLines(inp.content || "");
+    const content = typeof inp.content === "string" ? inp.content : "";
+    added = countLines(content);
     label = baseName ? `已建立 ${baseName}` : "已写入文件";
-    detail = filePath;
+    detail = [
+      filePath ? `路径：${filePath}` : "",
+      content ? capToolText(content) : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
   } else if (name === "Edit") {
-    added = countLines(inp.new_string || "");
-    removed = countLines(inp.old_string || "");
+    const oldText = typeof inp.old_string === "string" ? inp.old_string : "";
+    const newText = typeof inp.new_string === "string" ? inp.new_string : "";
+    added = countLines(newText);
+    removed = countLines(oldText);
     label = baseName ? `已编辑 ${baseName}` : "已编辑文件";
-    detail = filePath;
+    detail = [
+      filePath ? `路径：${filePath}` : "",
+      oldText || newText
+        ? `--- 原内容 ---\n${capToolText(oldText)}\n+++ 新内容 +++\n${capToolText(newText)}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
   } else if (name === "MultiEdit" && Array.isArray(inp.edits)) {
-    for (const ed of inp.edits) {
-      added += countLines(ed && ed.new_string);
-      removed += countLines(ed && ed.old_string);
+    const diffs = [];
+    for (let i = 0; i < inp.edits.length; i += 1) {
+      const ed = inp.edits[i] || {};
+      const oldText = typeof ed.old_string === "string" ? ed.old_string : "";
+      const newText = typeof ed.new_string === "string" ? ed.new_string : "";
+      added += countLines(newText);
+      removed += countLines(oldText);
+      if (oldText || newText) {
+        diffs.push(
+          `--- 修改 ${i + 1} · 原内容 ---\n${capToolText(oldText, 900)}\n+++ 修改 ${i + 1} · 新内容 +++\n${capToolText(newText, 900)}`,
+        );
+      }
     }
     label = baseName ? `已编辑 ${baseName}` : "已批量编辑文件";
-    detail = filePath;
+    detail = [filePath ? `路径：${filePath}` : "", ...diffs].filter(Boolean).join("\n\n");
   } else if (name === "Bash") {
     const cmd = String(inp.command || "").trim();
     label = inp.description ? `已执行：${inp.description}` : "已执行终端指令";
-    detail = cmd.length > 180 ? `${cmd.slice(0, 180)}…` : cmd;
+    detail = cmd ? `$ ${capToolText(cmd, 800)}` : "";
   } else if (name === "Read") {
     label = baseName ? `已读取 ${baseName}` : "已读取文件";
     detail = filePath;

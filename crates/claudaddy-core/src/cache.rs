@@ -28,6 +28,18 @@ pub struct CacheStats {
     pub translation_entries: u64,
     pub roundtrip_entries: u64,
     pub total_hits: u64,
+    #[serde(default)]
+    pub oldest_created_at: Option<i64>,
+    #[serde(default)]
+    pub last_hit_at: Option<i64>,
+    #[serde(default)]
+    pub lifetime_prompt_tokens: u64,
+    #[serde(default)]
+    pub lifetime_completion_tokens: u64,
+    #[serde(default)]
+    pub lifetime_total_tokens: u64,
+    #[serde(default)]
+    pub lifetime_saved_tokens: u64,
 }
 
 /// Strictly per-profile isolated SQLite cache.
@@ -92,6 +104,18 @@ impl ProfileCache {
                 created_at INTEGER NOT NULL,
                 last_used_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS translation_usage_totals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                saved_tokens INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO translation_usage_totals
+                (id, prompt_tokens, completion_tokens, total_tokens, saved_tokens, updated_at)
+            VALUES (1, 0, 0, 0, 0, 0);
             "#,
         )?;
 
@@ -306,6 +330,59 @@ impl ProfileCache {
         .map_err(Into::into)
     }
 
+    pub fn record_token_usage(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        total_tokens: u64,
+    ) -> CoreResult<()> {
+        if prompt_tokens == 0 && completion_tokens == 0 && total_tokens == 0 {
+            return Ok(());
+        }
+        let effective_total = if total_tokens > 0 {
+            total_tokens
+        } else {
+            prompt_tokens.saturating_add(completion_tokens)
+        };
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("cache mutex poisoned");
+        conn.execute(
+            r#"
+            UPDATE translation_usage_totals
+            SET prompt_tokens = prompt_tokens + ?1,
+                completion_tokens = completion_tokens + ?2,
+                total_tokens = total_tokens + ?3,
+                updated_at = ?4
+            WHERE id = 1
+            "#,
+            params![
+                prompt_tokens as i64,
+                completion_tokens as i64,
+                effective_total as i64,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn record_cache_saved_tokens(&self, saved_tokens: u64) -> CoreResult<()> {
+        if saved_tokens == 0 {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().expect("cache mutex poisoned");
+        conn.execute(
+            r#"
+            UPDATE translation_usage_totals
+            SET saved_tokens = saved_tokens + ?1,
+                updated_at = ?2
+            WHERE id = 1
+            "#,
+            params![saved_tokens as i64, now],
+        )?;
+        Ok(())
+    }
+
     pub fn stats(&self) -> CoreResult<CacheStats> {
         let conn = self.conn.lock().expect("cache mutex poisoned");
         let translation_entries: i64 =
@@ -317,10 +394,38 @@ impl ProfileCache {
             [],
             |r| r.get(0),
         )?;
+        let oldest_created_at: Option<i64> = conn
+            .query_row("SELECT MIN(created_at) FROM translation_cache", [], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        let last_hit_at: Option<i64> = conn
+            .query_row(
+                "SELECT MAX(last_used_at) FROM translation_cache WHERE hit_count > 0",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let (lifetime_prompt_tokens, lifetime_completion_tokens, lifetime_total_tokens, lifetime_saved_tokens): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT prompt_tokens, completion_tokens, total_tokens, saved_tokens FROM translation_usage_totals WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0, 0, 0));
         Ok(CacheStats {
             translation_entries: translation_entries as u64,
             roundtrip_entries: roundtrip_entries as u64,
             total_hits: total_hits as u64,
+            oldest_created_at,
+            last_hit_at,
+            lifetime_prompt_tokens: lifetime_prompt_tokens.max(0) as u64,
+            lifetime_completion_tokens: lifetime_completion_tokens.max(0) as u64,
+            lifetime_total_tokens: lifetime_total_tokens.max(0) as u64,
+            lifetime_saved_tokens: lifetime_saved_tokens.max(0) as u64,
         })
     }
 }

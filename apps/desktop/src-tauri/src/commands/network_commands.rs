@@ -1,3 +1,104 @@
+async fn fetch_subscription_once(
+    url: &str,
+    user_agent: &str,
+    proxy: Option<reqwest::Proxy>,
+) -> Result<String, String> {
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(18))
+        .user_agent(user_agent)
+        .redirect(reqwest::redirect::Policy::limited(10));
+    if let Some(p) = proxy {
+        builder = builder.proxy(p);
+    }
+    let client = builder.build().map_err(|e| e.without_url().to_string())?;
+    let resp = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "*/*")
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.text()
+        .await
+        .map_err(|e| format!("读取订阅内容失败：{}", e.without_url()))
+}
+
+/// Clash Verge-compatible subscription fetcher:
+/// - Tries standard Clash Verge / Mihomo User-Agents (`clash-verge/v2.2.3`, `clash.meta`, `ClashforWindows/0.20.39`).
+/// - On ANY direct network/TLS/HTTP failure OR unparseable/empty body (e.g. Cloudflare/GFW block page),
+///   automatically retries through the host system proxy (`detect_host_system_proxy`).
+async fn fetch_and_parse_subscription_url(
+    url: &str,
+    allow_providers: bool,
+) -> Result<(Vec<SubscriptionNodeItem>, Vec<String>), String> {
+    let user_agents = ["clash-verge/v2.2.3", "clash.meta", "ClashforWindows/0.20.39"];
+    let sys_proxy = detect_host_system_proxy().and_then(|spec| spec.to_reqwest_proxy().ok());
+    let mut errors: Vec<String> = Vec::new();
+    let mut all_warnings: Vec<String> = Vec::new();
+
+    for ua in user_agents {
+        let mut attempts: Vec<(&str, Option<reqwest::Proxy>)> = vec![("直连", None)];
+        if let Some(proxy) = sys_proxy.clone() {
+            attempts.push(("系统代理", Some(proxy)));
+        }
+        for (route_label, proxy) in attempts {
+            match fetch_subscription_once(url, ua, proxy).await {
+                Ok(body) => {
+                    let report = parse_subscription_nodes_with_warnings(&body);
+                    if !report.nodes.is_empty() {
+                        return Ok((report.nodes, report.warnings));
+                    }
+                    all_warnings.extend(report.warnings);
+
+                    if allow_providers {
+                        let provider_urls = extract_clash_proxy_provider_urls(&body);
+                        if !provider_urls.is_empty() {
+                            let mut merged = Vec::new();
+                            let mut merged_warnings = Vec::new();
+                            for p_url in provider_urls.into_iter().take(4) {
+                                if let Ok((p_nodes, p_warns)) =
+                                    Box::pin(fetch_and_parse_subscription_url(&p_url, false)).await
+                                {
+                                    merged.extend(p_nodes);
+                                    merged_warnings.extend(p_warns);
+                                }
+                            }
+                            if !merged.is_empty() {
+                                return Ok((merged, merged_warnings));
+                            }
+                        }
+                    }
+
+                    errors.push(format!("{ua}({route_label}) 返回内容未包含可解析节点"));
+                }
+                Err(err) => {
+                    errors.push(format!("{ua}({route_label}): {err}"));
+                }
+            }
+        }
+    }
+
+    if !all_warnings.is_empty() {
+        return Err(format!(
+            "订阅已获取但节点被跳过：{}",
+            all_warnings.into_iter().take(3).collect::<Vec<_>>().join("；")
+        ));
+    }
+    let summary = errors.into_iter().take(3).collect::<Vec<_>>().join("；");
+    Err(format!(
+        "订阅拉取或解析失败（{}）{}",
+        summary,
+        if sys_proxy.is_none() {
+            "；如机场域名需代理访问，请先开启系统代理或直接粘贴 Clash YAML / 节点内容"
+        } else {
+            ""
+        }
+    ))
+}
+
 #[tauri::command]
 async fn parse_proxy_subscription(
     content_or_url: String,
@@ -7,41 +108,22 @@ async fn parse_proxy_subscription(
         return Err("请粘贴订阅链接、Clash YAML 配置或多条节点链接".into());
     }
 
-    let raw_text = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        let client = |proxy: Option<reqwest::Proxy>| {
-            let mut builder = reqwest::Client::builder().no_proxy()
-                .timeout(Duration::from_secs(15))
-                .user_agent("clash-verge/v2.2.3")
-                .redirect(reqwest::redirect::Policy::limited(10));
-            if let Some(p) = proxy { builder = builder.proxy(p); }
-            builder.build().map_err(|e| e.without_url().to_string())
-        };
-        let request = |c: reqwest::Client| c.get(trimmed).header(reqwest::header::ACCEPT, "*/*").send();
-        let resp = match request(client(None)?).await {
-            Ok(response) => response,
-            Err(err) if err.is_connect() || err.is_timeout() => {
-                let direct = err.without_url();
-                let proxy = detect_host_system_proxy()
-                    .ok_or_else(|| format!("订阅直连失败：{direct}；未检测到已配置的系统代理"))?;
-                let proxy = proxy.to_reqwest_proxy().map_err(|_| "无法使用已配置的系统代理")?;
-                request(client(Some(proxy))?).await.map_err(|e|
-                    format!("订阅直连失败：{direct}；系统代理重试失败：{}", e.without_url()))?
-            }
-            Err(err) => return Err(format!("订阅请求失败：{}", err.without_url())),
-        };
-        if !resp.status().is_success() {
-            return Err(format!("订阅服务器返回 HTTP {}", resp.status()));
-        }
-        resp.text().await.map_err(|e| format!("读取订阅内容失败：{}", e.without_url()))?
-    } else {
-        trimmed.to_string()
-    };
-
-    let nodes = parse_subscription_nodes(&raw_text);
-    if nodes.is_empty() {
-        return Err("未能解析出可用节点（支持 Clash YAML proxies、Base64 订阅，或 vless/vmess/trojan/ss/hysteria2 链接）".into());
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let (nodes, _warnings) = fetch_and_parse_subscription_url(trimmed, true).await?;
+        return Ok(nodes);
     }
-    Ok(nodes)
+
+    let report = parse_subscription_nodes_with_warnings(trimmed);
+    if report.nodes.is_empty() {
+        if !report.warnings.is_empty() {
+            return Err(format!(
+                "未能解析出可用节点：{}",
+                report.warnings.into_iter().take(3).collect::<Vec<_>>().join("；")
+            ));
+        }
+        return Err("未能解析出可用节点（支持 Clash YAML proxies、Base64 订阅，或 vless/vmess/trojan/ss/hysteria2/anytls/tuic 链接）".into());
+    }
+    Ok(report.nodes)
 }
 
 #[tauri::command]

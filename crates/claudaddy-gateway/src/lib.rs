@@ -14,8 +14,8 @@ pub use netstack::{
 };
 pub use node_uri::{
     ParsedProxyNode, SubscriptionNodeItem, SubscriptionParseReport, build_singbox_config_json,
-    is_singbox_node_spec, parse_proxy_node, parse_subscription_nodes,
-    parse_subscription_nodes_with_warnings, validate_any_proxy_spec,
+    extract_clash_proxy_provider_urls, is_singbox_node_spec, parse_proxy_node,
+    parse_subscription_nodes, parse_subscription_nodes_with_warnings, validate_any_proxy_spec,
 };
 pub use probe::{DEFAULT_IP_PROBE_URL, ProxyProbeResult, probe_static_proxy};
 pub use proxy_spec::{

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use claudaddy_core::{ProfileCache, TranslationDirection, TranslationMode};
 use futures_util::future::join_all;
@@ -7,7 +8,14 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::protect::MaskedText;
-use crate::translator::{TranslationRequest, Translator};
+use crate::translator::{TranslationRequest, Translator, estimate_text_tokens};
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineMetricsSnapshot {
@@ -21,6 +29,18 @@ pub struct EngineMetricsSnapshot {
     pub translator_calls: u64,
     pub translator_fallbacks: u64,
     pub roundtrip_restores: u64,
+    #[serde(default)]
+    pub translator_prompt_tokens: u64,
+    #[serde(default)]
+    pub translator_completion_tokens: u64,
+    #[serde(default)]
+    pub translator_total_tokens: u64,
+    #[serde(default)]
+    pub translator_total_latency_ms: u64,
+    #[serde(default)]
+    pub cache_saved_tokens: u64,
+    #[serde(default)]
+    pub last_cache_hit_at: u64,
 }
 
 #[derive(Debug, Default)]
@@ -35,6 +55,12 @@ pub struct EngineMetrics {
     pub translator_calls: AtomicU64,
     pub translator_fallbacks: AtomicU64,
     pub roundtrip_restores: AtomicU64,
+    pub translator_prompt_tokens: AtomicU64,
+    pub translator_completion_tokens: AtomicU64,
+    pub translator_total_tokens: AtomicU64,
+    pub translator_total_latency_ms: AtomicU64,
+    pub cache_saved_tokens: AtomicU64,
+    pub last_cache_hit_at: AtomicU64,
 }
 
 impl EngineMetrics {
@@ -50,6 +76,12 @@ impl EngineMetrics {
             translator_calls: self.translator_calls.load(Ordering::Relaxed),
             translator_fallbacks: self.translator_fallbacks.load(Ordering::Relaxed),
             roundtrip_restores: self.roundtrip_restores.load(Ordering::Relaxed),
+            translator_prompt_tokens: self.translator_prompt_tokens.load(Ordering::Relaxed),
+            translator_completion_tokens: self.translator_completion_tokens.load(Ordering::Relaxed),
+            translator_total_tokens: self.translator_total_tokens.load(Ordering::Relaxed),
+            translator_total_latency_ms: self.translator_total_latency_ms.load(Ordering::Relaxed),
+            cache_saved_tokens: self.cache_saved_tokens.load(Ordering::Relaxed),
+            last_cache_hit_at: self.last_cache_hit_at.load(Ordering::Relaxed),
         }
     }
 }
@@ -93,6 +125,31 @@ impl TranslationEngine {
         &self.metrics
     }
 
+    fn record_usage(&self, usage: &crate::translator::TranslationUsage, elapsed_ms: u64) {
+        let total = if usage.total_tokens > 0 {
+            usage.total_tokens
+        } else {
+            usage
+                .prompt_tokens
+                .saturating_add(usage.completion_tokens)
+        };
+        self.metrics
+            .translator_prompt_tokens
+            .fetch_add(usage.prompt_tokens, Ordering::Relaxed);
+        self.metrics
+            .translator_completion_tokens
+            .fetch_add(usage.completion_tokens, Ordering::Relaxed);
+        self.metrics
+            .translator_total_tokens
+            .fetch_add(total, Ordering::Relaxed);
+        self.metrics
+            .translator_total_latency_ms
+            .fetch_add(elapsed_ms, Ordering::Relaxed);
+        let _ = self
+            .cache
+            .record_token_usage(usage.prompt_tokens, usage.completion_tokens, total);
+    }
+
     /// Upstream: translate user natural language into `upstream_lang` while protecting code,
     /// Claude Code XML tags, paths, URLs, `@file`, commands, and flags.
     pub async fn translate_user_to_english(&self, raw: &str) -> crate::error::ProxyResult<String> {
@@ -113,7 +170,16 @@ impl TranslationEngine {
         ) && !cached_masked.trim().is_empty()
             && let Ok(restored) = masked.restore(&cached_masked)
         {
+            let saved = estimate_text_tokens(&masked.masked)
+                .saturating_add(estimate_text_tokens(&cached_masked));
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .cache_saved_tokens
+                .fetch_add(saved, Ordering::Relaxed);
+            self.metrics
+                .last_cache_hit_at
+                .store(now_unix_secs(), Ordering::Relaxed);
+            let _ = self.cache.record_cache_saved_tokens(saved);
             return Ok(restored);
         }
 
@@ -128,7 +194,11 @@ impl TranslationEngine {
             target_lang: self.upstream_lang.clone(),
         };
 
-        let translated = self.translator.translate(&req).await?;
+        let started = Instant::now();
+        let output = self.translator.translate_with_usage(&req).await?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.record_usage(&output.usage, elapsed_ms);
+        let translated = output.text;
         if translated.trim().is_empty() {
             return Err(crate::error::ProxyError::TranslatorInvalidResponse(
                 "empty translation".into(),
@@ -171,7 +241,16 @@ impl TranslationEngine {
         ) && !cached_masked.trim().is_empty()
             && let Ok(restored) = masked.restore(&cached_masked)
         {
+            let saved = estimate_text_tokens(&masked.masked)
+                .saturating_add(estimate_text_tokens(&cached_masked));
             self.metrics.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .cache_saved_tokens
+                .fetch_add(saved, Ordering::Relaxed);
+            self.metrics
+                .last_cache_hit_at
+                .store(now_unix_secs(), Ordering::Relaxed);
+            let _ = self.cache.record_cache_saved_tokens(saved);
             return format!("{lead_ws}{md_prefix}{restored}{trail_ws}");
         }
 
@@ -186,8 +265,12 @@ impl TranslationEngine {
             target_lang: self.target_lang.clone(),
         };
 
-        match self.translator.translate(&req).await {
-            Ok(translated_masked) => {
+        let started = Instant::now();
+        match self.translator.translate_with_usage(&req).await {
+            Ok(output) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                self.record_usage(&output.usage, elapsed_ms);
+                let translated_masked = output.text;
                 let cleaned = translated_masked.trim();
                 if cleaned.is_empty() {
                     warn!("downstream translator returned empty text; falling back to original");
