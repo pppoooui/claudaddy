@@ -1,6 +1,6 @@
-# ClauDaddy
+# Claudaddy
 
-> 在隔离虚拟机里运行原生 Claude Code：官方风格独立桌面窗口、双向翻译、独立设备指纹与零泄漏网络。
+> 完全模拟外国本地人使用 Claude Code。当地机器指纹、当地语言输入输出跟 Claude 一致；只差使用习惯这部分需要用户注意，其它全模拟。
 
 - 官网：[claudaddy.com](https://claudaddy.com)
 - 下载最新安装包：[GitHub Releases](https://github.com/pppoooui/claudaddy/releases/latest)
@@ -12,7 +12,7 @@
 ## 界面预览
 
 <p align="center">
-  <a href="./docs/images/C1.png"><img src="./docs/images/C1.png" alt="C1 · ClauDaddy 主界面：隔离虚拟机与一键启动" width="100%"></a>
+  <a href="./docs/images/C1.png"><img src="./docs/images/C1.png" alt="C1 · Claudaddy 主界面：隔离虚拟机与一键启动" width="100%"></a>
 </p>
 <p align="center"><sub><b>C1</b> · 主界面：多虚拟机隔离、联网状态与一键启动 Claude Code</sub></p>
 
@@ -64,7 +64,7 @@
 
 ```text
 +-----------------------------------------------------------------------+
-|  ClauDaddy Desktop (Tauri v2 + React + xterm.js)                      |
+|  Claudaddy Desktop (Tauri v2 + React + xterm.js)                      |
 |  - Multi-Profile Manager / Keychain Credentials / CDP Browser Modal   |
 +----------------------------+----------------------+-------------------+
                              |                      |
@@ -91,12 +91,12 @@
 ## 快速安装（macOS Apple Silicon）
 
 1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.5_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
-2. 双击打开 DMG，将 `ClauDaddy.app` 拖入「应用程序」。
+2. 双击打开 DMG，将 `Claudaddy.app` 拖入「应用程序」。
 3. 首次打开若 macOS Gatekeeper 提示「无法验证开发者」（当前开源版为 ad-hoc 签名），在终端执行一次即可放行：
    ```bash
-   xattr -cr /Applications/ClauDaddy.app
+   xattr -cr /Applications/Claudaddy.app
    ```
-4. 打开 ClauDaddy：
+4. 打开 Claudaddy：
    - 宿主机**无需预先安装 Claude Code 或 Node.js**；
    - 点击「设置 → 虚拟机与浏览器 MCP」拉取校验 Debian arm64 底座镜像（或使用本地已有镜像），按需配置静态住宅代理、翻译 API Key 与设备指纹，点击「启动隔离 VM」即可使用原版 `claude`。
 
@@ -155,4 +155,4 @@ cd apps/desktop && npm ci && npm run build
 ## 开源协议与免责声明
 
 - 本项目基于 [MIT License](./LICENSE) 开源。
-- **Disclaimer**: ClauDaddy is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
+- **Disclaimer**: Claudaddy is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
