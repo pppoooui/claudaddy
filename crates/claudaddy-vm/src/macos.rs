@@ -189,8 +189,9 @@ impl MacVzBackend {
     ) {
         #[cfg(unix)]
         {
-            let guard = self.instances.lock().await;
-            if let Some(vm) = guard.get(profile_id) {
+            let mut guard = self.instances.lock().await;
+            if let Some(vm) = guard.get_mut(profile_id) {
+                vm.exit_ip = static_proxy.last_exit_ip.clone();
                 vm.gateway.update_static_proxy(static_proxy).await;
                 info!(profile = %profile_id, "hot-updated running VM zero-leak gateway proxy config");
             }
@@ -198,6 +199,13 @@ impl MacVzBackend {
         #[cfg(not(unix))]
         {
             let _ = (profile_id, static_proxy);
+        }
+    }
+
+    pub async fn update_exit_ip(&self, profile_id: &str, exit_ip: Option<String>) {
+        let mut guard = self.instances.lock().await;
+        if let Some(vm) = guard.get_mut(profile_id) {
+            vm.exit_ip = exit_ip;
         }
     }
 

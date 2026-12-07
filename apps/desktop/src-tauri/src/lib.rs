@@ -634,12 +634,9 @@ pub fn run() {
                 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
                 let check_updates = MenuItemBuilder::with_id("check-for-updates", "Check for Updates…")
                     .build(app)?;
-                let export_diag = MenuItemBuilder::with_id("export-diagnostics", "导出本地诊断与崩溃日志…")
-                    .build(app)?;
                 let app_submenu = SubmenuBuilder::new(app, "Claudaddy")
                     .item(&PredefinedMenuItem::about(app, Some("About Claudaddy"), None)?)
                     .item(&check_updates)
-                    .item(&export_diag)
                     .separator()
                     .item(&PredefinedMenuItem::services(app, None)?)
                     .separator()
@@ -674,7 +671,6 @@ pub fn run() {
         .on_menu_event(|app, event| {
             let action = match event.id().as_ref() {
                 "check-for-updates" => Some("check_for_updates"),
-                "export-diagnostics" => Some("export_diagnostics"),
                 _ => None,
             };
             if let Some(kind) = action {
@@ -774,24 +770,36 @@ pub fn run() {
             }
             if let tauri::WindowEvent::Destroyed = event
                 && window.label() == "main"
-                && let Some(state) = window.try_state::<AppState>()
             {
-                for (label, child) in window.app_handle().webview_windows() {
-                    if label.starts_with("terminal-") { let _ = child.close(); }
-                }
-                state.pty.close_all();
-                let cdp = state.cdp_browser.clone();
-                let singbox = state.singbox.clone();
-                let vm_backend = Arc::clone(&state.vm_backend);
-                tauri::async_runtime::block_on(async move {
-                    cdp.disconnect_all().await;
-                    vm_backend.stop_all().await;
-                    singbox.stop_all().await;
-                });
+                cleanup_all_runtime(window.app_handle());
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Claudaddy desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Claudaddy desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                cleanup_all_runtime(app_handle);
+            }
+        });
+}
+
+fn cleanup_all_runtime(app: &AppHandle) {
+    for (label, child) in app.webview_windows() {
+        if label.starts_with("terminal-") || label.starts_with("workspace-") {
+            let _ = child.close();
+        }
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        state.pty.close_all();
+        let cdp = state.cdp_browser.clone();
+        let singbox = state.singbox.clone();
+        let vm_backend = Arc::clone(&state.vm_backend);
+        tauri::async_runtime::block_on(async move {
+            cdp.disconnect_all().await;
+            vm_backend.stop_all().await;
+            singbox.stop_all().await;
+        });
+    }
 }
 
 #[cfg(test)]

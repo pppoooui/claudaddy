@@ -339,7 +339,23 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
       updateProfileInState(updated);
       setProxySpecInput("");
       setDirectNetStep(0);
+      setProbeResult(null);
       notify("独立代理 IP 配置已保存并实时热生效（无需重启虚拟机）");
+      if (updated.static_proxy_enabled || !updated.kill_switch) {
+        const targetId = updated.id;
+        void invoke<ProxyProbeResult>("probe_profile_proxy", {
+          profileId: targetId,
+        })
+          .then(async (res) => {
+            if (currentProfile.current === targetId) {
+              setProbeResult(res);
+            }
+            await loadBootstrap();
+          })
+          .catch(() => {
+            // Non-fatal background probe
+          });
+      }
     } catch (err) {
       notify(`代理格式或保存失败: ${String(err)}`, true);
     }
@@ -361,7 +377,21 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
       setProxyEnabled(false);
       setKillSwitch(false);
       setDirectNetStep(0);
+      setProbeResult(null);
       notify("已二次确认并启用「本机网络直连」（实时热生效）");
+      const targetId = updated.id;
+      void invoke<ProxyProbeResult>("probe_profile_proxy", {
+        profileId: targetId,
+      })
+        .then(async (res) => {
+          if (currentProfile.current === targetId) {
+            setProbeResult(res);
+          }
+          await loadBootstrap();
+        })
+        .catch(() => {
+          // Non-fatal background probe
+        });
     } catch (err) {
       notify(`切换本机网络直连失败: ${String(err)}`, true);
     }

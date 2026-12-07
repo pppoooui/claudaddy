@@ -8,26 +8,25 @@ import type {
 import type { WorkspaceState } from "./useWorkspaceState";
 
 type Props = Pick<WorkspaceState,
-  "currentProfile" | "boot" | "setBoot" | "activeId"
+  "currentProfile" | "boot" | "setBoot"
   | "agentStatus" | "setAgentStatus" | "setActiveSessionId" | "setActiveSessionTitle"
   | "setChatItems" | "setChatTodos" | "installingClaude" | "setInstallingClaude"
   | "setInstallClaudeLog" | "setLoginInProgress" | "setLoginStatusText" | "autoClaudeInstallTriedRef"
-  | "setShowProfileMenu" | "autoUnpackTriggeredRef" | "autoStartedVmIdsRef" | "userStoppedVmIdsRef"
-  | "setStartingVmIds" | "manifestUrl" | "setDownloadProgress" | "downloadingImage"
+  | "setShowProfileMenu" | "autoUnpackTriggeredRef"
+  | "setStartingVmIds" | "manifestUrl" | "setDownloadProgress"
   | "setDownloadingImage" | "notify"
 > & {
   activeProfile: ProfileView | null;
   refreshRuntime: (pid: string) => Promise<void>;
-  profileIdsKey: string;
   refreshAgentStatus: (pid: string) => Promise<void>;
   isVmRunning: boolean;
 };
 
-export function useVmActions({ currentProfile, boot, setBoot, activeId, agentStatus, setAgentStatus, setActiveSessionId, setActiveSessionTitle,
+export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAgentStatus, setActiveSessionId, setActiveSessionTitle,
   setChatItems, setChatTodos, installingClaude, setInstallingClaude, setInstallClaudeLog, setLoginInProgress,
   setLoginStatusText, autoClaudeInstallTriedRef, setShowProfileMenu, autoUnpackTriggeredRef,
-  autoStartedVmIdsRef, userStoppedVmIdsRef, setStartingVmIds, manifestUrl, setDownloadProgress,
-  downloadingImage, setDownloadingImage, notify, activeProfile, refreshRuntime, profileIdsKey,
+  setStartingVmIds, manifestUrl, setDownloadProgress,
+  setDownloadingImage, notify, activeProfile, refreshRuntime,
   refreshAgentStatus, isVmRunning, }: Props) {
   const handleStartVmFor = useCallback(
     async (pid: string, silent = false) => {
@@ -41,7 +40,6 @@ export function useVmActions({ currentProfile, boot, setBoot, activeId, agentSta
         }
         return;
       }
-      userStoppedVmIdsRef.current.delete(pid);
       setStartingVmIds((prev) => ({ ...prev, [pid]: true }));
       try {
         await invoke("start_profile_vm", { profileId: pid });
@@ -68,7 +66,6 @@ export function useVmActions({ currentProfile, boot, setBoot, activeId, agentSta
   );
 
   const handleStopVmFor = async (pid: string) => {
-    userStoppedVmIdsRef.current.add(pid);
     try {
       await invoke("stop_profile_vm", { profileId: pid });
       refreshRuntime(pid);
@@ -123,45 +120,6 @@ export function useVmActions({ currentProfile, boot, setBoot, activeId, agentSta
       handleInstallBundledImage(false).catch(() => { });
     }
   }, [boot, handleInstallBundledImage]);
-
-  // Auto-start isolated VMs by default once the base image is ready (active VM first, up to 4 VMs)
-  const baseImageReady = Boolean(boot?.base_image.ready);
-  useEffect(() => {
-    if (!baseImageReady || !profileIdsKey || downloadingImage) return;
-    const allIds = (boot?.profiles ?? []).filter(p => p.static_proxy_enabled && p.kill_switch).map(p => p.id);
-    const ordered = [
-      ...allIds.filter((id) => id === activeId),
-      ...allIds.filter((id) => id !== activeId),
-    ].slice(0, 4);
-
-    const pendingIds = ordered.filter(
-      (pid) =>
-        !autoStartedVmIdsRef.current.has(pid) &&
-        !userStoppedVmIdsRef.current.has(pid),
-    );
-    if (pendingIds.length === 0) return;
-
-    (async () => {
-      for (let i = 0; i < pendingIds.length; i += 1) {
-        const pid = pendingIds[i];
-        if (
-          autoStartedVmIdsRef.current.has(pid) ||
-          userStoppedVmIdsRef.current.has(pid)
-        ) {
-          continue;
-        }
-        autoStartedVmIdsRef.current.add(pid);
-        try {
-          await handleStartVmFor(pid, true);
-        } catch {
-          // Allow user to retry manually via 启动
-        }
-        if (i + 1 < pendingIds.length) {
-          await new Promise((r) => setTimeout(r, 500));
-        }
-      }
-    })();
-  }, [baseImageReady, profileIdsKey, activeId, downloadingImage, handleStartVmFor]);
 
   const handleDownloadBaseImage = async () => {
     setDownloadingImage(true);

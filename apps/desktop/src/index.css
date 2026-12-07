@@ -60,22 +60,23 @@
 [data-code=true] main div:has(> textarea) { border-radius: 16px; box-shadow: 0 3px 16px #26231c0d; }
 [data-code=true] textarea { min-height: 76px; }
 
-/* Vivid 4-dot diagonal cross-swap running indicator for detached workspace sidebar */
-@keyframes cd-dot-tl {
-  0%, 100% { transform: translate(0, 0) scale(1.12); background-color: #0284c7; opacity: 1; }
-  50% { transform: translate(8px, 8px) scale(0.86); background-color: #38bdf8; opacity: 0.78; }
-}
-@keyframes cd-dot-tr {
-  0%, 100% { transform: translate(0, 0) scale(0.86); background-color: #38bdf8; opacity: 0.78; }
-  50% { transform: translate(-8px, 8px) scale(1.12); background-color: #0284c7; opacity: 1; }
-}
-@keyframes cd-dot-bl {
-  0%, 100% { transform: translate(0, 0) scale(0.86); background-color: #38bdf8; opacity: 0.78; }
-  50% { transform: translate(8px, -8px) scale(1.12); background-color: #0284c7; opacity: 1; }
-}
-@keyframes cd-dot-br {
-  0%, 100% { transform: translate(0, 0) scale(1.12); background-color: #0284c7; opacity: 1; }
-  50% { transform: translate(-8px, -8px) scale(0.86); background-color: #38bdf8; opacity: 0.78; }
+/* Crisp 4-dot single dark-blue clockwise chase (uniform size, no scaling) */
+@keyframes cd-dot-cw {
+  0%, 20% {
+    background-color: #0284c7;
+    opacity: 1;
+    box-shadow: 0 0 3px rgba(2, 132, 199, 0.45);
+  }
+  26%, 94% {
+    background-color: #93c5fd;
+    opacity: 0.72;
+    box-shadow: none;
+  }
+  100% {
+    background-color: #0284c7;
+    opacity: 1;
+    box-shadow: 0 0 3px rgba(2, 132, 199, 0.45);
+  }
 }
 
 .cd-running-dots {
@@ -90,25 +91,26 @@
   width: 5px;
   height: 5px;
   border-radius: 9999px;
-  box-shadow: 0 0 4px rgba(2, 132, 199, 0.45);
+  background-color: #93c5fd;
+  animation: cd-dot-cw 1.04s linear infinite;
 }
 .cd-running-dots > span:nth-child(1) {
   top: 0;
   left: 0;
-  animation: cd-dot-tl 1.05s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-delay: 0s;
 }
 .cd-running-dots > span:nth-child(2) {
   top: 0;
   left: 8px;
-  animation: cd-dot-tr 1.05s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
-}
-.cd-running-dots > span:nth-child(3) {
-  top: 8px;
-  left: 0;
-  animation: cd-dot-bl 1.05s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-delay: -0.78s;
 }
 .cd-running-dots > span:nth-child(4) {
   top: 8px;
   left: 8px;
-  animation: cd-dot-br 1.05s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+  animation-delay: -0.52s;
+}
+.cd-running-dots > span:nth-child(3) {
+  top: 8px;
+  left: 0;
+  animation-delay: -0.26s;
 }

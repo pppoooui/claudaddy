@@ -47,7 +47,7 @@ import {CodeMode} from "./CodeMode";
 export default function App() {
   const [code,setCode]=useLocalState(false);
   const [query,setQuery]=useLocalState("");
-  const [menuAutoAction, setMenuAutoAction] = useLocalState<"check_for_updates" | "export_diagnostics" | null>(null);
+  const [menuAutoAction, setMenuAutoAction] = useLocalState<"check_for_updates" | null>(null);
   const state = useWorkspaceState();
   const polling = useProfilePolling(state);
   const live = { ...state, ...polling };
@@ -70,7 +70,7 @@ export default function App() {
   useLocalEffect(() => {
     let unlisten: (() => void) | null = null;
     void listen<string>("app-menu-action", (event) => {
-      if (event.payload === "check_for_updates" || event.payload === "export_diagnostics") {
+      if (event.payload === "check_for_updates") {
         setSettingsTab("system");
         setShowSettingsModal(true);
         setMenuAutoAction(event.payload);

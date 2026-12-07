@@ -73,11 +73,19 @@ interface ProjectSessionGroup {
   sessions: NativeSessionSummary[];
 }
 
+interface SessionPrefs {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+}
+
 interface SessionMetaState {
   pinned: Record<string, boolean>;
   unread: Record<string, boolean>;
   archived: Record<string, boolean>;
   titles: Record<string, string>;
+  sessionPrefs: Record<string, SessionPrefs>;
+  defaultPrefs: SessionPrefs;
 }
 
 const EMPTY_META: SessionMetaState = {
@@ -85,6 +93,8 @@ const EMPTY_META: SessionMetaState = {
   unread: {},
   archived: {},
   titles: {},
+  sessionPrefs: {},
+  defaultPrefs: {},
 };
 
 const metaStorageKey = (profileId: string) => `claudaddy.workspace.meta.v1.${profileId}`;
@@ -99,6 +109,10 @@ function loadSessionMeta(profileId: string): SessionMetaState {
       unread: parsed.unread && typeof parsed.unread === "object" ? parsed.unread : {},
       archived: parsed.archived && typeof parsed.archived === "object" ? parsed.archived : {},
       titles: parsed.titles && typeof parsed.titles === "object" ? parsed.titles : {},
+      sessionPrefs:
+        parsed.sessionPrefs && typeof parsed.sessionPrefs === "object" ? parsed.sessionPrefs : {},
+      defaultPrefs:
+        parsed.defaultPrefs && typeof parsed.defaultPrefs === "object" ? parsed.defaultPrefs : {},
     };
   } catch {
     return EMPTY_META;
@@ -197,6 +211,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const [agentStatus, setAgentStatus] = useState<VmAgentStatus | null>(null);
   const [sessions, setSessions] = useState<NativeSessionSummary[]>([]);
   const [sessionMeta, setSessionMeta] = useState<SessionMetaState>(() => loadSessionMeta(profileId));
+  const initialStoredPrefs =
+    (initialSessionId ? sessionMeta.sessionPrefs[initialSessionId] : undefined) ??
+    sessionMeta.defaultPrefs;
+  const queryModel = query.get("model");
+  const queryPerm = query.get("permission");
+  const queryEffort = query.get("effort");
   const [selectedDir, setSelectedDir] = useState<string | null>(initialDir);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialSessionId);
   const [activeSessionTitle, setActiveSessionTitle] = useState(initialSessionTitle);
@@ -209,7 +229,9 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const [streamingThinking, setStreamingThinking] = useState("");
   const [streaming, setStreaming] = useState(false);
   const [streamingLabel, setStreamingLabel] = useState("");
-  const [model, setModel] = useState(query.get("model") || "auto");
+  const [model, setModel] = useState(
+    initialStoredPrefs?.model || (queryModel && queryModel !== "auto" ? queryModel : "auto"),
+  );
   const [availableModels, setAvailableModels] = useState<AvailableClaudeModel[]>([
     { id: "opus", label: "Opus 5.5", family: "opus", primary: true },
     { id: "sonnet", label: "Sonnet 5.5", family: "sonnet", primary: true },
@@ -224,8 +246,13 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [accountUsage, setAccountUsage] = useState<AccountUsageStatus | null>(null);
   const [refreshingUsage, setRefreshingUsage] = useState(false);
-  const [permissionMode, setPermissionMode] = useState(query.get("permission") || "auto");
-  const [effort, setEffort] = useState(query.get("effort") || "auto");
+  const [permissionMode, setPermissionMode] = useState(
+    initialStoredPrefs?.permissionMode ||
+      (queryPerm && queryPerm !== "auto" ? queryPerm : "auto"),
+  );
+  const [effort, setEffort] = useState(
+    initialStoredPrefs?.effort || (queryEffort && queryEffort !== "auto" ? queryEffort : "auto"),
+  );
   const [translationModeOverride, setTranslationModeOverride] = useState<TranslationMode | null>(null);
 
   const [sidebarHidden, setSidebarHidden] = useState(false);
@@ -258,10 +285,14 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const requestIdRef = useRef<string | null>(null);
   const resumeDirRef = useRef<{ sessionId: string; cwd: string } | null>(null);
   const streamingTextRef = useRef("");
+  const activePrefsRef = useRef<SessionPrefs>({ model, effort, permissionMode });
+  activePrefsRef.current = { model, effort, permissionMode };
   const chatReportedErrorRef = useRef(false);
   const initialSessionLoadedRef = useRef(false);
   const todoCacheRef = useRef<Map<string, string>>(new Map());
   const noticeTimerRef = useRef<number | null>(null);
+  const ipProbeInFlightRef = useRef(false);
+  const lastIpProbeAtRef = useRef(0);
   const searchModalInputRef = useRef<HTMLInputElement | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
@@ -280,6 +311,54 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       });
     },
     [profileId],
+  );
+
+  const persistSessionPrefs = useCallback(
+    (patch: Partial<SessionPrefs>, targetSessionId?: string | null) => {
+      const sid = targetSessionId !== undefined ? targetSessionId : activeSessionId;
+      updateSessionMeta((prev) => {
+        const nextDefault = { ...prev.defaultPrefs, ...patch };
+        if (!sid) {
+          return { ...prev, defaultPrefs: nextDefault };
+        }
+        return {
+          ...prev,
+          defaultPrefs: nextDefault,
+          sessionPrefs: {
+            ...prev.sessionPrefs,
+            [sid]: {
+              ...(prev.sessionPrefs[sid] ?? {}),
+              ...patch,
+            },
+          },
+        };
+      });
+    },
+    [activeSessionId, updateSessionMeta],
+  );
+
+  const handleChangeModel = useCallback(
+    (nextModel: string) => {
+      setModel(nextModel);
+      persistSessionPrefs({ model: nextModel });
+    },
+    [persistSessionPrefs],
+  );
+
+  const handleChangeEffort = useCallback(
+    (nextEffort: string) => {
+      setEffort(nextEffort);
+      persistSessionPrefs({ effort: nextEffort });
+    },
+    [persistSessionPrefs],
+  );
+
+  const handleChangePermissionMode = useCallback(
+    (nextPermission: string) => {
+      setPermissionMode(nextPermission);
+      persistSessionPrefs({ permissionMode: nextPermission });
+    },
+    [persistSessionPrefs],
   );
 
   const notify = useCallback((text: string, isError = false) => {
@@ -408,11 +487,83 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     [profileId, notify],
   );
 
+  const refreshBoot = useCallback(async () => {
+    try {
+      const nextBoot = await invoke<BootstrapState>("get_bootstrap_state");
+      setBoot(nextBoot);
+    } catch {
+      // Ignore transient refresh errors
+    }
+  }, []);
+
+  const probeExitIpSilently = useCallback(
+    async (force = false) => {
+      if (!profileId || ipProbeInFlightRef.current) return;
+      const now = Date.now();
+      if (!force && now - lastIpProbeAtRef.current < 12000) return;
+      ipProbeInFlightRef.current = true;
+      lastIpProbeAtRef.current = now;
+      try {
+        await invoke("probe_profile_proxy", { profileId });
+        await refreshBoot();
+        await refreshAgentStatus();
+      } catch {
+        // Non-fatal background IP probe
+      } finally {
+        ipProbeInFlightRef.current = false;
+      }
+    },
+    [profileId, refreshBoot, refreshAgentStatus],
+  );
+
   useEffect(() => {
     invoke<BootstrapState>("get_bootstrap_state")
       .then(setBoot)
       .catch((err) => notify(`加载工作区配置失败: ${String(err)}`, true));
   }, [notify]);
+
+  // Keep profile metadata (exit IP, country code, proxy mode, fingerprint) synced with main window
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<string>("profile-updated", (event) => {
+      if (!event.payload || event.payload === profileId) {
+        void refreshBoot();
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [profileId, refreshBoot]);
+
+  // Auto-probe live exit IP & country when missing or in direct mode (where host VPN/Clash may switch nodes)
+  useEffect(() => {
+    if (!profile) return;
+    const networkUnlocked = profile.static_proxy_enabled || !profile.kill_switch;
+    if (!networkUnlocked) return;
+    const isDirect = !profile.static_proxy_enabled && !profile.kill_switch;
+    const missingTelemetry = !profile.last_exit_ip || !profile.last_country_code;
+    if (missingTelemetry || isDirect) {
+      void probeExitIpSilently(false);
+    }
+    const onFocus = () => {
+      void refreshBoot();
+      if (isDirect || !profile.last_country_code || !profile.last_exit_ip) {
+        void probeExitIpSilently(false);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [
+    profile?.id,
+    profile?.static_proxy_enabled,
+    profile?.kill_switch,
+    profile?.last_exit_ip,
+    profile?.last_country_code,
+    probeExitIpSilently,
+    refreshBoot,
+  ]);
 
   useEffect(() => {
     void refreshAgentStatus();
@@ -604,6 +755,16 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         resumeDirRef.current = { sessionId: resolvedSessionId, cwd: data.cwd };
         setActiveSessionId(resolvedSessionId);
         setActiveSessionTitle(sessionMeta.titles[resolvedSessionId] || title || "");
+        const savedPrefs = sessionMeta.sessionPrefs[resolvedSessionId];
+        if (savedPrefs) {
+          if (savedPrefs.model) setModel(savedPrefs.model);
+          if (savedPrefs.effort) setEffort(savedPrefs.effort);
+          if (savedPrefs.permissionMode) setPermissionMode(savedPrefs.permissionMode);
+        } else {
+          setModel(sessionMeta.defaultPrefs.model || "auto");
+          setEffort(sessionMeta.defaultPrefs.effort || "auto");
+          setPermissionMode(sessionMeta.defaultPrefs.permissionMode || "auto");
+        }
         setActiveTab("chat");
         setSelectedDir(mount?.host_path ?? null);
         setItems(data.items ?? []);
@@ -624,7 +785,17 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         notify(`加载历史会话失败: ${String(err)}`, true);
       }
     },
-    [profile, profileId, notify, stopActiveRunIfAny, sessionMeta.titles, sessionMeta.unread, updateSessionMeta],
+    [
+      profile,
+      profileId,
+      notify,
+      stopActiveRunIfAny,
+      sessionMeta.titles,
+      sessionMeta.unread,
+      sessionMeta.sessionPrefs,
+      sessionMeta.defaultPrefs,
+      updateSessionMeta,
+    ],
   );
 
   useEffect(() => {
@@ -645,6 +816,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
       if (type === "system" && typeof event.session_id === "string") {
         setActiveSessionId(event.session_id);
+        persistSessionPrefs(activePrefsRef.current, event.session_id);
         return;
       }
 
@@ -754,7 +926,10 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       }
 
       if (type === "result") {
-        if (typeof event.session_id === "string") setActiveSessionId(event.session_id);
+        if (typeof event.session_id === "string") {
+          setActiveSessionId(event.session_id);
+          persistSessionPrefs(activePrefsRef.current, event.session_id);
+        }
         if (event.is_error && typeof event.result === "string" && event.result.trim()) {
           appendItem({
             id: `err-${Date.now()}`,
@@ -809,7 +984,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         void refreshSessions();
       }
     },
-    [appendItem, refreshSessions],
+    [appendItem, refreshSessions, persistSessionPrefs],
   );
 
   useEffect(() => {
@@ -924,6 +1099,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       setSessions((prev) =>
         prev.filter((s) => s.session_id !== pendingDeleteSession.session_id),
       );
+      updateSessionMeta((prev) => {
+        if (!prev.sessionPrefs[pendingDeleteSession.session_id]) return prev;
+        const sessionPrefs = { ...prev.sessionPrefs };
+        delete sessionPrefs[pendingDeleteSession.session_id];
+        return { ...prev, sessionPrefs };
+      });
       if (activeSessionId === pendingDeleteSession.session_id) {
         stopActiveRunIfAny();
         resetConversation();
@@ -935,7 +1116,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     } finally {
       setBusyModal(false);
     }
-  }, [pendingDeleteSession, profileId, activeSessionId, stopActiveRunIfAny, resetConversation, notify]);
+  }, [pendingDeleteSession, profileId, activeSessionId, stopActiveRunIfAny, resetConversation, notify, updateSessionMeta]);
 
   const handleLogout = useCallback(async () => {
     setBusyModal(true);
@@ -1501,12 +1682,13 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         className="h-[38px] shrink-0 bg-[#F7F7F6] border-b border-[#E8E8E6] pl-[78px] pr-4 flex items-center gap-2 titlebar-drag"
       >
         <span
-          className="titlebar-no-drag inline-flex items-center gap-1.5 rounded-full bg-[#D97757] px-3 py-[3px] text-[12px] font-medium text-white shadow-[0_1px_2px_rgba(217,119,87,0.24)]"
+          data-tauri-drag-region
+          className="inline-flex items-center gap-1.5 rounded-full bg-[#D97757] px-3 py-[3px] text-[12px] font-medium text-white shadow-[0_1px_2px_rgba(217,119,87,0.24)]"
           title={`${vmDisplayTitle} · Claude Code`}
         >
-          <span>{vmDisplayTitle}</span>
-          <span className="opacity-75">·</span>
-          <span>Claude Code</span>
+          <span data-tauri-drag-region className="pointer-events-none">{vmDisplayTitle}</span>
+          <span data-tauri-drag-region className="pointer-events-none opacity-75">·</span>
+          <span data-tauri-drag-region className="pointer-events-none">Claude Code</span>
         </span>
         <button
           type="button"
@@ -1514,10 +1696,19 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             if (exitIpText) {
               void navigator.clipboard
                 ?.writeText(exitIpText)
-                .then(() => notify(`已复制出口 IP：${exitIpText}`))
+                .then(() =>
+                  notify(
+                    ipCountryMatched
+                      ? `已复制出口 IP：${exitIpText}`
+                      : `已复制出口 IP：${exitIpText}，正在重新校验地区…`,
+                  ),
+                )
                 .catch(() => notify("复制失败", true));
+              if (!ipCountryMatched) {
+                void probeExitIpSilently(true);
+              }
             } else {
-              void refreshAgentStatus();
+              void probeExitIpSilently(true);
               notify("正在检测出口 IP…");
             }
           }}
@@ -2187,10 +2378,10 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             selectedDir={selectedDir}
             selectedDirName={selectedDirName}
             sessionTitle={activeSessionTitle || "新建工作会话"}
-            onChangeModel={setModel}
+            onChangeModel={handleChangeModel}
             onRefreshModels={() => refreshModels(false)}
-            onChangePermissionMode={setPermissionMode}
-            onChangeEffort={setEffort}
+            onChangePermissionMode={handleChangePermissionMode}
+            onChangeEffort={handleChangeEffort}
             onChangeTranslationMode={handleChangeTranslationMode}
             onSelectDir={handleSelectDir}
             onSwitchProfile={handleSwitchProfile}

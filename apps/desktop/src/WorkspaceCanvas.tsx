@@ -72,6 +72,7 @@ export function WorkspaceCanvas({ boot, selectedDir, handleSelectDirectory, side
         className="h-[38px] shrink-0 px-4 border-b border-[#EFECE6] flex items-center titlebar-drag bg-white"
       >
         <div
+          data-tauri-drag-region
           className={`flex items-center gap-2 min-w-0 ${sidebarOpen ? "" : "pl-[68px]"
             }`}
         >
@@ -85,7 +86,10 @@ export function WorkspaceCanvas({ boot, selectedDir, handleSelectDirectory, side
               <PanelLeft className="w-4 h-4" />
             </button>
           )}
-          <span className="text-[13px] font-medium text-[#57544F] truncate">
+          <span
+            data-tauri-drag-region
+            className="text-[13px] font-medium text-[#57544F] truncate"
+          >
             {headerTitle}
           </span>
         </div>

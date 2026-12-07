@@ -1,5 +1,6 @@
 #[tauri::command]
 async fn update_vm_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: VmSettingsInput,
 ) -> Result<ProfileView, String> {
@@ -93,6 +94,7 @@ async fn update_vm_settings(
         .save_profile(&mut profile)
         .map_err(|e| e.to_string())?;
     let _ = state.apply_vm_changes_immediately(&profile.id).await?;
+    let _ = app.emit("profile-updated", &profile.id);
     let running = state.proxies.lock().await.contains_key(&profile.id);
     Ok(state.build_profile_view(&profile, running))
 }
@@ -124,6 +126,7 @@ async fn regenerate_profile_fingerprint(
 
 #[tauri::command]
 async fn apply_region_fingerprint(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: ApplyRegionFingerprintInput,
 ) -> Result<ProfileView, String> {
@@ -161,6 +164,7 @@ async fn apply_region_fingerprint(
         state.restart_proxy_if_running(&profile.id).await?;
     }
     let _ = state.apply_vm_changes_immediately(&profile.id).await?;
+    let _ = app.emit("profile-updated", &profile.id);
     let running = state.proxies.lock().await.contains_key(&profile.id);
     Ok(state.build_profile_view(&profile, running))
 }

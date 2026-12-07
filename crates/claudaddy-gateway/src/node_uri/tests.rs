@@ -201,4 +201,8 @@ fn handles_clash_verge_duplicate_keys_numeric_fields_anytls_hy2_and_providers() 
     let parsed_sb = parse_subscription_nodes(sb_json);
     assert_eq!(parsed_sb.len(), 1);
     assert_eq!(parsed_sb[0].name, "JP-JSON");
+
+    let cfg = build_singbox_config_json(10808, &anytls);
+    assert_eq!(cfg["route"]["auto_detect_interface"], json!(true));
+    assert_eq!(cfg["route"]["default_domain_resolver"], json!("local-dns"));
 }

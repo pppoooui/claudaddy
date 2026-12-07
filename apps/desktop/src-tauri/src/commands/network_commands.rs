@@ -430,6 +430,7 @@ async fn parse_proxy_subscription(
 
 #[tauri::command]
 async fn save_static_proxy_settings(
+    app: AppHandle,
     state: State<'_, AppState>,
     input: StaticProxySettingsInput,
 ) -> Result<ProfileView, String> {
@@ -448,9 +449,12 @@ async fn save_static_proxy_settings(
         && state.vm_backend.host_agent_endpoint(&profile.id).await.is_some() {
         return Err("此 VM 已使用官方桌面，请先停止 VM 再关闭代理或断线阻断".into());
     }
+    let mode_changed = profile.static_proxy.enabled != input.enabled
+        || profile.static_proxy.kill_switch != input.kill_switch;
     profile.static_proxy.enabled = input.enabled;
     profile.static_proxy.kill_switch = input.kill_switch;
 
+    let mut telemetry_invalidated = mode_changed;
     if let Some(raw) = input.raw_spec {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
@@ -460,7 +464,10 @@ async fn save_static_proxy_settings(
             Ok(_) => profile.static_proxy.raw_spec = None,
             Err(e) => return Err(format!("系统凭据存储失败：{e}")),
         }
-        // Clear stale exit telemetry whenever the proxy node/spec changes
+        telemetry_invalidated = true;
+    }
+    if telemetry_invalidated {
+        // Clear stale exit telemetry whenever proxy mode or node changes
         profile.static_proxy.last_exit_ip = None;
         profile.static_proxy.last_country_code = None;
         profile.static_proxy.last_timezone = None;
@@ -480,12 +487,14 @@ async fn save_static_proxy_settings(
         .update_static_proxy(&profile.id, effective_profile.static_proxy)
         .await;
     state.restart_proxy_locked(&profile.id).await?;
+    let _ = app.emit("profile-updated", &profile.id);
     let running = state.proxies.lock().await.contains_key(&profile.id);
     Ok(state.build_profile_view(&profile, running))
 }
 
 #[tauri::command]
 async fn probe_profile_proxy(
+    app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<ProxyProbeResult, String> {
@@ -505,6 +514,11 @@ async fn probe_profile_proxy(
             let current = state.hydrate_profile_secrets(raw.clone()).static_proxy;
             merge_probe_result(&mut raw.static_proxy, &current, &tested, &res)
         }).map_err(|e| e.to_string())?;
+        state
+            .vm_backend
+            .update_exit_ip(&profile_id, res.exit_ip.clone())
+            .await;
+        let _ = app.emit("profile-updated", &profile_id);
     }
     Ok(res)
 }
@@ -676,6 +690,9 @@ async fn get_profile_runtime_status(
         {
             vm.vcpu_count = Some(vcpus as u32);
         }
+    }
+    if vm.state == VmState::Running {
+        vm.exit_ip = profile.static_proxy.last_exit_ip.clone();
     }
     if vm.memory_limit_mb.is_none() {
         vm.memory_limit_mb = Some(profile.vm.memory_mb);

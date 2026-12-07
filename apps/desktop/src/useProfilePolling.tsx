@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import type {
   BootstrapState,
@@ -91,6 +92,19 @@ export function useProfilePolling({ setInstallClaudeLog, setInstallingClaude, ch
       // Ignore transient refresh errors
     }
   }, []);
+
+  // Keep main window profile metadata synced when another window probes or updates a profile
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<string>("profile-updated", () => {
+      void loadBootstrap();
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [loadBootstrap]);
 
   // Keep live runtime status (VM running + Chromium CDP online) updated for ALL VMs in sidebar
   const profileIdsKey = boot?.profiles.map((p) => p.id).join(",") ?? "";

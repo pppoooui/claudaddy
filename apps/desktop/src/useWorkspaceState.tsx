@@ -72,8 +72,6 @@ export function useWorkspaceState() {
 
   const profileMenuRef = useRef<HTMLDivElement | null>(null);
   const autoUnpackTriggeredRef = useRef(false);
-  const autoStartedVmIdsRef = useRef<Set<string>>(new Set());
-  const userStoppedVmIdsRef = useRef<Set<string>>(new Set());
   const agentStatusInFlightRef = useRef<Record<string, boolean>>({});
   const [startingVmIds, setStartingVmIds] = useState<Record<string, boolean>>(
     {},
@@ -175,7 +173,7 @@ export function useWorkspaceState() {
     streamingTextRef, autoClaudeInstallTriedRef, showSettingsModal, setShowSettingsModal, settingsTab,
     setSettingsTab, showProfileMenu, setShowProfileMenu, showCreateModal, setShowCreateModal,
     showVmBrowser, setShowVmBrowser, showAdvancedFp, setShowAdvancedFp, showAdvancedVmTools,
-    setShowAdvancedVmTools, profileMenuRef, autoUnpackTriggeredRef, autoStartedVmIdsRef, userStoppedVmIdsRef,
+    setShowAdvancedVmTools, profileMenuRef, autoUnpackTriggeredRef,
     agentStatusInFlightRef, startingVmIds, setStartingVmIds, proxyEnabled, setProxyEnabled, proxySpecInput,
     setProxySpecInput, killSwitch, setKillSwitch, directNetStep, setDirectNetStep, probeResult,
     setProbeResult, probing, setProbing, showSubImporter, setShowSubImporter, subInput, setSubInput,

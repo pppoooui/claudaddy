@@ -24,7 +24,7 @@ import type {
 interface Props {
   active: boolean;
   appVersion: string;
-  autoAction: "check_for_updates" | "export_diagnostics" | null;
+  autoAction: "check_for_updates" | null;
   onConsumeAutoAction: () => void;
   notify: (msg: string, isError?: boolean) => void;
 }
@@ -147,8 +147,6 @@ export function SystemSettings({
     onConsumeAutoAction();
     if (autoAction === "check_for_updates") {
       void handleCheckUpdates();
-    } else if (autoAction === "export_diagnostics") {
-      void handleExportDiagnostics();
     }
   }, [active, autoAction]);
 

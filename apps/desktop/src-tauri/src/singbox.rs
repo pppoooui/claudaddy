@@ -120,7 +120,25 @@ impl SingBoxManager {
         })?;
 
         let listen_port = allocate_ephemeral_loopback_port()?;
-        let sb_json = build_singbox_config_json(listen_port, &node);
+        let mut sb_json = build_singbox_config_json(listen_port, &node);
+        // When a host TUN client (Clash Verge / Surge / Mihomo Fake-IP mode) overwrites
+        // /etc/resolv.conf with only Fake-IP (198.18.0.0/15) or loopback nameservers,
+        // binding sing-box to the physical NIC (auto_detect_interface=true) cannot reach
+        // Fake-IP DNS or would receive Fake-IPs. Fall back to direct public UDP DNS.
+        if host_resolv_conf_is_fake_ip_only()
+            && let Some(servers) = sb_json
+                .get_mut("dns")
+                .and_then(|d| d.get_mut("servers"))
+                .and_then(|s| s.as_array_mut())
+        {
+            servers.clear();
+            servers.push(serde_json::json!({
+                "type": "udp",
+                "tag": "local-dns",
+                "server": "223.5.5.5",
+                "server_port": 53
+            }));
+        }
         fs::create_dir_all(profile_vm_dir).map_err(|e| format!("创建节点运行目录失败: {e}"))?;
         let config_path = profile_vm_dir.join("singbox.json");
         let bytes = serde_json::to_vec_pretty(&sb_json).map_err(|e| e.to_string())?;
@@ -233,6 +251,37 @@ impl SingBoxManager {
             let _ = fs::remove_file(&inst.config_path);
         }
     }
+}
+
+fn host_resolv_conf_is_fake_ip_only() -> bool {
+    let Ok(raw) = fs::read_to_string("/etc/resolv.conf") else {
+        return false;
+    };
+    let mut found_any = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("nameserver") else {
+            continue;
+        };
+        let Some(ip_str) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        found_any = true;
+        let is_fake_or_loopback = match ip {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_loopback() || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+            }
+            std::net::IpAddr::V6(v6) => v6.is_loopback(),
+        };
+        if !is_fake_or_loopback {
+            return false;
+        }
+    }
+    found_any
 }
 
 fn allocate_ephemeral_loopback_port() -> Result<u16, String> {

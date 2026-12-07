@@ -122,7 +122,8 @@ pub fn build_singbox_config_json(listen_port: u16, node: &ParsedProxyNode) -> Va
         ],
         "route": {
             "final": "proxy",
-            "default_domain_resolver": "local-dns"
+            "default_domain_resolver": "local-dns",
+            "auto_detect_interface": true
         }
     })
 }
