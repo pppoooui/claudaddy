@@ -15,7 +15,8 @@ let package = Package(
             path: "Sources/ClauDaddyVzHelper",
             linkerSettings: [
                 .linkedFramework("Virtualization"),
-                .linkedFramework("Foundation")
+                .linkedFramework("Foundation"),
+                .linkedFramework("IOKit")
             ]
         )
     ]

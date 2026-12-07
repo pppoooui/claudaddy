@@ -3,7 +3,7 @@ import type {
   TranslationMode
 } from "./types";
 
-export type SettingsTab = "translate" | "proxy" | "fingerprint" | "vm";
+export type SettingsTab = "translate" | "proxy" | "fingerprint" | "vm" | "system";
 
 export const MODE_LABELS: Record<TranslationMode, string> = {
   zh_only: "纯中文",

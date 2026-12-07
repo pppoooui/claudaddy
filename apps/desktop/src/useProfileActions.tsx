@@ -1,8 +1,10 @@
+import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   ProfileView,
   ProxyProbeResult,
+  SavedSubscriptionCatalog,
   SubscriptionNodeItem,
   TranslationMode
 } from "./types";
@@ -14,7 +16,8 @@ type Props = Pick<WorkspaceState,
   | "selectedDir" | "setShowProfileMenu" | "setShowCreateModal"
   | "proxyEnabled" | "setProxyEnabled" | "proxySpecInput" | "setProxySpecInput"
   | "killSwitch" | "setKillSwitch" | "setDirectNetStep" | "setProbeResult"
-  | "setProbing" | "subInput" | "setSubNodes" | "setSubSearch"
+  | "setProbing" | "setShowSubImporter" | "subInput" | "subFetchProxy" | "setSubNodes"
+  | "setSubHasSavedUrl" | "setSubUrlPreview" | "setSubUpdatedAtMs" | "setSubSearch"
   | "subLoading" | "setSubLoading" | "applyingNodeUri" | "setApplyingNodeUri"
   | "transProvider" | "transBaseUrl" | "transModel" | "upstreamLang"
   | "transLang" | "transKeyInput" | "setTransKeyInput" | "syncingTransKeys"
@@ -31,12 +34,29 @@ type Props = Pick<WorkspaceState,
 
 export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, selectedDir, handleSelectDirectory, setShowProfileMenu, setShowCreateModal,
   proxyEnabled, setProxyEnabled, proxySpecInput, setProxySpecInput, killSwitch, setKillSwitch,
-  setDirectNetStep, setProbeResult, setProbing, subInput, setSubNodes, setSubSearch, subLoading,
+  setDirectNetStep, setProbeResult, setProbing, setShowSubImporter, subInput, subFetchProxy, setSubNodes,
+  setSubHasSavedUrl, setSubUrlPreview, setSubUpdatedAtMs, setSubSearch, subLoading,
   setSubLoading, applyingNodeUri, setApplyingNodeUri, transProvider, transBaseUrl, transModel,
   upstreamLang, transLang, transKeyInput, setTransKeyInput, syncingTransKeys, setSyncingTransKeys,
   newProfileId, setNewProfileId, newProfileName, setNewProfileName, newProfileTimezone, setNewProfileTimezone,
   newProfileReuseTransFrom, setNewProfileReuseTransFrom, newProfileProxy, setNewProfileProxy,
   newProfileKey, setNewProfileKey, notify, activeProfile, loadBootstrap, refreshRuntime, }: Props) {
+  // Load persisted shared subscription node catalog once at startup (shared across all VMs, host-only)
+  useEffect(() => {
+    void invoke<SavedSubscriptionCatalog>("get_saved_subscription")
+      .then((catalog) => {
+        if (catalog.nodes.length > 0) {
+          setSubNodes(catalog.nodes);
+          setShowSubImporter(true);
+        }
+        setSubHasSavedUrl(catalog.has_saved_url);
+        setSubUrlPreview(catalog.source_url_preview);
+        setSubUpdatedAtMs(catalog.updated_at_ms);
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+  }, []);
   const updateProfileInState = (updated: ProfileView) => {
     setBoot((b) =>
       b
@@ -215,21 +235,44 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
     }
   };
 
-  const handleParseSubscription = async () => {
-    if (!subInput.trim() || subLoading) return;
+  const handleParseSubscription = async (useSavedUrl = false) => {
+    if ((!useSavedUrl && !subInput.trim()) || subLoading) return;
     setSubLoading(true);
     try {
-      const nodes = await invoke<SubscriptionNodeItem[]>(
+      const catalog = await invoke<SavedSubscriptionCatalog>(
         "parse_proxy_subscription",
-        { contentOrUrl: subInput.trim() },
+        {
+          contentOrUrl: useSavedUrl ? null : subInput.trim(),
+          useSavedUrl,
+          fetchProxy: subFetchProxy.trim() || null,
+        },
       );
-      setSubNodes(nodes);
+      setSubNodes(catalog.nodes);
+      setSubHasSavedUrl(catalog.has_saved_url);
+      setSubUrlPreview(catalog.source_url_preview);
+      setSubUpdatedAtMs(catalog.updated_at_ms);
       setSubSearch("");
-      notify(`已解析 ${nodes.length} 个可用代理节点，点击即可分配给当前虚拟机`);
+      notify(
+        `已${useSavedUrl ? "更新" : "解析并永久保存"} ${catalog.nodes.length} 个可用代理节点（全部虚拟机一键共享，各自独立隔离）`,
+      );
     } catch (err) {
       notify(String(err), true);
     } finally {
       setSubLoading(false);
+    }
+  };
+
+  const handleClearSubscription = async () => {
+    try {
+      await invoke("clear_saved_subscription");
+      setSubNodes([]);
+      setSubHasSavedUrl(false);
+      setSubUrlPreview(null);
+      setSubUpdatedAtMs(null);
+      setSubSearch("");
+      notify("已清空本地保存的订阅节点列表");
+    } catch (err) {
+      notify(`清空失败: ${String(err)}`, true);
     }
   };
 
@@ -390,7 +433,7 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
   return {
     updateProfileInState, handleSelectProfile, openCreateModal, handleCreateProfile, handleDeleteProfile,
     handleHotSwitchMode, handleSaveTranslation, handleReuseTranslationFrom, handleSyncTranslationToOthers,
-    handleParseSubscription, handleApplySubscriptionNode, handleSaveProxy, handleConfirmDirectNetwork,
+    handleParseSubscription, handleClearSubscription, handleApplySubscriptionNode, handleSaveProxy, handleConfirmDirectNetwork,
     handleProbeProxy, handlePickProjectDir, handleRemoveDir,
   };
 }

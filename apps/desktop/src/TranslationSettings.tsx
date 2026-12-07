@@ -137,6 +137,27 @@ export function TranslationSettings({ boot, runtime, settingsTab, transProvider,
     {/* TAB 1: Translation */}
     {settingsTab === "translate" && (
       <>
+        {!activeProfile.has_translator_key && otherTranslationSources.length > 0 && (
+          <div className="rounded-xl border border-[#CBEAD5] bg-[#EDF7F0] px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-[12px] text-[#1D7A4C]">
+              <span className="font-medium">检测到其他虚拟机已配置翻译 API：</span>
+              可一键复用（全部虚拟机共享同一 Key，各自保持独立 SQLite 缓存与代理端口）。
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const first = otherTranslationSources[0];
+                const label = `#${first.vmNum} ${displayVmName(first.profile.name)}`;
+                void handleReuseTranslationFrom(first.profile.id, label);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D7A4C] hover:bg-[#16653E] text-white px-3 py-1.5 text-[11.5px] font-medium transition cursor-pointer shrink-0"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              一键复用 #{otherTranslationSources[0].vmNum} {displayVmName(otherTranslationSources[0].profile.name)}
+            </button>
+          </div>
+        )}
+
         <div className="flex items-center justify-between rounded-xl bg-[#FAF9F6] border border-[#ECEAE3] p-4">
           <div>
             <div className="text-[13px] font-medium text-[#1F1E1D]">

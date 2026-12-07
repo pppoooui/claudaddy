@@ -1,9 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ChevronDown,
   Code2,
   Cpu,
+  Download,
   Fingerprint,
   Languages,
   LogIn,
@@ -17,6 +19,7 @@ import {
 } from "lucide-react";
 import { FingerprintSettings } from "./FingerprintSettings";
 import { NetworkSettings } from "./NetworkSettings";
+import { SystemSettings } from "./SystemSettings";
 import { TranslationSettings } from "./TranslationSettings";
 import type {
   NativeSessionSummary,
@@ -38,12 +41,13 @@ import { WorkspaceDialogs } from "./WorkspaceDialogs";
 import { openWorkspaceWindow } from "./components/workspaceWindow";
 import { MODE_LABELS, displayVmName, type SettingsTab } from "./workspaceOptions";
 
-import {useState as useLocalState} from "react";
+import { useEffect as useLocalEffect, useState as useLocalState } from "react";
 import {CodeMode} from "./CodeMode";
 
 export default function App() {
   const [code,setCode]=useLocalState(false);
   const [query,setQuery]=useLocalState("");
+  const [menuAutoAction, setMenuAutoAction] = useLocalState<"check_for_updates" | "export_diagnostics" | null>(null);
   const state = useWorkspaceState();
   const polling = useProfilePolling(state);
   const live = { ...state, ...polling };
@@ -62,6 +66,22 @@ export default function App() {
     subNodes, subSearch, notify, activeProfile,
     handleStartOAuthLogin, handleLogoutClaude, handleSelectSession,
   } = workspace;
+
+  useLocalEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listen<string>("app-menu-action", (event) => {
+      if (event.payload === "check_for_updates" || event.payload === "export_diagnostics") {
+        setSettingsTab("system");
+        setShowSettingsModal(true);
+        setMenuAutoAction(event.payload);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [setSettingsTab, setShowSettingsModal]);
   if (!boot || !activeProfile) {
     return (
       <div className="h-full w-full flex items-center justify-center bg-[#F9F8F6] text-[#8E8A82] text-sm">
@@ -431,6 +451,11 @@ export default function App() {
                       label: "虚拟机与工具",
                       icon: Cpu,
                     },
+                    {
+                      id: "system" as SettingsTab,
+                      label: "更新与诊断",
+                      icon: Download,
+                    },
                   ].map((item) => {
                     const Icon = item.icon;
                     const active = settingsTab === item.id;
@@ -480,6 +505,7 @@ export default function App() {
                     {settingsTab === "proxy" && "网络与出口 IP（代理节点 / 静态住宅 IP / 本机直连）"}
                     {settingsTab === "fingerprint" && "设备指纹与地区参数"}
                     {settingsTab === "vm" && "隔离虚拟机与高级工具"}
+                    {settingsTab === "system" && "自动更新与本地诊断（零遥测）"}
                   </h2>
                   <p className="text-[12px] text-[#8E8A82] mt-0.5">
                     当前虚拟机：{activeVmLabel}（独立端口 :
@@ -503,6 +529,14 @@ export default function App() {
                 <FingerprintSettings {...view} />
 
                 <VmSettings {...view} />
+
+                <SystemSettings
+                  active={settingsTab === "system"}
+                  appVersion={boot.app_version}
+                  autoAction={menuAutoAction}
+                  onConsumeAutoAction={() => setMenuAutoAction(null)}
+                  notify={notify}
+                />
               </div>
             </div>
           </div>

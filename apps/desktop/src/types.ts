@@ -177,6 +177,63 @@ export interface SubscriptionNodeItem {
   redacted_preview: string;
 }
 
+export interface SavedSubscriptionCatalog {
+  has_saved_url: boolean;
+  source_url_preview: string | null;
+  updated_at_ms: number | null;
+  nodes: SubscriptionNodeItem[];
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  signature_verified: boolean;
+  can_auto_install: boolean;
+  incremental_mode: string;
+  download_size_bytes: number | null;
+  pub_date: string | null;
+  notes: string;
+  release_url: string;
+  manifest_source: string;
+  message: string;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded_bytes: number;
+  total_bytes: number;
+  stage: string;
+}
+
+export interface UpdateInstallResult {
+  installed_version: string;
+  incremental_used: boolean;
+  vm_image_reused: boolean;
+  relaunch_required: boolean;
+  message: string;
+}
+
+export interface CrashLogEntry {
+  file_name: string;
+  size_bytes: number;
+  modified_at_ms: number;
+  source: string;
+}
+
+export interface DiagnosticsOverview {
+  log_dir: string;
+  crash_count: number;
+  frontend_error_lines: number;
+  total_log_bytes: number;
+  recent_crashes: CrashLogEntry[];
+}
+
+export interface DiagnosticsExportResult {
+  output_path: string;
+  size_bytes: number;
+  included_files: string[];
+}
+
 export interface ImageDownloadProgress {
   file_name: string;
   downloaded_bytes: number;

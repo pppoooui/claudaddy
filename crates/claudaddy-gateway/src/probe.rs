@@ -249,13 +249,14 @@ pub async fn probe_static_proxy(
                             if org.is_none() {
                                 org = meta.org.filter(|s| !s.trim().is_empty());
                             }
-                            if meta.hosting == Some(true) || meta.proxy == Some(true) {
-                                is_isp = Some(false);
-                            } else if looks_like_hosting_provider(
-                                isp.as_deref(),
-                                org.as_deref(),
-                                domain,
-                            ) {
+                            if meta.hosting == Some(true)
+                                || meta.proxy == Some(true)
+                                || looks_like_hosting_provider(
+                                    isp.as_deref(),
+                                    org.as_deref(),
+                                    domain,
+                                )
+                            {
                                 is_isp = Some(false);
                             } else if meta.hosting == Some(false) || meta.mobile == Some(true) {
                                 is_isp = Some(true);

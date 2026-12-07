@@ -19,13 +19,15 @@ type Props = Pick<WorkspaceState,
   "settingsTab" | "proxyEnabled" | "setProxyEnabled" | "proxySpecInput"
   | "setProxySpecInput" | "killSwitch" | "setKillSwitch" | "directNetStep"
   | "setDirectNetStep" | "probeResult" | "probing" | "showSubImporter"
-  | "setShowSubImporter" | "subInput" | "setSubInput" | "subNodes"
+  | "setShowSubImporter" | "subInput" | "setSubInput" | "subFetchProxy" | "setSubFetchProxy" | "subNodes"
+  | "subHasSavedUrl" | "subUrlPreview" | "subUpdatedAtMs"
   | "setSubNodes" | "subSearch" | "setSubSearch" | "subLoading"
   | "applyingNodeUri" | "pendingUtc8" | "setPendingUtc8" | "tzStep"
   | "setTzStep" | "syncUpstreamOnRegion" | "setSyncUpstreamOnRegion"
 > & {
   activeProfile: ProfileView;
-  handleParseSubscription: () => Promise<void>;
+  handleParseSubscription: (useSavedUrl?: boolean) => Promise<void>;
+  handleClearSubscription: () => Promise<void>;
   handleApplySubscriptionNode: (node: SubscriptionNodeItem) => Promise<void>;
   handleSaveProxy: () => Promise<void>;
   handleConfirmDirectNetwork: () => Promise<void>;
@@ -37,9 +39,9 @@ type Props = Pick<WorkspaceState,
 
 export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, proxySpecInput, setProxySpecInput, killSwitch,
   setKillSwitch, directNetStep, setDirectNetStep, probeResult, probing, showSubImporter, setShowSubImporter,
-  subInput, setSubInput, subNodes, setSubNodes, subSearch, setSubSearch, subLoading, applyingNodeUri,
+  subInput, setSubInput, subFetchProxy, setSubFetchProxy, subNodes, subHasSavedUrl, subUrlPreview, subUpdatedAtMs, subSearch, setSubSearch, subLoading, applyingNodeUri,
   pendingUtc8, setPendingUtc8, tzStep, setTzStep, syncUpstreamOnRegion, setSyncUpstreamOnRegion,
-  activeProfile, handleParseSubscription, handleApplySubscriptionNode, handleSaveProxy, handleConfirmDirectNetwork,
+  activeProfile, handleParseSubscription, handleClearSubscription, handleApplySubscriptionNode, handleSaveProxy, handleConfirmDirectNetwork,
   handleProbeProxy, handleApplyProbeRegion, handleConfirmUtc8Step, filteredSubNodes, }: Props) {
   return (<>
     {/* TAB 2: Network & Exit IP (Static Residential / Server IP / 2-Step Confirmed Host Direct) */}
@@ -189,43 +191,86 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
             {showSubImporter && (
               <div className="px-3.5 pb-3.5 pt-2.5 border-t border-[#EFECE6] space-y-2.5">
                 <div className="text-[11px] text-[#6B6862]">
-                  单次导入后可在多台虚拟机之间自由挑选不同节点（例如 #1 选美国、#2 选日本），每台虚拟机独立并行走各自节点，互不干扰。
+                  一次拉取成功后节点列表将持久保存在本机，所有虚拟机均可一键挑选切换（无需反复拉取；更新失败时也会保留原节点列表）。各虚拟机独立走各自的代理实例与网络栈，100% 隔离。
                 </div>
+                {subUrlPreview && (
+                  <div className="rounded-lg bg-[#FAF9F6] border border-[#ECEAE3] px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#57544F]">
+                    <span className="font-mono truncate flex-1" title={subUrlPreview}>
+                      已存订阅：{subUrlPreview}
+                    </span>
+                    {subUpdatedAtMs && (
+                      <span className="text-[#8E8A82] shrink-0">
+                        上次更新 {new Date(subUpdatedAtMs).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}
+                      </span>
+                    )}
+                  </div>
+                )}
                 <textarea
-                  rows={3}
+                  rows={2}
                   value={subInput}
                   onChange={(e) => setSubInput(e.target.value)}
-                  placeholder="粘贴订阅 URL (https://...)、Clash YAML (proxies:)、Base64 订阅内容，或多行 vless:// / vmess:// / trojan:// / ss:// / hysteria2:// 链接"
+                  placeholder={
+                    subHasSavedUrl
+                      ? "已有保存的订阅链接（直接点下方「更新订阅」即可刷新），或粘贴新订阅 URL / Clash YAML 覆盖"
+                      : "粘贴订阅 URL (https://...)、Clash YAML (proxies:)、Base64 订阅内容，或多行节点链接"
+                  }
                   className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[12px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757] resize-y"
                 />
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-[#6B6862] shrink-0">
+                    拉取代理（可选）：
+                  </span>
+                  <input
+                    value={subFetchProxy}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSubFetchProxy(val);
+                      try {
+                        localStorage.setItem("claudaddy.sub_fetch_proxy", val);
+                      } catch {}
+                    }}
+                    placeholder="留空自动探测系统代理 / Clash 配置 / 7897·7890·10808·10809 等，或填 http://127.0.0.1:10809"
+                    className="flex-1 rounded-lg bg-[#FAF9F6] border border-[#DFDDD6] px-2.5 py-1 text-[11.5px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                  />
+                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       disabled={subLoading || !subInput.trim()}
-                      onClick={handleParseSubscription}
+                      onClick={() => void handleParseSubscription(false)}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-[#1F1E1D] hover:bg-[#33312E] disabled:opacity-45 text-white px-3 py-1.5 text-[12px] font-medium transition cursor-pointer"
                     >
                       <RefreshCw
                         className={`w-3.5 h-3.5 ${subLoading ? "animate-spin" : ""}`}
                       />
-                      {subLoading ? "正在解析…" : "解析节点列表"}
+                      {subLoading ? "正在解析…" : "解析并保存"}
                     </button>
+                    {subHasSavedUrl && (
+                      <button
+                        type="button"
+                        disabled={subLoading}
+                        onClick={() => void handleParseSubscription(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[#D97757] bg-[#FFF8F5] hover:bg-[#FDF0EA] disabled:opacity-45 text-[#B85435] px-3 py-1.5 text-[12px] font-medium transition cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${subLoading ? "animate-spin" : ""}`}
+                        />
+                        更新订阅
+                      </button>
+                    )}
                     {subNodes.length > 0 && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setSubNodes([]);
-                          setSubSearch("");
-                        }}
+                        onClick={() => void handleClearSubscription()}
                         className="rounded-lg border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#6B6862] px-2.5 py-1.5 text-[11px] cursor-pointer"
                       >
-                        清空列表
+                        清空订阅
                       </button>
                     )}
                   </div>
                   <span className="text-[10px] text-[#8E8A82]">
-                    节点列表仅驻留内存，选用后加密存入本机钥匙串
+                    订阅链接存钥匙串，节点目录仅宿主机本地保存（不进 VM）
                   </span>
                 </div>
 
@@ -467,6 +512,23 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
           {(probeResult?.timezone ||
             activeProfile.last_timezone) && (
               <div className="pt-3 border-t border-[#F0EFEA] space-y-2.5">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-[#6B6862] shrink-0">
+                    拉取代理（可选）：
+                  </span>
+                  <input
+                    value={subFetchProxy}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSubFetchProxy(val);
+                      try {
+                        localStorage.setItem("claudaddy.sub_fetch_proxy", val);
+                      } catch {}
+                    }}
+                    placeholder="留空自动探测系统代理 / Clash 配置 / 7897·7890·10808·10809 等，或填 http://127.0.0.1:10809"
+                    className="flex-1 rounded-lg bg-[#FAF9F6] border border-[#DFDDD6] px-2.5 py-1 text-[11.5px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
+                  />
+                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-1.5 text-[12px] text-[#57544F] cursor-pointer">
                     <input

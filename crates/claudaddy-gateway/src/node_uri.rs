@@ -14,7 +14,8 @@ mod protocols;
 pub use clash::extract_clash_proxy_provider_urls;
 use clash::parse_clash_yaml_proxies_with_warnings;
 use protocols::{
-    parse_hysteria2_uri, parse_ss_uri, parse_trojan_uri, parse_vless_uri, parse_vmess_uri,
+    parse_anytls_uri, parse_hysteria2_uri, parse_ss_uri, parse_trojan_uri, parse_tuic_uri,
+    parse_vless_uri, parse_vmess_uri,
 };
 
 /// Parsed proxy node suitable for running through the bundled `sing-box` local SOCKS5 bridge.
@@ -68,6 +69,8 @@ pub fn is_singbox_node_spec(raw: &str) -> bool {
         || lower.starts_with("ss://")
         || lower.starts_with("hysteria2://")
         || lower.starts_with("hy2://")
+        || lower.starts_with("anytls://")
+        || lower.starts_with("tuic://")
         || lower.starts_with("singbox://")
 }
 
@@ -138,12 +141,16 @@ pub fn parse_proxy_node(raw: &str) -> GatewayResult<ParsedProxyNode> {
         parse_ss_uri(trimmed)
     } else if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
         parse_hysteria2_uri(trimmed)
+    } else if lower.starts_with("anytls://") {
+        parse_anytls_uri(trimmed)
+    } else if lower.starts_with("tuic://") {
+        parse_tuic_uri(trimmed)
     } else if lower.starts_with("singbox://") {
         parse_singbox_envelope(trimmed)
     } else {
         Err(GatewayError::InvalidProxySpec(
             redact_uri_prefix(trimmed),
-            "不支持的节点协议（支持 vless://、vmess://、trojan://、ss://、hysteria2://、socks5://、http://）".into(),
+            "不支持的节点协议（支持 vless://、vmess://、trojan://、ss://、hysteria2://、anytls://、tuic://、socks5://、http://）".into(),
         ))
     }
 }
@@ -162,6 +169,13 @@ pub fn parse_subscription_nodes_with_warnings(raw_content: &str) -> Subscription
         return SubscriptionParseReport::default();
     }
 
+    if trimmed.starts_with('{') && trimmed.contains("\"outbounds\"") {
+        let sb_report = parse_singbox_json_subscription(trimmed);
+        if !sb_report.nodes.is_empty() {
+            return sb_report;
+        }
+    }
+
     if trimmed.contains("proxies:") {
         let yaml_report = parse_clash_yaml_proxies_with_warnings(trimmed);
         if !yaml_report.nodes.is_empty() || !yaml_report.warnings.is_empty() {
@@ -175,16 +189,94 @@ pub fn parse_subscription_nodes_with_warnings(raw_content: &str) -> Subscription
     }
 
     if let Some(decoded) = decode_base64_str(trimmed) {
-        if decoded.contains("proxies:") {
-            let yaml_report = parse_clash_yaml_proxies_with_warnings(&decoded);
+        let dec_trim = decoded.trim_start_matches('\u{feff}').trim();
+        if dec_trim.starts_with('{') && dec_trim.contains("\"outbounds\"") {
+            let sb_report = parse_singbox_json_subscription(dec_trim);
+            if !sb_report.nodes.is_empty() {
+                return sb_report;
+            }
+        }
+        if dec_trim.contains("proxies:") {
+            let yaml_report = parse_clash_yaml_proxies_with_warnings(dec_trim);
             if !yaml_report.nodes.is_empty() || !yaml_report.warnings.is_empty() {
                 return yaml_report;
             }
         }
-        return parse_uri_lines_with_warnings(&decoded);
+        return parse_uri_lines_with_warnings(dec_trim);
     }
 
     SubscriptionParseReport::default()
+}
+
+fn parse_singbox_json_subscription(raw_json: &str) -> SubscriptionParseReport {
+    let mut report = SubscriptionParseReport::default();
+    let Ok(val) = serde_json::from_str::<Value>(raw_json) else {
+        return report;
+    };
+    let Some(outbounds) = val.get("outbounds").and_then(|v| v.as_array()) else {
+        return report;
+    };
+    for ob in outbounds {
+        let Some(obj) = ob.as_object() else {
+            continue;
+        };
+        let Some(otype) = obj.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let proto = match otype.to_ascii_lowercase().as_str() {
+            "vless" => "vless",
+            "vmess" => "vmess",
+            "trojan" => "trojan",
+            "shadowsocks" | "ss" => "ss",
+            "hysteria2" | "hy2" => "hysteria2",
+            "anytls" => "anytls",
+            "tuic" => "tuic",
+            _ => continue,
+        };
+        let Some(server) = obj
+            .get("server")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(port) = obj
+            .get("server_port")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|p| *p > 0)
+        else {
+            continue;
+        };
+        let name = obj
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(server)
+            .to_string();
+        let mut cloned = obj.clone();
+        cloned.insert("tag".into(), json!("proxy"));
+        let env = SingBoxEnvelope {
+            name: name.clone(),
+            protocol: proto.to_string(),
+            server: server.to_string(),
+            port,
+            outbound: Value::Object(cloned),
+        };
+        if let Some(raw_uri) = encode_singbox_envelope(&env) {
+            report.nodes.push(SubscriptionNodeItem {
+                redacted_preview: format!("{proto}://{name} ({server}:{port})"),
+                name,
+                protocol: proto.to_string(),
+                server: server.to_string(),
+                port,
+                raw_uri,
+            });
+        }
+    }
+    report
 }
 
 fn parse_uri_lines_with_warnings(text: &str) -> SubscriptionParseReport {

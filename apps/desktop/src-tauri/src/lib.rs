@@ -1,7 +1,9 @@
 mod cdp_browser;
+mod diagnostics;
 mod keychain;
 mod pty;
 mod singbox;
+mod updater;
 mod vm_agent;
 
 use std::collections::HashMap;
@@ -610,6 +612,7 @@ include!("commands/official.rs");
 include!("commands/guest_display.rs");
 include!("commands/guest_commands.rs");
 include!("commands/terminal_commands.rs");
+include!("commands/system_commands.rs");
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -619,9 +622,69 @@ pub fn run() {
         )
         .try_init();
 
+    let app_state = AppState::new();
+    diagnostics::install_crash_hook(app_state.store.paths().data_dir().to_path_buf());
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::new())
+        .manage(app_state)
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            {
+                use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+                let check_updates = MenuItemBuilder::with_id("check-for-updates", "Check for Updates…")
+                    .build(app)?;
+                let export_diag = MenuItemBuilder::with_id("export-diagnostics", "导出本地诊断与崩溃日志…")
+                    .build(app)?;
+                let app_submenu = SubmenuBuilder::new(app, "Claudaddy")
+                    .item(&PredefinedMenuItem::about(app, Some("About Claudaddy"), None)?)
+                    .item(&check_updates)
+                    .item(&export_diag)
+                    .separator()
+                    .item(&PredefinedMenuItem::services(app, None)?)
+                    .separator()
+                    .item(&PredefinedMenuItem::hide(app, Some("Hide Claudaddy"))?)
+                    .item(&PredefinedMenuItem::hide_others(app, None)?)
+                    .item(&PredefinedMenuItem::show_all(app, None)?)
+                    .separator()
+                    .item(&PredefinedMenuItem::quit(app, Some("Quit Claudaddy"))?)
+                    .build()?;
+                let edit_submenu = SubmenuBuilder::new(app, "Edit")
+                    .item(&PredefinedMenuItem::undo(app, None)?)
+                    .item(&PredefinedMenuItem::redo(app, None)?)
+                    .separator()
+                    .item(&PredefinedMenuItem::cut(app, None)?)
+                    .item(&PredefinedMenuItem::copy(app, None)?)
+                    .item(&PredefinedMenuItem::paste(app, None)?)
+                    .item(&PredefinedMenuItem::select_all(app, None)?)
+                    .build()?;
+                let window_submenu = SubmenuBuilder::new(app, "Window")
+                    .item(&PredefinedMenuItem::minimize(app, None)?)
+                    .item(&PredefinedMenuItem::close_window(app, None)?)
+                    .build()?;
+                let menu = MenuBuilder::new(app)
+                    .item(&app_submenu)
+                    .item(&edit_submenu)
+                    .item(&window_submenu)
+                    .build()?;
+                app.set_menu(menu)?;
+            }
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            let action = match event.id().as_ref() {
+                "check-for-updates" => Some("check_for_updates"),
+                "export-diagnostics" => Some("export_diagnostics"),
+                _ => None,
+            };
+            if let Some(kind) = action {
+                if let Some(main_win) = app.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+                let _ = app.emit_to("main", "app-menu-action", kind);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_bootstrap_state,
             create_profile,
@@ -630,9 +693,18 @@ pub fn run() {
             set_translation_mode,
             save_translation_settings,
             apply_translation_to_all_profiles,
+            get_saved_subscription,
+            clear_saved_subscription,
             parse_proxy_subscription,
             save_static_proxy_settings,
             probe_profile_proxy,
+            check_for_updates,
+            install_signed_update,
+            relaunch_app,
+            record_frontend_crash,
+            get_diagnostics_overview,
+            export_diagnostics_bundle,
+            reveal_in_finder,
             add_project_dir,
             remove_project_dir,
             start_proxy,

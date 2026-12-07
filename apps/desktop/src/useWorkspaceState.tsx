@@ -88,7 +88,17 @@ export function useWorkspaceState() {
   const [probing, setProbing] = useState(false);
   const [showSubImporter, setShowSubImporter] = useState(false);
   const [subInput, setSubInput] = useState("");
+  const [subFetchProxy, setSubFetchProxy] = useState(() => {
+    try {
+      return localStorage.getItem("claudaddy.sub_fetch_proxy") || "";
+    } catch {
+      return "";
+    }
+  });
   const [subNodes, setSubNodes] = useState<SubscriptionNodeItem[]>([]);
+  const [subHasSavedUrl, setSubHasSavedUrl] = useState(false);
+  const [subUrlPreview, setSubUrlPreview] = useState<string | null>(null);
+  const [subUpdatedAtMs, setSubUpdatedAtMs] = useState<number | null>(null);
   const [subSearch, setSubSearch] = useState("");
   const [subLoading, setSubLoading] = useState(false);
   const [applyingNodeUri, setApplyingNodeUri] = useState<string | null>(null);
@@ -169,7 +179,9 @@ export function useWorkspaceState() {
     agentStatusInFlightRef, startingVmIds, setStartingVmIds, proxyEnabled, setProxyEnabled, proxySpecInput,
     setProxySpecInput, killSwitch, setKillSwitch, directNetStep, setDirectNetStep, probeResult,
     setProbeResult, probing, setProbing, showSubImporter, setShowSubImporter, subInput, setSubInput,
-    subNodes, setSubNodes, subSearch, setSubSearch, subLoading, setSubLoading, applyingNodeUri,
+    subFetchProxy, setSubFetchProxy,
+    subNodes, setSubNodes, subHasSavedUrl, setSubHasSavedUrl, subUrlPreview, setSubUrlPreview,
+    subUpdatedAtMs, setSubUpdatedAtMs, subSearch, setSubSearch, subLoading, setSubLoading, applyingNodeUri,
     setApplyingNodeUri, transProvider, setTransProvider, transBaseUrl, setTransBaseUrl, transModel,
     setTransModel, upstreamLang, setUpstreamLang, transLang, setTransLang, transKeyInput, setTransKeyInput,
     syncingTransKeys, setSyncingTransKeys, vmCpus, setVmCpus, utcEightConfirmed, setUtcEightConfirmed,

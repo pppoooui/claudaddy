@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import IOKit
+import IOKit.pwr_mgt
 import Virtualization
 
 // MARK: - Launch Configuration Contract (JSON from Rust MacVzBackend)
@@ -237,6 +239,81 @@ final class GuestVsockDelegate: NSObject, VZVirtioSocketListenerDelegate, @unche
     }
 }
 
+// MARK: - macOS Host Sleep / Wake Resilience Observer (IOKit)
+
+final class HostPowerObserver: @unchecked Sendable {
+    private let profileId: String
+    private let vm: VZVirtualMachine
+    private let delegate: VmDelegate
+    private let queue: DispatchQueue
+    private var notifyPort: IONotificationPortRef?
+    private var notifier: io_object_t = 0
+    private var rootPort: io_connect_t = 0
+
+    init(profileId: String, vm: VZVirtualMachine, delegate: VmDelegate, queue: DispatchQueue) {
+        self.profileId = profileId
+        self.vm = vm
+        self.delegate = delegate
+        self.queue = queue
+    }
+
+    func start() {
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        var portRef: IONotificationPortRef?
+        let root = IORegisterForSystemPower(
+            selfPtr,
+            &portRef,
+            { refCon, _, messageType, messageArgument in
+                guard let refCon else { return }
+                let observer = Unmanaged<HostPowerObserver>.fromOpaque(refCon).takeUnretainedValue()
+                observer.handlePowerMessage(type: messageType, argument: messageArgument)
+            },
+            &notifier
+        )
+        guard root != 0, let port = portRef else {
+            fputs("[claudaddy-vz-helper] Warning: failed to register IOKit sleep/wake observer\n", stderr)
+            return
+        }
+        rootPort = root
+        notifyPort = port
+        IONotificationPortSetDispatchQueue(port, queue)
+    }
+
+    private func handlePowerMessage(type messageType: natural_t, argument: UnsafeMutableRawPointer?) {
+        // IOKit power message constants (kIOMessageCanSystemSleep / WillSleep / HasPoweredOn)
+        let kCanSystemSleep: natural_t = 0xE0000270
+        let kSystemWillSleep: natural_t = 0xE0000280
+        let kSystemHasPoweredOn: natural_t = 0xE0000300
+
+        switch messageType {
+        case kCanSystemSleep, kSystemWillSleep:
+            if messageType == kSystemWillSleep {
+                fputs("[claudaddy-vz-helper] Host entering sleep for VM '\(profileId)'\n", stderr)
+            }
+            if rootPort != 0, let arg = argument {
+                IOAllowPowerChange(rootPort, Int(bitPattern: arg))
+            }
+        case kSystemHasPoweredOn:
+            fputs("[claudaddy-vz-helper] Host woke from sleep; checking VM '\(profileId)' (state=\(vm.state.rawValue))\n", stderr)
+            if vm.state == .paused && vm.canResume {
+                vm.resume { result in
+                    switch result {
+                    case .success:
+                        self.delegate.writeStatus("running", message: "vm resumed after host wake")
+                        fputs("[claudaddy-vz-helper] VM '\(self.profileId)' resumed cleanly after host wake.\n", stderr)
+                    case .failure(let error):
+                        fputs("[claudaddy-vz-helper] VM '\(self.profileId)' failed to resume after host wake: \(error.localizedDescription)\n", stderr)
+                    }
+                }
+            } else if vm.state == .running {
+                delegate.writeStatus("running", message: "host woke from sleep")
+            }
+        default:
+            break
+        }
+    }
+}
+
 // MARK: - Entry Point
 
 func printCapabilitiesAndExit() -> Never {
@@ -426,6 +503,13 @@ do {
 
 nonisolated(unsafe) let vm = VZVirtualMachine(configuration: vmConfig, queue: vmQueue)
 vm.delegate = delegate
+let powerObserver = HostPowerObserver(
+    profileId: launchConfig.profileId,
+    vm: vm,
+    delegate: delegate,
+    queue: vmQueue
+)
+powerObserver.start()
 
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)

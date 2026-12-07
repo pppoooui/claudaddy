@@ -188,4 +188,17 @@ fn handles_clash_verge_duplicate_keys_numeric_fields_anytls_hy2_and_providers() 
     let provider_yaml = "proxy-providers:\n  airport:\n    type: http\n    url: \"https://sub.example.com/clash.yaml\"\n";
     let urls = extract_clash_proxy_provider_urls(provider_yaml);
     assert_eq!(urls, vec!["https://sub.example.com/clash.yaml"]);
+
+    // Plain/Base64 anytls:// and tuic:// URIs + sing-box JSON
+    let uri_list = "anytls://pw123@23.148.204.157:443?sni=us.example.com&alpn=h2#US-AnyTLS\ntuic://11111111-2222-3333-4444-555555555555:pw456@sg.example.com:8443?sni=sg.example.com&congestion_control=bbr#SG-TUIC\n";
+    let b64_uris = STANDARD.encode(uri_list);
+    let parsed_uris = parse_subscription_nodes(&b64_uris);
+    assert_eq!(parsed_uris.len(), 2);
+    assert_eq!(parsed_uris[0].protocol, "anytls");
+    assert_eq!(parsed_uris[1].protocol, "tuic");
+
+    let sb_json = r#"{"outbounds":[{"type":"anytls","tag":"JP-JSON","server":"64.204.67.129","server_port":443,"password":"p"}]}"#;
+    let parsed_sb = parse_subscription_nodes(sb_json);
+    assert_eq!(parsed_sb.len(), 1);
+    assert_eq!(parsed_sb[0].name, "JP-JSON");
 }

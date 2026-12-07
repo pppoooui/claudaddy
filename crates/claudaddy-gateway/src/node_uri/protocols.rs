@@ -426,3 +426,132 @@ pub(crate) fn parse_hysteria2_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
         outbound: Value::Object(out),
     })
 }
+
+pub(crate) fn parse_anytls_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
+    let url = Url::parse(raw)
+        .map_err(|e| GatewayError::InvalidProxySpec(redact_uri_prefix(raw), e.to_string()))?;
+    let password = pct_decode(url.username());
+    if password.trim().is_empty() {
+        return Err(GatewayError::InvalidProxySpec(
+            redact_uri_prefix(raw),
+            "AnyTLS 链接缺少密码".into(),
+        ));
+    }
+    let server = clean_host(&url).ok_or_else(|| {
+        GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "AnyTLS 链接缺少服务器地址".into())
+    })?;
+    let port = url.port().unwrap_or(443);
+    let q = query_map(&url);
+    let name = url
+        .fragment()
+        .map(pct_decode)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut out = Map::new();
+    out.insert("type".into(), json!("anytls"));
+    out.insert("tag".into(), json!("proxy"));
+    out.insert("server".into(), json!(server));
+    out.insert("server_port".into(), json!(port));
+    out.insert("password".into(), json!(password));
+
+    let mut tls = Map::new();
+    tls.insert("enabled".into(), json!(true));
+    if let Some(sni) = query_str(&q, &["sni", "servername", "peer"]) {
+        tls.insert("server_name".into(), json!(sni));
+    }
+    if is_truthy(query_str(&q, &["insecure", "allowinsecure", "skip-cert-verify"])) {
+        tls.insert("insecure".into(), json!(true));
+    }
+    if let Some(alpn) = query_str(&q, &["alpn"]) {
+        let list: Vec<String> = alpn
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tls.insert("alpn".into(), json!(list));
+        }
+    }
+    if let Some(fp) = query_str(&q, &["fp", "fingerprint"]) {
+        tls.insert("utls".into(), json!({ "enabled": true, "fingerprint": fp }));
+    }
+    out.insert("tls".into(), Value::Object(tls));
+
+    Ok(ParsedProxyNode {
+        name,
+        protocol: "anytls".into(),
+        server,
+        port,
+        raw_uri: raw.to_string(),
+        outbound: Value::Object(out),
+    })
+}
+
+pub(crate) fn parse_tuic_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
+    let url = Url::parse(raw)
+        .map_err(|e| GatewayError::InvalidProxySpec(redact_uri_prefix(raw), e.to_string()))?;
+    let uuid = pct_decode(url.username());
+    if uuid.trim().is_empty() {
+        return Err(GatewayError::InvalidProxySpec(
+            redact_uri_prefix(raw),
+            "TUIC 链接缺少 UUID".into(),
+        ));
+    }
+    let password = url.password().map(pct_decode).unwrap_or_default();
+    let server = clean_host(&url).ok_or_else(|| {
+        GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "TUIC 链接缺少服务器地址".into())
+    })?;
+    let port = url.port().unwrap_or(443);
+    let q = query_map(&url);
+    let name = url
+        .fragment()
+        .map(pct_decode)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server}:{port}"));
+
+    let mut out = Map::new();
+    out.insert("type".into(), json!("tuic"));
+    out.insert("tag".into(), json!("proxy"));
+    out.insert("server".into(), json!(server));
+    out.insert("server_port".into(), json!(port));
+    out.insert("uuid".into(), json!(uuid));
+    if !password.is_empty() {
+        out.insert("password".into(), json!(password));
+    }
+    if let Some(cc) = query_str(&q, &["congestion_control", "congestion-controller"]) {
+        out.insert("congestion_control".into(), json!(cc));
+    }
+    if let Some(mode) = query_str(&q, &["udp_relay_mode", "udp-relay-mode"]) {
+        out.insert("udp_relay_mode".into(), json!(mode));
+    }
+
+    let mut tls = Map::new();
+    tls.insert("enabled".into(), json!(true));
+    if let Some(sni) = query_str(&q, &["sni", "servername", "peer"]) {
+        tls.insert("server_name".into(), json!(sni));
+    }
+    if is_truthy(query_str(&q, &["insecure", "allowinsecure", "allow_insecure"])) {
+        tls.insert("insecure".into(), json!(true));
+    }
+    if let Some(alpn) = query_str(&q, &["alpn"]) {
+        let list: Vec<String> = alpn
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tls.insert("alpn".into(), json!(list));
+        }
+    }
+    out.insert("tls".into(), Value::Object(tls));
+
+    Ok(ParsedProxyNode {
+        name,
+        protocol: "tuic".into(),
+        server,
+        port,
+        raw_uri: raw.to_string(),
+        outbound: Value::Object(out),
+    })
+}
