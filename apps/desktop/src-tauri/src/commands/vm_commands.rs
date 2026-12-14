@@ -1,18 +1,13 @@
 #[tauri::command]
 async fn update_vm_settings(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     input: VmSettingsInput,
 ) -> Result<ProfileView, String> {
-    let mut profile = state
-        .store
-        .load_profile(&input.profile_id)
-        .map_err(|e| e.to_string())?;
-    profile.vm.cpus = input.cpus.clamp(1, 16);
-    profile.vm.memory_mb = input.memory_mb.clamp(1024, 32768);
-    profile.vm.apple_bridge_enabled = input.apple_bridge_enabled;
+    require_main_or_workspace(&window)?;
 
-    if let Some(mut fp) = input.fingerprint {
+    let validated_fp: Option<DeviceFingerprintConfig> = if let Some(mut fp) = input.fingerprint {
         let tz = fp.timezone.trim().to_string();
         if tz.is_empty()
             || !tz
@@ -76,23 +71,39 @@ async fn update_vm_settings(
         } else {
             1.0
         };
-
-        profile.vm.utc_plus_eight = is_utc_plus_eight_timezone(&fp.timezone);
-        profile.fingerprint = fp;
+        Some(fp)
     } else {
-        profile.vm.utc_plus_eight = input.utc_plus_eight;
-        if input.utc_plus_eight && !is_utc_plus_eight_timezone(&profile.fingerprint.timezone) {
-            profile.fingerprint.apply_region_preset(Some("SG"), Some("Asia/Singapore"));
-        } else if !input.utc_plus_eight && is_utc_plus_eight_timezone(&profile.fingerprint.timezone)
-        {
-            profile.fingerprint.apply_region_preset(Some("US"), Some("America/New_York"));
-        }
-    }
+        None
+    };
 
-    state
+    let cpus = input.cpus.clamp(1, 16);
+    let memory_mb = input.memory_mb.clamp(1024, 32768);
+    let apple_bridge_enabled = input.apple_bridge_enabled;
+    let utc_plus_eight = input.utc_plus_eight;
+
+    let profile = state
         .store
-        .save_profile(&mut profile)
+        .update_profile(&input.profile_id, |profile| {
+            profile.vm.cpus = cpus;
+            profile.vm.memory_mb = memory_mb;
+            profile.vm.apple_bridge_enabled = apple_bridge_enabled;
+            if let Some(ref fp) = validated_fp {
+                profile.vm.utc_plus_eight = is_utc_plus_eight_timezone(&fp.timezone);
+                profile.fingerprint = fp.clone();
+            } else {
+                profile.vm.utc_plus_eight = utc_plus_eight;
+                if utc_plus_eight && !is_utc_plus_eight_timezone(&profile.fingerprint.timezone) {
+                    profile.fingerprint.apply_region_preset(Some("SG"), Some("Asia/Singapore"));
+                } else if !utc_plus_eight
+                    && is_utc_plus_eight_timezone(&profile.fingerprint.timezone)
+                {
+                    profile.fingerprint.apply_region_preset(Some("US"), Some("America/New_York"));
+                }
+            }
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
+
     let _ = state.apply_vm_changes_immediately(&profile.id).await?;
     let _ = app.emit("profile-updated", &profile.id);
     let running = state.proxies.lock().await.contains_key(&profile.id);
@@ -101,24 +112,29 @@ async fn update_vm_settings(
 
 #[tauri::command]
 async fn regenerate_profile_fingerprint(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<ProfileView, String> {
-    let mut profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
-    profile
-        .fingerprint
-        .ensure_populated(&profile.id, profile.vm.utc_plus_eight);
+    require_main_or_workspace(&window)?;
     let salt = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(1);
-    profile
-        .fingerprint
-        .regenerate_hardware_ids(&profile.id, salt);
-    state
+
+    let profile = state
         .store
-        .save_profile(&mut profile)
+        .update_profile(&profile_id, |profile| {
+            profile
+                .fingerprint
+                .ensure_populated(&profile.id, profile.vm.utc_plus_eight);
+            profile
+                .fingerprint
+                .regenerate_hardware_ids(&profile.id, salt);
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
+
     let _ = state.apply_vm_changes_immediately(&profile.id).await?;
     let running = state.proxies.lock().await.contains_key(&profile.id);
     Ok(state.build_profile_view(&profile, running))
@@ -126,40 +142,43 @@ async fn regenerate_profile_fingerprint(
 
 #[tauri::command]
 async fn apply_region_fingerprint(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     input: ApplyRegionFingerprintInput,
 ) -> Result<ProfileView, String> {
-    let mut profile = state
-        .store
-        .load_profile(&input.profile_id)
-        .map_err(|e| e.to_string())?;
-    profile
-        .fingerprint
-        .ensure_populated(&profile.id, profile.vm.utc_plus_eight);
-
-    let mut preview = profile.fingerprint.clone();
-    preview.apply_region_preset(input.country_code.as_deref(), input.timezone.as_deref());
-    if is_utc_plus_eight_timezone(&preview.timezone) && !input.utc_plus_eight_confirmed {
-        return Err("目标地区属于 UTC+8 时区，请先完成两次确认后再套用".into());
-    }
-
-    profile.fingerprint = preview;
-    profile.vm.utc_plus_eight = is_utc_plus_eight_timezone(&profile.fingerprint.timezone);
-
+    require_main_or_workspace(&window)?;
     let mut translation_changed = false;
-    if input.sync_upstream_lang {
-        let next_lang = profile.fingerprint.suggested_upstream_lang().to_string();
-        if profile.translation.upstream_lang != next_lang {
-            profile.translation.upstream_lang = next_lang;
-            translation_changed = true;
-        }
-    }
-
-    state
+    let profile = state
         .store
-        .save_profile(&mut profile)
+        .update_profile(&input.profile_id, |profile| {
+            profile
+                .fingerprint
+                .ensure_populated(&profile.id, profile.vm.utc_plus_eight);
+
+            let mut preview = profile.fingerprint.clone();
+            preview.apply_region_preset(input.country_code.as_deref(), input.timezone.as_deref());
+            if is_utc_plus_eight_timezone(&preview.timezone) && !input.utc_plus_eight_confirmed {
+                return Err(std::io::Error::other(
+                    "目标地区属于 UTC+8 时区，请先完成两次确认后再套用",
+                )
+                .into());
+            }
+
+            profile.fingerprint = preview;
+            profile.vm.utc_plus_eight = is_utc_plus_eight_timezone(&profile.fingerprint.timezone);
+
+            if input.sync_upstream_lang {
+                let next_lang = profile.fingerprint.suggested_upstream_lang().to_string();
+                if profile.translation.upstream_lang != next_lang {
+                    profile.translation.upstream_lang = next_lang;
+                    translation_changed = true;
+                }
+            }
+            Ok(())
+        })
         .map_err(|e| e.to_string())?;
+
     if translation_changed {
         state.restart_proxy_if_running(&profile.id).await?;
     }
@@ -169,12 +188,12 @@ async fn apply_region_fingerprint(
     Ok(state.build_profile_view(&profile, running))
 }
 
-#[tauri::command]
-async fn start_profile_vm(
+async fn start_profile_vm_inner(
     app: AppHandle,
-    state: State<'_, AppState>,
+    state: &AppState,
     profile_id: String,
 ) -> Result<VmStatus, String> {
+    let _vm_guard = state.lock_vm(&profile_id).await;
     let _ = state.ensure_proxy_started(&profile_id).await?;
 
     // If the DMG/app bundle includes the offline VM image and it hasn't been unpacked yet,
@@ -208,25 +227,56 @@ async fn start_profile_vm(
 }
 
 #[tauri::command]
-async fn stop_profile_vm(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+async fn start_profile_vm(
+    window: tauri::Window,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<VmStatus, String> {
+    require_main_or_workspace(&window)?;
+    start_profile_vm_inner(app, &state, profile_id).await
+}
+
+#[tauri::command]
+async fn stop_profile_vm(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
+    let _vm_guard = state.lock_vm(&profile_id).await;
     state.cdp_browser.disconnect(&profile_id).await;
+    state.vm_agent_streams.abort_profile(&profile_id).await;
     if let Some(t) = state.vm_console_tasks.lock().await.remove(&profile_id) {
+        t.abort();
+    }
+    if let Some(t) = state.guest_display_tasks.lock().await.remove(&profile_id) {
         t.abort();
     }
     state
         .vm_backend
         .stop(&profile_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(
+        state
+            .store
+            .paths()
+            .profile_vm_dir(&profile_id)
+            .join("official-display"),
+    );
+    Ok(())
 }
 
 #[tauri::command]
 async fn vm_console_attach(
+    window: tauri::Window,
     attachment: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<String, String> {
+    require_not_guest_display(&window)?;
     let (history, mut rx) = state
         .vm_backend
         .subscribe_console(&profile_id)
@@ -255,30 +305,62 @@ async fn vm_console_attach(
     Ok(history)
 }
 
+fn build_chunked_guest_tools_commands(encoded_b64: &str) -> Vec<String> {
+    const CHUNK_LEN: usize = 768;
+    let mut cmds = Vec::new();
+    cmds.push("rm -f /tmp/cd-tools.b64 && : > /tmp/cd-tools.b64\n".to_string());
+    for chunk in encoded_b64.as_bytes().chunks(CHUNK_LEN) {
+        let part = std::str::from_utf8(chunk).unwrap_or("");
+        cmds.push(format!("printf '%s' '{part}' >> /tmp/cd-tools.b64\n"));
+    }
+    cmds.push(
+        "( set -o pipefail; base64 -d /tmp/cd-tools.b64 | bash ); rc=$?; rm -f /tmp/cd-tools.b64; echo 安装退出码=$rc\n"
+            .to_string(),
+    );
+    cmds
+}
+
 #[tauri::command]
-async fn install_guest_tools(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
-    let (history, _) = state.vm_backend.subscribe_console(&profile_id).await
+async fn install_guest_tools(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(), String> {
+    require_not_guest_display(&window)?;
+    let (history, _) = state
+        .vm_backend
+        .subscribe_console(&profile_id)
+        .await
         .map_err(|e| e.to_string())?;
     let history = history.replace("\x1b[?2004h", "");
     let prompt = history.lines().last().unwrap_or("").trim_end();
     if !prompt.ends_with('#') || !(prompt.contains("root@") || prompt == "#") {
         return Err("请在隔离 VM 中退出 Claude，进入 root shell 后按回车，再点击安装。".into());
     }
-    // Encode the fixed installer so guest readline receives one command without
-    // interpreting multiline paste, shell quotes or embedded control characters.
+    // Chunk Base64 writes into <= 1024-byte lines so Linux canonical TTY MAX_CANON (4096)
+    // is never exceeded when streaming install-interactive-tools.sh over serial console.
     use base64::Engine;
     let script = include_bytes!("../../../../../platform/guest-image/install-interactive-tools.sh");
     let encoded = base64::engine::general_purpose::STANDARD.encode(script);
-    let command = format!("( set -o pipefail; echo '{encoded}' | base64 -d | bash ); echo 安装退出码=$?\n");
-    state.vm_backend.write_console(&profile_id, command.as_bytes()).await.map_err(|e| e.to_string())
+    for cmd in build_chunked_guest_tools_commands(&encoded) {
+        state
+            .vm_backend
+            .write_console(&profile_id, cmd.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
 async fn vm_console_write(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     data: String,
 ) -> Result<(), String> {
+    require_not_guest_display(&window)?;
     state
         .vm_backend
         .write_console(&profile_id, data.as_bytes())
@@ -288,10 +370,12 @@ async fn vm_console_write(
 
 #[tauri::command]
 async fn install_bundled_base_image(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
 ) -> Result<BaseImageStatus, String> {
+    require_main_or_workspace(&window)?;
     let _guard = state.base_image_lock.lock().await;
     let mgr = state.vm_backend.image_manager();
     let cur = mgr.inspect_local_status();
@@ -313,10 +397,12 @@ async fn install_bundled_base_image(
 
 #[tauri::command]
 async fn download_base_image(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     manifest_url: Option<String>,
 ) -> Result<BaseImageStatus, String> {
+    require_main_or_workspace(&window)?;
     let _guard = state.base_image_lock.lock().await;
     let mgr = state.vm_backend.image_manager();
     let custom_url = manifest_url
@@ -347,9 +433,11 @@ async fn download_base_image(
 
 #[tauri::command]
 async fn test_apple_bridge(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<BridgeExecOutput, String> {
+    require_main_or_workspace(&window)?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let authorized: Vec<PathBuf> = profile.vm.shared_dirs.iter().map(PathBuf::from).collect();
     let cwd = authorized
@@ -360,7 +448,12 @@ async fn test_apple_bridge(
     let bridge = AppleHostBridge::new(BridgePolicy {
         enabled: profile.vm.apple_bridge_enabled,
         authorized_dirs: authorized,
-        guest_to_host_mounts: profile.vm.resolved_project_mounts().into_iter().map(|m| (m.guest_path, PathBuf::from(m.host_path))).collect(),
+        guest_to_host_mounts: profile
+            .vm
+            .resolved_project_mounts()
+            .into_iter()
+            .map(|m| (m.guest_path, PathBuf::from(m.host_path)))
+            .collect(),
         timeout_secs: 30,
     });
     bridge

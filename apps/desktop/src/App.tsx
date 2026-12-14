@@ -68,17 +68,21 @@ export default function App() {
   } = workspace;
 
   useLocalEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<string>("app-menu-action", (event) => {
+      if (disposed) return;
       if (event.payload === "check_for_updates") {
         setSettingsTab("system");
         setShowSettingsModal(true);
         setMenuAutoAction(event.payload);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [setSettingsTab, setShowSettingsModal]);
@@ -169,7 +173,7 @@ export default function App() {
           }
           : b,
       );
-      void workspace.refreshRuntime(pid);
+      void workspace.refreshRuntime(pid, { force: true });
       const target = boot.profiles.find((p) => p.id === pid);
       notify(
         `${target ? `#${boot.profiles.indexOf(target) + 1} ${displayVmName(target.name)}` : "虚拟机"} 已切换为：${MODE_LABELS[mode]}`,
@@ -198,6 +202,8 @@ export default function App() {
   const handleVmPickProjectDir = async (pid: string) => {
     const target = boot.profiles.find((p) => p.id === pid);
     if (!target) return;
+    const targetProfileId = pid;
+    const prevPaths = new Set(target.project_mounts.map((m) => m.host_path));
     try {
       const picked = await openDialog({
         directory: true,
@@ -206,14 +212,19 @@ export default function App() {
       });
       if (typeof picked === "string" && picked) {
         const updated = await invoke<ProfileView>("add_project_dir", {
-          profileId: pid,
+          profileId: targetProfileId,
           dirPath: picked,
         });
         workspace.updateProfileInState(updated);
-        if (pid === activeProfile.id) {
-          chat.handleSelectDirectory(picked);
+        const canonicalDir =
+          updated.project_mounts.find((m) => !prevPaths.has(m.host_path))?.host_path ??
+          updated.project_mounts.find((m) => m.host_path === picked)?.host_path ??
+          updated.project_mounts.at(-1)?.host_path ??
+          picked;
+        if (state.currentProfile.current === targetProfileId) {
+          chat.handleSelectDirectory(canonicalDir);
         }
-        notify(`已添加目录: ${picked.split("/").filter(Boolean).pop() ?? picked}`);
+        notify(`已添加目录: ${canonicalDir.split("/").filter(Boolean).pop() ?? canonicalDir}`);
       }
     } catch (err) {
       notify(`添加目录失败: ${String(err)}`, true);

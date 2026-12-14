@@ -46,6 +46,9 @@ export function TerminalPane({
   const workingDirRef = useRef<string | null>(workingDir);
   const bootingClaudeRef = useRef(false);
   const bootTranscriptRef = useRef("");
+  const attachSeqRef = useRef(0);
+  const autoLaunchedForAttachRef = useRef<number | null>(null);
+  const veilTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastLaunchNonceRef = useRef(launchNonce);
 
   const [startingVm, setStartingVm] = useState(false);
@@ -60,10 +63,57 @@ export function TerminalPane({
   targetRef.current = target;
   workingDirRef.current = workingDir;
 
+  const clearVeilTimer = () => {
+    if (veilTimerRef.current) {
+      clearTimeout(veilTimerRef.current);
+      veilTimerRef.current = null;
+    }
+  };
+
+  const dismissBootVeil = (flushBuffer: boolean) => {
+    clearVeilTimer();
+    bootingClaudeRef.current = false;
+    const buffered = bootTranscriptRef.current;
+    bootTranscriptRef.current = "";
+    if (flushBuffer && buffered && termRef.current && targetRef.current === "vm") {
+      termRef.current.write(buffered);
+    }
+    setBootingVeil(false);
+    termRef.current?.focus();
+  };
+
+  const triggerAutoLaunchClaude = (attachSeq: number, clearFirst: boolean) => {
+    if (autoLaunchedForAttachRef.current === attachSeq) return;
+    if (attachSeqRef.current !== attachSeq || targetRef.current !== "vm") return;
+    autoLaunchedForAttachRef.current = attachSeq;
+    bootingClaudeRef.current = false;
+    bootTranscriptRef.current = "";
+    if (clearFirst) {
+      termRef.current?.clear();
+    }
+    void invoke("vm_console_write", {
+      profileId,
+      data: "clear && if command -v claudaddy-claude >/dev/null 2>&1; then claudaddy-claude; else claude; fi\n",
+    }).catch(() => { });
+    clearVeilTimer();
+    veilTimerRef.current = setTimeout(() => {
+      veilTimerRef.current = null;
+      if (attachSeqRef.current !== attachSeq || targetRef.current !== "vm") return;
+      setBootingVeil(false);
+      termRef.current?.focus();
+    }, 550);
+  };
+
   const spawnHostPty = async (autoLaunchClaude: boolean, reuse = true) => {
     const term = termRef.current;
     const fit = fitRef.current;
     if (!term || !fit) return;
+
+    const seq = ++attachSeqRef.current;
+    clearVeilTimer();
+    bootingClaudeRef.current = false;
+    bootTranscriptRef.current = "";
+    setBootingVeil(false);
 
     fit.fit();
     const sid = `term-${profileId}`;
@@ -72,7 +122,7 @@ export function TerminalPane({
 
     try {
       await listenersReady.current;
-      if (term !== termRef.current) return;
+      if (term !== termRef.current || targetRef.current !== "host" || attachSeqRef.current !== seq) return;
       const attachment = replay.current.begin();
       const history = await invoke<string>("pty_spawn", {
         attachment,
@@ -84,10 +134,13 @@ export function TerminalPane({
         autoLaunchClaude,
         reuse,
       });
+      if (term !== termRef.current || targetRef.current !== "host" || attachSeqRef.current !== seq) return;
       replay.current.finish(attachment, history, text => term.write(text));
       term.focus();
     } catch (err) {
-      onNotify(`终端启动失败: ${String(err)}`, true);
+      if (targetRef.current === "host" && attachSeqRef.current === seq) {
+        onNotify(`终端启动失败: ${String(err)}`, true);
+      }
     }
   };
 
@@ -95,6 +148,10 @@ export function TerminalPane({
     const term = termRef.current;
     const fit = fitRef.current;
     if (!term || !fit) return;
+
+    const seq = ++attachSeqRef.current;
+    autoLaunchedForAttachRef.current = null;
+    clearVeilTimer();
 
     fit.fit();
     term.clear();
@@ -104,9 +161,10 @@ export function TerminalPane({
 
     try {
       await listenersReady.current;
-      if (term !== termRef.current) return;
+      if (term !== termRef.current || targetRef.current !== "vm" || attachSeqRef.current !== seq) return;
       const attachment = replay.current.begin();
       const snapshot = await invoke<string>("vm_console_attach", { profileId, attachment });
+      if (term !== termRef.current || targetRef.current !== "vm" || attachSeqRef.current !== seq) return;
       let history = "";
       replay.current.finish(attachment, snapshot, text => { history = text; });
       if (expectAutoClaude) {
@@ -116,15 +174,7 @@ export function TerminalPane({
           history.includes(":~#") ||
           history.includes("/workspace#");
         if (alreadyAtPrompt) {
-          bootingClaudeRef.current = false;
-          await invoke("vm_console_write", {
-            profileId,
-            data: "clear && if command -v claudaddy-claude >/dev/null 2>&1; then claudaddy-claude; else claude; fi\n",
-          });
-          setTimeout(() => {
-            setBootingVeil(false);
-            term.focus();
-          }, 550);
+          triggerAutoLaunchClaude(seq, false);
         } else {
           bootingClaudeRef.current = true;
           setBootingVeil(true);
@@ -137,6 +187,7 @@ export function TerminalPane({
         term.focus();
       }
     } catch (err) {
+      if (term !== termRef.current || targetRef.current !== "vm" || attachSeqRef.current !== seq) return;
       setBootingVeil(false);
       bootingClaudeRef.current = false;
       term.writeln(`\x1b[33m[Claudaddy VM]\x1b[0m ${String(err)}`);
@@ -224,17 +275,7 @@ export function TerminalPane({
           bootTranscriptRef.current.includes(":~#") ||
           bootTranscriptRef.current.includes("/workspace#")
         ) {
-          bootingClaudeRef.current = false;
-          term.clear();
-          invoke("vm_console_write", {
-            profileId,
-            data: "clear && if command -v claudaddy-claude >/dev/null 2>&1; then claudaddy-claude; else claude; fi\n",
-          }).catch(() => { });
-          setTimeout(() => {
-            if (disposed) return;
-            setBootingVeil(false);
-            term.focus();
-          }, 550);
+          triggerAutoLaunchClaude(attachSeqRef.current, true);
         }
         return;
       }
@@ -256,6 +297,8 @@ export function TerminalPane({
 
     return () => {
       disposed = true;
+      attachSeqRef.current += 1;
+      clearVeilTimer();
       ro.disconnect();
       resize.dispose();
       dataDispose.dispose();
@@ -323,10 +366,11 @@ export function TerminalPane({
     bootingClaudeRef.current = true;
     bootTranscriptRef.current = "";
     try {
-      await onStartVm();
-    } catch {
-      setBootingVeil(false);
-      bootingClaudeRef.current = false;
+      const started = await onStartVm();
+      if (!started) {
+        setBootingVeil(false);
+        bootingClaudeRef.current = false;
+      }
     } finally {
       setStartingVm(false);
     }
@@ -337,9 +381,7 @@ export function TerminalPane({
     if (!bootingVeil) return;
     const t = setTimeout(() => {
       if (bootingClaudeRef.current) {
-        bootingClaudeRef.current = false;
-        setBootingVeil(false);
-        termRef.current?.focus();
+        dismissBootVeil(true);
       }
     }, 15000);
     return () => clearTimeout(t);
@@ -383,11 +425,7 @@ export function TerminalPane({
             </div>
             <button
               type="button"
-              onClick={() => {
-                bootingClaudeRef.current = false;
-                setBootingVeil(false);
-                termRef.current?.focus();
-              }}
+              onClick={() => dismissBootVeil(true)}
               className="mt-2 text-[11px] text-[#8E8A82] hover:text-[#1F1E1D] underline cursor-pointer"
             >
               直接查看串口终端

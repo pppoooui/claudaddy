@@ -206,3 +206,144 @@ fn handles_clash_verge_duplicate_keys_numeric_fields_anytls_hy2_and_providers() 
     assert_eq!(cfg["route"]["auto_detect_interface"], json!(true));
     assert_eq!(cfg["route"]["default_domain_resolver"], json!("local-dns"));
 }
+
+#[test]
+fn singbox_envelope_rejects_direct_dangerous_keys_and_raw_subscription_import() {
+    let direct_env = SingBoxEnvelope {
+        name: "FakeVLESS".into(),
+        protocol: "vless".into(),
+        server: "jp.example.com".into(),
+        port: 443,
+        outbound: json!({
+            "type": "direct",
+            "tag": "proxy"
+        }),
+    };
+    let direct_uri = encode_singbox_envelope(&direct_env).unwrap();
+    assert!(
+        parse_proxy_node(&direct_uri).is_err(),
+        "singbox:// with type=direct must be rejected"
+    );
+
+    // Direct call to build_singbox_config_json_with_auth must also reject type=direct
+    assert!(build_singbox_config_json_with_auth(&direct_env.outbound, 10808, "u", "p").is_err());
+
+    // Forbidden routing/control key (`detour`, `bind_interface`, etc.) must be rejected
+    let bad_key = json!({
+        "type": "vless",
+        "server": "jp.example.com",
+        "server_port": 443,
+        "uuid": "11111111-2222-3333-4444-555555555555",
+        "detour": "direct"
+    });
+    assert!(validate_singbox_outbound(&bad_key, Some("jp.example.com"), Some(443)).is_err());
+
+    // Loopback/private server in sing-box outbound must be rejected
+    let loopback_ob = json!({
+        "type": "trojan",
+        "server": "127.0.0.1",
+        "server_port": 443,
+        "password": "pw"
+    });
+    assert!(validate_singbox_outbound(&loopback_ob, None, None).is_err());
+
+    // Valid outbound with build_singbox_config_json_with_auth adds SOCKS5 users
+    let valid_ob = json!({
+        "type": "trojan",
+        "server": "us.example.com",
+        "server_port": 443,
+        "password": "pw"
+    });
+    let cfg_str = build_singbox_config_json_with_auth(&valid_ob, 10809, "localuser", "localpass")
+        .unwrap();
+    let cfg_val: Value = serde_json::from_str(&cfg_str).unwrap();
+    assert_eq!(cfg_val["inbounds"][0]["users"][0]["username"], "localuser");
+    assert_eq!(cfg_val["inbounds"][0]["users"][0]["password"], "localpass");
+
+    // External subscription import MUST reject raw singbox:// URI lines even if outbound is valid
+    let valid_env = SingBoxEnvelope {
+        name: "ValidRaw".into(),
+        protocol: "trojan".into(),
+        server: "us.example.com".into(),
+        port: 443,
+        outbound: valid_ob,
+    };
+    let raw_sb_uri = encode_singbox_envelope(&valid_env).unwrap();
+    let report = parse_subscription_nodes_with_warnings(&raw_sb_uri);
+    assert!(report.nodes.is_empty());
+    assert_eq!(report.warnings.len(), 1);
+}
+
+#[test]
+fn clash_tls_http_nested_alpn_fallback_hysteria2_userpass_and_singbox_ss_hy2_normalization() {
+    // 1. Clash http + tls: true emits https://, percent-encodes userinfo, and brackets IPv6
+    let clash_http_tls = r#"
+proxies:
+  - name: "TLS-HTTP"
+    type: http
+    server: 2606:4700:4700::1111
+    port: 443
+    tls: true
+    username: "user@corp"
+    password: "p@ss:1/2"
+"#;
+    let nodes = parse_subscription_nodes(clash_http_tls);
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].protocol, "https");
+    assert!(
+        nodes[0]
+            .raw_uri
+            .starts_with("https://user%40corp:p%40ss%3A1%2F2@[2606:4700:4700::1111]:443")
+    );
+    let parsed_spec = StaticProxySpec::parse(&nodes[0].raw_uri).unwrap();
+    assert_eq!(parsed_spec.host, "2606:4700:4700::1111");
+    assert_eq!(parsed_spec.username.as_deref(), Some("user@corp"));
+    assert_eq!(parsed_spec.password.as_deref(), Some("p@ss:1/2"));
+
+    // 2. Fallback per-entry splitter must NOT split nested `alpn:\n  - h2` list items
+    let clash_with_broken_entry = "proxies:\n  - name: \"Broken\n    bad: [unclosed\n  - name: \"GoodNode\"\n    type: trojan\n    server: good.example.com\n    port: 443\n    alpn:\n      - h2\n      - http/1.1\n    password: secret-after-alpn\n    sni: good.example.com\n";
+    let fallback_nodes = parse_subscription_nodes(clash_with_broken_entry);
+    assert_eq!(fallback_nodes.len(), 1);
+    let parsed_good = parse_proxy_node(&fallback_nodes[0].raw_uri).unwrap();
+    assert_eq!(parsed_good.outbound["password"], "secret-after-alpn");
+    assert_eq!(parsed_good.outbound["tls"]["alpn"], json!(["h2", "http/1.1"]));
+
+    // 3. extract_clash_proxy_provider_urls rejects http:// and private/loopback URLs
+    let providers_yaml = r#"
+proxy-providers:
+  ok:
+    url: "https://sub.example.com/nodes.yaml"
+  insecure_http:
+    url: "http://sub.example.com/nodes.yaml"
+  loopback:
+    url: "https://127.0.0.1:8443/secret"
+  local_mdns:
+    url: "https://router.local/sub"
+"#;
+    assert_eq!(
+        extract_clash_proxy_provider_urls(providers_yaml),
+        vec!["https://sub.example.com/nodes.yaml"]
+    );
+
+    // 4. hysteria2 / trojan / anytls preserve `user:pass` credentials and reject port 0
+    let hy2 = parse_proxy_node("hysteria2://user:pass@uk.example.com:443?sni=uk.example.com").unwrap();
+    assert_eq!(hy2.outbound["password"], "user:pass");
+    let tr = parse_proxy_node("trojan://user:pass@us.example.com:443").unwrap();
+    assert_eq!(tr.outbound["password"], "user:pass");
+    let any = parse_proxy_node("anytls://user:pass@jp.example.com:443").unwrap();
+    assert_eq!(any.outbound["password"], "user:pass");
+    assert!(parse_proxy_node("hysteria2://pw@uk.example.com:0").is_err());
+    assert!(parse_proxy_node("vless://11111111-2222-3333-4444-555555555555@jp.example.com:0").is_err());
+
+    // 5. sing-box JSON normalizes "ss" -> "shadowsocks" and "hy2" -> "hysteria2"
+    let sb_json = r#"{"outbounds":[
+        {"type":"ss","tag":"SS1","server":"1.1.1.1","server_port":8388,"method":"aes-256-gcm","password":"p"},
+        {"type":"hy2","tag":"HY2","server":"8.8.8.8","server_port":443,"password":"p"}
+    ]}"#;
+    let sb_nodes = parse_subscription_nodes(sb_json);
+    assert_eq!(sb_nodes.len(), 2);
+    let p_ss = parse_proxy_node(&sb_nodes[0].raw_uri).unwrap();
+    assert_eq!(p_ss.outbound["type"], "shadowsocks");
+    let p_hy2 = parse_proxy_node(&sb_nodes[1].raw_uri).unwrap();
+    assert_eq!(p_hy2.outbound["type"], "hysteria2");
+}

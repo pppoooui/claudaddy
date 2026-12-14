@@ -49,14 +49,44 @@ async fn e2e_live_mode_switching_preserves_history_restore_and_never_leaks_secre
         })
         .unwrap();
 
-    // 1. Switch live to Bilingual via HTTP endpoint
-    let mode_resp = client
+    // 1. Switch live to Bilingual via HTTP endpoint (must require Bearer control token!)
+    let unauth_resp = client
         .post(format!("{}/_claudaddy/mode", running.base_url()))
         .json(&json!({ "mode": "bilingual" }))
         .send()
         .await
         .unwrap();
+    assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let mode_resp = client
+        .post(format!("{}/_claudaddy/mode", running.base_url()))
+        .bearer_auth(running.control_token())
+        .json(&json!({ "mode": "bilingual" }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(mode_resp.status(), StatusCode::OK);
+
+    // Health endpoint returns minimal {"ok": ...} without exposing proxy host/username/mode
+    let health_val: Value = client
+        .get(format!("{}/_claudaddy/health", running.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_val, json!({ "ok": true }));
+
+    // Control token file was persisted at 0600 inside profile_dir
+    let token_path = store
+        .paths()
+        .profile_dir("mode-switch")
+        .join("proxy-control.token");
+    assert_eq!(
+        std::fs::read_to_string(&token_path).unwrap(),
+        running.control_token()
+    );
 
     // Verify Issue #1: disk JSON got updated mode, NEVER wrote keychain secrets, and preserved shared_dirs!
     let raw_json = std::fs::read_to_string(store.paths().profile_config_path("mode-switch")).unwrap();
@@ -89,6 +119,7 @@ async fn e2e_live_mode_switching_preserves_history_restore_and_never_leaks_secre
     let calls_before_off = deepseek_state.call_count.load(Ordering::SeqCst);
     client
         .post(format!("{}/_claudaddy/mode", running.base_url()))
+        .bearer_auth(running.control_token())
         .json(&json!({ "mode": "off" }))
         .send()
         .await
@@ -130,6 +161,10 @@ async fn e2e_live_mode_switching_preserves_history_restore_and_never_leaks_secre
     );
 
     running.shutdown().await;
+    assert!(
+        !token_path.exists(),
+        "proxy control token file must be cleaned up on shutdown"
+    );
 }
 
 #[tokio::test]
@@ -162,7 +197,166 @@ async fn e2e_network_lock_blocks_default_locked_profile_with_zero_upstream_reque
         "locked profile must NEVER emit any upstream request"
     );
 
+    // Translator inside locked profile MUST also fail closed and never dial host network!
+    let tr_res = running
+        .state
+        .engine()
+        .translate_user_to_english("检查网络锁定")
+        .await;
+    assert!(
+        tr_res.is_err(),
+        "locked profile translator must fail closed, got: {tr_res:?}"
+    );
+
     running.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_proxy_does_not_follow_302_redirects_or_leak_api_key() {
+    use axum::Router;
+    use axum::http::HeaderMap;
+    use axum::routing::any;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::TcpListener;
+
+    let trap_hits = Arc::new(AtomicUsize::new(0));
+    let trap_hits_clone = Arc::clone(&trap_hits);
+    let trap_app = Router::new().fallback(any(move |_headers: HeaderMap| {
+        let hits = Arc::clone(&trap_hits_clone);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            (StatusCode::OK, "SECRET-HOST-DATA")
+        }
+    }));
+    let trap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let trap_addr = trap_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(trap_listener, trap_app).await.unwrap();
+    });
+
+    let redirect_target = format!("http://{trap_addr}/steal");
+    let redir_app = Router::new().fallback(any(move || {
+        let loc = redirect_target.clone();
+        async move {
+            axum::response::Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", loc)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        }
+    }));
+    let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let redir_url = format!("http://{}", redir_listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(redir_listener, redir_app).await.unwrap();
+    });
+
+    let (deepseek_url, _) = spawn_mock_deepseek().await;
+    let profile = make_test_profile("no-redir", &redir_url, &deepseek_url);
+    let cache = ProfileCache::open_in_memory("no-redir").unwrap();
+    let running = start_profile_proxy(profile, cache, None).await.unwrap();
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let resp = client
+        .post(format!("{}/v1/messages", running.base_url()))
+        .header("x-api-key", "sk-secret-must-not-leak")
+        .json(&json!({ "model": "claude-sonnet-4-5", "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        trap_hits.load(Ordering::SeqCst),
+        0,
+        "proxy must never follow 302 redirects to local/external targets"
+    );
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_proxy_shutdown_exits_promptly_with_infinite_sse_stream_open() {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::response::Response;
+    use axum::routing::post;
+    use bytes::Bytes;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(Bytes::from(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"inf\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                    )))
+                    .await;
+                let mut interval = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    interval.tick().await;
+                    if tx
+                        .send(Ok(Bytes::from("event: ping\ndata: {\"type\":\"ping\"}\n\n")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(
+                    tokio_stream::wrappers::ReceiverStream::new(rx),
+                ))
+                .unwrap()
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let (deepseek_url, _) = spawn_mock_deepseek().await;
+    let profile = make_test_profile("inf-sse", &upstream_url, &deepseek_url);
+    let cache = ProfileCache::open_in_memory("inf-sse").unwrap();
+    let running = start_profile_proxy(profile, cache, None).await.unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Open an infinite SSE stream and keep the response handle alive!
+    let mut resp = client
+        .post(format!("{}/v1/messages", running.base_url()))
+        .header("x-api-key", "sk-inf")
+        .json(&json!({ "model": "claude-sonnet-4-5", "stream": true, "messages": [] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Read first chunk to confirm stream is actively open
+    let first = resp.chunk().await.unwrap();
+    assert!(first.is_some());
+
+    // Shutdown MUST complete promptly (< 3s) even while the client still holds the open SSE stream!
+    let start = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(3), running.shutdown())
+        .await
+        .expect("RunningProxy::shutdown() hung on active infinite SSE stream");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "shutdown took too long: {:?}",
+        start.elapsed()
+    );
+    drop(resp);
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -6,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::proxy_spec::{GatewayError, GatewayResult, StaticProxySpec, percent_decode_rfc3986};
+use crate::proxy_spec::{
+    GatewayError, GatewayResult, StaticProxySpec, percent_decode_rfc3986, strip_host_brackets,
+};
+use crate::tunnel::is_blocked_ip;
 
 mod clash;
 mod protocols;
@@ -88,12 +92,165 @@ pub fn validate_any_proxy_spec(raw: &str) -> GatewayResult<String> {
     }
 }
 
-/// Build a minimal, zero-leak `sing-box` v1.12–1.14 JSON configuration exposing a single
-/// loopback-only SOCKS5 listener (`127.0.0.1:<listen_port>`) wired directly to `node.outbound`.
-pub fn build_singbox_config_json(listen_port: u16, node: &ParsedProxyNode) -> Value {
-    let mut outbound = node.outbound.clone();
-    if let Some(obj) = outbound.as_object_mut() {
+const ALLOWED_SINGBOX_OUTBOUND_TYPES: &[&str] = &[
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "anytls",
+    "tuic",
+];
+
+const FORBIDDEN_SINGBOX_OUTBOUND_KEYS: &[&str] = &[
+    "detour",
+    "bind_interface",
+    "inet4_bind_address",
+    "inet6_bind_address",
+    "routing_mark",
+    "domain_resolver",
+    "domain_strategy",
+];
+
+/// Strictly validate a `sing-box` outbound JSON object before embedding it in a runtime config
+/// or accepting it from a `singbox://` envelope.
+pub fn validate_singbox_outbound(
+    outbound: &Value,
+    expected_server: Option<&str>,
+    expected_port: Option<u16>,
+) -> GatewayResult<()> {
+    let Some(obj) = outbound.as_object() else {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            "outbound 必须是 JSON 对象".into(),
+        ));
+    };
+
+    let Some(otype) = obj.get("type").and_then(Value::as_str) else {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            "outbound 缺少 type 字段".into(),
+        ));
+    };
+    if !ALLOWED_SINGBOX_OUTBOUND_TYPES.contains(&otype) {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            format!("不允许的 sing-box outbound 类型 '{otype}'"),
+        ));
+    }
+
+    for &key in FORBIDDEN_SINGBOX_OUTBOUND_KEYS {
+        if obj.contains_key(key) {
+            return Err(GatewayError::InvalidProxySpec(
+                "singbox://<outbound>".into(),
+                format!("sing-box outbound 禁止包含危险路由/绑定字段 '{key}'"),
+            ));
+        }
+    }
+
+    let Some(server_raw) = obj
+        .get("server")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            "outbound 缺少有效 server 地址".into(),
+        ));
+    };
+    let server = strip_host_brackets(server_raw);
+    if server.is_empty()
+        || server
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            "outbound server 包含非法字符".into(),
+        ));
+    }
+
+    if let Ok(ip) = server.parse::<IpAddr>() {
+        if is_blocked_ip(ip) {
+            return Err(GatewayError::InvalidProxySpec(
+                "singbox://<outbound>".into(),
+                format!("outbound server 不允许指向私网/回环地址 '{server}'"),
+            ));
+        }
+    } else {
+        let lower = server.trim_end_matches('.').to_ascii_lowercase();
+        if lower == "localhost"
+            || lower.ends_with(".localhost")
+            || lower.ends_with(".local")
+            || lower.ends_with(".internal")
+            || lower.ends_with(".home.arpa")
+            || lower.ends_with(".localdomain")
+        {
+            return Err(GatewayError::InvalidProxySpec(
+                "singbox://<outbound>".into(),
+                format!("outbound server 不允许指向本地主机名 '{server}'"),
+            ));
+        }
+    }
+
+    let Some(port) = obj
+        .get("server_port")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .filter(|&p| p > 0)
+    else {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            "outbound 缺少有效 server_port (1..=65535)".into(),
+        ));
+    };
+
+    if let Some(exp_server) = expected_server {
+        let exp_clean = strip_host_brackets(exp_server);
+        if !server.eq_ignore_ascii_case(&exp_clean) {
+            return Err(GatewayError::InvalidProxySpec(
+                "singbox://<outbound>".into(),
+                "outbound server 与节点外壳声明不一致".into(),
+            ));
+        }
+    }
+
+    if let Some(exp_port) = expected_port
+        && port != exp_port
+    {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<outbound>".into(),
+            "outbound server_port 与节点外壳声明不一致".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+fn build_singbox_config_value(
+    outbound: &Value,
+    listen_port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Value {
+    let mut outbound_cloned = outbound.clone();
+    if let Some(obj) = outbound_cloned.as_object_mut() {
         obj.insert("tag".into(), json!("proxy"));
+    }
+
+    let mut inbound = Map::new();
+    inbound.insert("type".into(), json!("socks"));
+    inbound.insert("tag".into(), json!("socks-in"));
+    inbound.insert("listen".into(), json!("127.0.0.1"));
+    inbound.insert("listen_port".into(), json!(listen_port));
+    if let (Some(u), Some(p)) = (username, password)
+        && (!u.is_empty() || !p.is_empty())
+    {
+        inbound.insert(
+            "users".into(),
+            json!([{ "username": u, "password": p }]),
+        );
     }
 
     json!({
@@ -110,15 +267,10 @@ pub fn build_singbox_config_json(listen_port: u16, node: &ParsedProxyNode) -> Va
             ]
         },
         "inbounds": [
-            {
-                "type": "socks",
-                "tag": "socks-in",
-                "listen": "127.0.0.1",
-                "listen_port": listen_port
-            }
+            Value::Object(inbound)
         ],
         "outbounds": [
-            outbound
+            outbound_cloned
         ],
         "route": {
             "final": "proxy",
@@ -126,6 +278,33 @@ pub fn build_singbox_config_json(listen_port: u16, node: &ParsedProxyNode) -> Va
             "auto_detect_interface": true
         }
     })
+}
+
+/// Build a minimal, zero-leak `sing-box` v1.12–1.14 JSON configuration exposing a single
+/// loopback-only SOCKS5 listener (`127.0.0.1:<listen_port>`) wired directly to `node.outbound`.
+/// Validates `node.outbound` before embedding; fails closed to a `block` outbound if invalid.
+pub fn build_singbox_config_json(listen_port: u16, node: &ParsedProxyNode) -> Value {
+    if let Err(err) = validate_singbox_outbound(&node.outbound, Some(&node.server), Some(node.port))
+    {
+        tracing::error!(error = %err, "rejected invalid sing-box outbound; failing closed to block");
+        let block = json!({ "type": "block", "tag": "proxy" });
+        return build_singbox_config_value(&block, listen_port, None, None);
+    }
+    build_singbox_config_value(&node.outbound, listen_port, None, None)
+}
+
+/// Build a validated `sing-box` JSON configuration string with optional local SOCKS5 authentication
+/// (`users: [{"username": username, "password": password}]` when non-empty).
+pub fn build_singbox_config_json_with_auth(
+    outbound: &Value,
+    listen_port: u16,
+    username: &str,
+    password: &str,
+) -> GatewayResult<String> {
+    validate_singbox_outbound(outbound, None, None)?;
+    let cfg = build_singbox_config_value(outbound, listen_port, Some(username), Some(password));
+    serde_json::to_string_pretty(&cfg)
+        .map_err(|e| GatewayError::InvalidProxySpec("singbox://<config>".into(), e.to_string()))
 }
 
 /// Parse a single multi-protocol proxy node URI into a validated `ParsedProxyNode`.
@@ -224,20 +403,20 @@ fn parse_singbox_json_subscription(raw_json: &str) -> SubscriptionParseReport {
         let Some(otype) = obj.get("type").and_then(|v| v.as_str()) else {
             continue;
         };
-        let proto = match otype.to_ascii_lowercase().as_str() {
-            "vless" => "vless",
-            "vmess" => "vmess",
-            "trojan" => "trojan",
-            "shadowsocks" | "ss" => "ss",
-            "hysteria2" | "hy2" => "hysteria2",
-            "anytls" => "anytls",
-            "tuic" => "tuic",
+        let (proto, canonical_type) = match otype.to_ascii_lowercase().as_str() {
+            "vless" => ("vless", "vless"),
+            "vmess" => ("vmess", "vmess"),
+            "trojan" => ("trojan", "trojan"),
+            "shadowsocks" | "ss" => ("ss", "shadowsocks"),
+            "hysteria2" | "hy2" => ("hysteria2", "hysteria2"),
+            "anytls" => ("anytls", "anytls"),
+            "tuic" => ("tuic", "tuic"),
             _ => continue,
         };
         let Some(server) = obj
             .get("server")
             .and_then(|v| v.as_str())
-            .map(str::trim)
+            .map(strip_host_brackets)
             .filter(|s| !s.is_empty())
         else {
             continue;
@@ -255,23 +434,32 @@ fn parse_singbox_json_subscription(raw_json: &str) -> SubscriptionParseReport {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(server)
+            .unwrap_or(server.as_str())
             .to_string();
         let mut cloned = obj.clone();
+        cloned.insert("type".into(), json!(canonical_type));
+        cloned.insert("server".into(), json!(server));
         cloned.insert("tag".into(), json!("proxy"));
+        let outbound_val = Value::Object(cloned);
+        if let Err(err) = validate_singbox_outbound(&outbound_val, Some(&server), Some(port)) {
+            report
+                .warnings
+                .push(format!("节点「{name}」已跳过: {err}"));
+            continue;
+        }
         let env = SingBoxEnvelope {
             name: name.clone(),
             protocol: proto.to_string(),
-            server: server.to_string(),
+            server: server.clone(),
             port,
-            outbound: Value::Object(cloned),
+            outbound: outbound_val,
         };
         if let Some(raw_uri) = encode_singbox_envelope(&env) {
             report.nodes.push(SubscriptionNodeItem {
                 redacted_preview: format!("{proto}://{name} ({server}:{port})"),
                 name,
                 protocol: proto.to_string(),
-                server: server.to_string(),
+                server,
                 port,
                 raw_uri,
             });
@@ -285,6 +473,13 @@ fn parse_uri_lines_with_warnings(text: &str) -> SubscriptionParseReport {
     for line in text.lines() {
         let item = line.trim();
         if item.is_empty() || item.starts_with('#') {
+            continue;
+        }
+        if item.to_ascii_lowercase().starts_with("singbox://") {
+            report.warnings.push(
+                "已拒绝外部订阅中的原始 singbox:// 信封节点（出于 Kill Switch 安全限制）"
+                    .to_string(),
+            );
             continue;
         }
         if is_singbox_node_spec(item) {
@@ -507,10 +702,17 @@ fn parse_singbox_envelope(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let env: SingBoxEnvelope = serde_json::from_str(&decoded).map_err(|e| {
         GatewayError::InvalidProxySpec("singbox://<invalid>".into(), e.to_string())
     })?;
+    if env.server.trim().is_empty() || env.port == 0 {
+        return Err(GatewayError::InvalidProxySpec(
+            "singbox://<invalid>".into(),
+            "singbox 信封缺少有效 server 或 port".into(),
+        ));
+    }
+    validate_singbox_outbound(&env.outbound, Some(&env.server), Some(env.port))?;
     Ok(ParsedProxyNode {
         name: env.name,
         protocol: env.protocol,
-        server: env.server,
+        server: strip_host_brackets(&env.server),
         port: env.port,
         raw_uri: raw.to_string(),
         outbound: env.outbound,

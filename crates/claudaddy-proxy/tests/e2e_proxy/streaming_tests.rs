@@ -206,8 +206,16 @@ async fn e2e_oauth_multiturn_cache_and_lossless_assistant_roundtrip() {
         "sig_cryptographic_abc123"
     );
 
+    let unauth_status = client
+        .get(format!("{}/_claudaddy/status", running.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_status.status(), StatusCode::UNAUTHORIZED);
+
     let status: StatusResponse = client
         .get(format!("{}/_claudaddy/status", running.base_url()))
+        .bearer_auth(running.control_token())
         .send()
         .await
         .unwrap()

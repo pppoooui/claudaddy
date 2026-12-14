@@ -13,13 +13,14 @@ type Props = Pick<WorkspaceState,
   | "showCreateModal" | "setShowCreateModal" | "showVmBrowser" | "setShowVmBrowser"
   | "subNodes" | "newProfileId" | "setNewProfileId" | "newProfileName"
   | "setNewProfileName" | "newProfileTimezone" | "setNewProfileTimezone" | "newProfileReuseTransFrom"
-  | "setNewProfileReuseTransFrom" | "newProfileProxy" | "setNewProfileProxy" | "newProfileKey"
+  | "setNewProfileReuseTransFrom" | "newProfileProxy" | "setNewProfileProxy"
+  | "newProfileSubNodeId" | "setNewProfileSubNodeId" | "newProfileKey"
   | "setNewProfileKey" | "toast" | "notify"
 > & {
   activeProfile: ProfileView;
   refreshAgentStatus: (pid: string) => Promise<void>;
   handleCreateProfile: () => Promise<void>;
-  handleStartVm: () => Promise<void>;
+  handleStartVm: () => Promise<boolean>;
   handleSubmitAuthCode: (code: string) => Promise<void>;
   vmRunning: boolean;
   activeVmTaggedLabel: string;
@@ -29,7 +30,7 @@ type Props = Pick<WorkspaceState,
 export function WorkspaceDialogs({ oauthUrl, setOauthUrl, oauthModalMode, setOauthModalMode, showCreateModal, setShowCreateModal,
   showVmBrowser, setShowVmBrowser, subNodes, newProfileId, setNewProfileId, newProfileName,
   setNewProfileName, newProfileTimezone, setNewProfileTimezone, newProfileReuseTransFrom, setNewProfileReuseTransFrom,
-  newProfileProxy, setNewProfileProxy, newProfileKey, setNewProfileKey, toast, notify, activeProfile,
+  newProfileProxy, setNewProfileProxy, newProfileSubNodeId, setNewProfileSubNodeId, newProfileKey, setNewProfileKey, toast, notify, activeProfile,
   refreshAgentStatus, handleCreateProfile, handleStartVm, handleSubmitAuthCode, vmRunning,
   activeVmTaggedLabel, savedTranslationSources, }: Props) {
   return (<>
@@ -190,12 +191,13 @@ export function WorkspaceDialogs({ oauthUrl, setOauthUrl, oauthModalMode, setOau
               {subNodes.length > 0 && (
                 <select
                   value={
-                    subNodes.some((n) => n.raw_uri === newProfileProxy)
-                      ? newProfileProxy
+                    subNodes.some((n) => n.node_id === newProfileSubNodeId)
+                      ? newProfileSubNodeId
                       : ""
                   }
                   onChange={(e) => {
-                    if (e.target.value) setNewProfileProxy(e.target.value);
+                    setNewProfileSubNodeId(e.target.value);
+                    if (e.target.value) setNewProfileProxy("");
                   }}
                   className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                 >
@@ -203,7 +205,7 @@ export function WorkspaceDialogs({ oauthUrl, setOauthUrl, oauthModalMode, setOau
                     从已导入订阅快速选节点（共 {subNodes.length} 个）…
                   </option>
                   {subNodes.map((node, idx) => (
-                    <option key={`${node.raw_uri}-${idx}`} value={node.raw_uri}>
+                    <option key={`${node.node_id}-${idx}`} value={node.node_id}>
                       [{node.protocol}] {node.name} ({node.server}:{node.port})
                     </option>
                   ))}
@@ -212,8 +214,15 @@ export function WorkspaceDialogs({ oauthUrl, setOauthUrl, oauthModalMode, setOau
               <input
                 type="password"
                 value={newProfileProxy}
-                onChange={(e) => setNewProfileProxy(e.target.value)}
-                placeholder="vless://... 或 trojan://... 或 203.0.113.10:1080:user:pass"
+                onChange={(e) => {
+                  setNewProfileProxy(e.target.value);
+                  if (e.target.value.trim()) setNewProfileSubNodeId("");
+                }}
+                placeholder={
+                  newProfileSubNodeId
+                    ? "已从上方订阅列表选择节点（输入新链接将覆盖）"
+                    : "vless://... 或 trojan://... 或 203.0.113.10:1080:user:pass"
+                }
                 className="w-full rounded-xl bg-[#FAF9F6] border border-[#DFDDD6] px-3 py-2 font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
               />
             </div>

@@ -3,13 +3,15 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { execFile } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 
 const shared = require("./shared-claude");
 
 const CLAUDE_JSON_PATH = "/root/.claude.json";
-const OAUTH_URL_FILE = "/tmp/claudaddy-oauth-url.txt";
+const OAUTH_URL_DIR = "/run/claudaddy-oauth";
 const OPEN_URL_SCRIPT = "/usr/local/sbin/claudaddy-open-url.sh";
+const SAFE_LOCALE_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const DEFAULT_PATH = "/usr/local/bin:/usr/bin:/bin";
 
 let cachedVersionKey = "";
 let cachedVersionVal = null;
@@ -17,6 +19,7 @@ let cachedAuthKey = "";
 let cachedAuthVal = null;
 let prevCpuSample = null;
 let lastCpuPercent = 0.0;
+let cachedInstalledLocales = null;
 
 function invalidateVersionCache() {
   cachedVersionKey = "";
@@ -29,6 +32,53 @@ function invalidateAuthCache() {
 }
 
 shared.setOnWrapperUpdated(invalidateVersionCache);
+
+function getInstalledLocales() {
+  if (cachedInstalledLocales !== null) return cachedInstalledLocales;
+  try {
+    const out = execFileSync("locale", ["-a"], { encoding: "utf8", timeout: 2000 });
+    cachedInstalledLocales = new Set(
+      out
+        .split(/\r?\n/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
+  } catch {
+    cachedInstalledLocales = new Set(["c.utf8", "c.utf-8", "c", "posix"]);
+  }
+  return cachedInstalledLocales;
+}
+
+function resolveSafeLocale(requested, installedLocales = null) {
+  const installed = installedLocales || getInstalledLocales();
+  const candidate = typeof requested === "string" ? requested.trim() : "";
+  if (candidate && SAFE_LOCALE_RE.test(candidate)) {
+    const lower = candidate.toLowerCase();
+    const norm = lower.replace(/\.utf-8$/, ".utf8");
+    if (installed.has(lower) || installed.has(norm)) {
+      return candidate;
+    }
+  }
+  if (installed.has("en_us.utf8") || installed.has("en_us.utf-8")) {
+    return "en_US.UTF-8";
+  }
+  return "C.UTF-8";
+}
+
+function sanitizePathEnv(rawPath) {
+  const parts = String(rawPath || "")
+    .split(":")
+    .map((p) => p.trim())
+    .filter((p) => p && p !== shared.SHARED_CLAUDE_BIN_DIR);
+  const out = [];
+  for (const base of ["/usr/local/bin", "/usr/bin", "/bin"]) {
+    if (!out.includes(base)) out.push(base);
+  }
+  for (const p of parts) {
+    if (!out.includes(p)) out.push(p);
+  }
+  return out.join(":");
+}
 
 function readProcStatCpu() {
   try {
@@ -99,21 +149,24 @@ function readGuestMetrics() {
   };
 }
 
-function loadRuntimeEnv() {
+function loadRuntimeEnv(envFilePath = "/run/claudaddy-config/env.sh") {
   const env = {
     ...process.env,
     HOME: "/root",
     USER: "root",
-    PATH: "/opt/claudaddy-claude/bin:/usr/local/bin:/usr/bin:/bin",
+    PATH: DEFAULT_PATH,
     NO_COLOR: "1",
     CI: "false",
   };
+  delete env.CLAUDADDY_AGENT_TOKEN;
+
   try {
-    const raw = fs.readFileSync("/run/claudaddy-config/env.sh", "utf8");
+    const raw = fs.readFileSync(envFilePath, "utf8");
     for (const line of raw.split("\n")) {
       const m = line.match(/^export\s+([A-Z0-9_]+)=(.*)$/);
       if (!m) continue;
       const key = m[1];
+      if (key === "CLAUDADDY_AGENT_TOKEN") continue;
       let val = m[2].trim();
       if (
         (val.startsWith("'") && val.endsWith("'")) ||
@@ -126,15 +179,34 @@ function loadRuntimeEnv() {
   } catch {
     // Fallback to inherited process.env
   }
-  if (!String(env.PATH || "").includes(shared.SHARED_CLAUDE_BIN_DIR)) {
-    env.PATH = `${shared.SHARED_CLAUDE_BIN_DIR}:${env.PATH || "/usr/local/bin:/usr/bin:/bin"}`;
-  }
+
+  // Never expose agent token to child processes and never prepend /opt/claudaddy-claude/bin.
+  delete env.CLAUDADDY_AGENT_TOKEN;
+  env.PATH = sanitizePathEnv(env.PATH);
+
+  // Preserve validated LANG / LC_ALL safely so CLI commands do not emit locale warnings.
+  const safeLang = resolveSafeLocale(env.LANG || env.LC_ALL);
+  env.LANG = safeLang;
+  env.LC_ALL = resolveSafeLocale(env.LC_ALL || safeLang);
   return env;
 }
 
 function ensureOpenUrlScript() {
   try {
-    const body = `#!/usr/bin/env bash\nprintf '%s\\n' "$1" > ${OAUTH_URL_FILE}\n`;
+    fs.mkdirSync(OAUTH_URL_DIR, { recursive: true, mode: 0o700 });
+    try {
+      fs.chmodSync(OAUTH_URL_DIR, 0o700);
+    } catch {
+      // Ignore
+    }
+    const body = [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      '[ -n "${CLAUDADDY_OAUTH_URL_FILE:-}" ] || exit 0',
+      "umask 077",
+      'printf \'%s\\n\' "${1:-}" > "${CLAUDADDY_OAUTH_URL_FILE}"',
+      "",
+    ].join("\n");
     fs.writeFileSync(OPEN_URL_SCRIPT, body, { mode: 0o755 });
   } catch {
     // Non-fatal
@@ -157,6 +229,39 @@ function execFileAsync(bin, args, env, timeoutMs = 6000) {
       },
     );
   });
+}
+
+function parseAuthStatusStdout(stdout, fallbackOk = false) {
+  const out = String(stdout || "").trim();
+  const result = {
+    loggedIn: false,
+    authConfirmed: false,
+    authMethod: null,
+    accountEmail: null,
+    accountName: null,
+    subscriptionType: null,
+  };
+  try {
+    const jsonStart = out.indexOf("{");
+    const jsonEnd = out.lastIndexOf("}");
+    if (jsonStart >= 0 && jsonEnd >= jsonStart) {
+      const parsed = JSON.parse(out.slice(jsonStart, jsonEnd + 1));
+      if (parsed && typeof parsed === "object") {
+        result.authConfirmed = typeof parsed.loggedIn === "boolean";
+        result.loggedIn = parsed.loggedIn === true;
+        result.authMethod = parsed.authMethod || null;
+        result.accountEmail = parsed.email || parsed.accountEmail || null;
+        result.accountName = parsed.displayName || parsed.orgName || null;
+        result.subscriptionType =
+          parsed.subscriptionType || parsed.billingType || parsed.plan || null;
+        return result;
+      }
+    }
+  } catch {
+    // Fall through
+  }
+  result.loggedIn = Boolean(fallbackOk);
+  return result;
 }
 
 function listWorkspaceProjects() {
@@ -216,12 +321,12 @@ function createAgentStatusReader(getRuntimeFlags) {
   return createSingleFlightStatusReader(async (forceRefresh = false) => {
     shared.ensureSharedClaudeMounted();
     shared.syncGuestClaudeLinks();
-    if (!fs.existsSync(shared.SHARED_CLAUDE_BIN)) {
+    if (!fs.existsSync(shared.SHARED_CLAUDE_BIN) && shared.isSharedClaudeWritable()) {
       shared.seedSharedClaudeFromLocalAsync();
     }
 
     const env = loadRuntimeEnv();
-    const verKey = `${statStamp(shared.SHARED_CLAUDE_BIN)}|${statStamp("/usr/local/bin/claude")}`;
+    const verKey = `${statStamp(shared.LOCAL_CLAUDE_BIN)}|${statStamp(shared.SHARED_CLAUDE_BIN)}`;
     let claudeInstalled = false;
     let claudeVersion = null;
 
@@ -251,22 +356,9 @@ function createAgentStatusReader(getRuntimeFlags) {
         ({ loggedIn, authConfirmed, authMethod, accountEmail, accountName, subscriptionType } = cachedAuthVal);
       } else {
         const authRes = await execFileAsync("claude", ["auth", "status"], env, 6000);
-        const combined = `${authRes.stdout}\n${authRes.stderr}`.trim();
-        try {
-          const jsonStart = combined.indexOf("{");
-          if (jsonStart >= 0) {
-            const parsed = JSON.parse(combined.slice(jsonStart));
-            authConfirmed = typeof parsed.loggedIn === "boolean";
-            loggedIn = parsed.loggedIn === true;
-            authMethod = parsed.authMethod || null;
-            accountEmail = parsed.email || parsed.accountEmail || null;
-            accountName = parsed.displayName || parsed.orgName || null;
-            subscriptionType =
-              parsed.subscriptionType || parsed.billingType || parsed.plan || null;
-          }
-        } catch {
-          loggedIn = authRes.ok;
-        }
+        // Strictly parse stdout ONLY — never concatenate stderr warnings into JSON parsing.
+        const parsed = parseAuthStatusStdout(authRes.stdout, authRes.ok);
+        ({ loggedIn, authConfirmed, authMethod, accountEmail, accountName, subscriptionType } = parsed);
         cachedAuthKey = authKey;
         cachedAuthVal = {
           loggedIn,
@@ -279,21 +371,30 @@ function createAgentStatusReader(getRuntimeFlags) {
       }
     }
 
-    try {
-      const cfg = JSON.parse(fs.readFileSync(CLAUDE_JSON_PATH, "utf8"));
-      const acct = cfg && cfg.oauthAccount;
-      if (acct && typeof acct === "object") {
-        if (!accountEmail && acct.emailAddress) accountEmail = acct.emailAddress;
-        if (!accountName && acct.displayName) accountName = acct.displayName;
-        if (!subscriptionType && acct.billingType) subscriptionType = acct.billingType;
-        if (!subscriptionType && acct.organizationName) subscriptionType = acct.organizationName;
-        if (!loggedIn && acct.accountUuid && fs.existsSync("/root/.claude/.credentials.json")) {
-          loggedIn = true;
-          authMethod = authMethod || "claude.ai";
+    // If CLI explicitly confirmed logged-out (`authConfirmed && !loggedIn`), NEVER fall back
+    // to stale credential files to claim logged-in.
+    if (loggedIn || !authConfirmed) {
+      try {
+        const cfg = JSON.parse(fs.readFileSync(CLAUDE_JSON_PATH, "utf8"));
+        const acct = cfg && cfg.oauthAccount;
+        if (acct && typeof acct === "object") {
+          if (!accountEmail && acct.emailAddress) accountEmail = acct.emailAddress;
+          if (!accountName && acct.displayName) accountName = acct.displayName;
+          if (!subscriptionType && acct.billingType) subscriptionType = acct.billingType;
+          if (!subscriptionType && acct.organizationName) subscriptionType = acct.organizationName;
+          if (
+            !authConfirmed &&
+            !loggedIn &&
+            acct.accountUuid &&
+            fs.existsSync("/root/.claude/.credentials.json")
+          ) {
+            loggedIn = true;
+            authMethod = authMethod || "claude.ai";
+          }
         }
+      } catch {
+        // Ignore missing /root/.claude.json
       }
-    } catch {
-      // Ignore missing /root/.claude.json
     }
 
     const flags = getRuntimeFlags();
@@ -317,10 +418,13 @@ function createAgentStatusReader(getRuntimeFlags) {
 
 module.exports = {
   CLAUDE_JSON_PATH,
-  OAUTH_URL_FILE,
+  OAUTH_URL_DIR,
   OPEN_URL_SCRIPT,
   initCpuSample,
   readGuestMetrics,
+  sanitizePathEnv,
+  resolveSafeLocale,
+  parseAuthStatusStdout,
   loadRuntimeEnv,
   ensureOpenUrlScript,
   execFileAsync,

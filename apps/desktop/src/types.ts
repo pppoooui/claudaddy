@@ -169,19 +169,29 @@ export interface ProxyProbeResult {
 }
 
 export interface SubscriptionNodeItem {
+  node_id: string;
   name: string;
   protocol: string;
   server: string;
   port: number;
-  raw_uri: string;
   redacted_preview: string;
 }
 
 export interface SavedSubscriptionCatalog {
   has_saved_url: boolean;
   source_url_preview: string | null;
+  has_saved_fetch_proxy?: boolean;
+  fetch_proxy_preview?: string | null;
   updated_at_ms: number | null;
   nodes: SubscriptionNodeItem[];
+}
+
+export interface ApplyTranslationAllResult {
+  updated_count: number;
+  saved_count: number;
+  hot_applied_count: number;
+  pending_start_count: number;
+  failed_profiles: string[];
 }
 
 export interface UpdateCheckResult {

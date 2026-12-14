@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use claudaddy_core::AppPaths;
@@ -21,6 +22,220 @@ pub const DEFAULT_RELEASE_MANIFEST_URL: &str =
 pub const ROOTFS_FILENAME: &str = "debian-arm64-base.raw";
 pub const KERNEL_FILENAME: &str = "vmlinuz";
 pub const INITRD_FILENAME: &str = "initrd.img";
+
+const MAX_METADATA_BYTES: usize = 1024 * 1024; // 1 MiB for manifest.json / SHA512SUMS
+const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 GiB compressed download cap
+pub(crate) const MAX_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024 * 1024; // 32 GiB logical/sparse disk cap
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmark/FakeIP 198.18.0.0/15
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+        || o[0] >= 240 // 240.0.0.0/4 reserved
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 ULA
+        || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+}
+
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_ipv6(v6),
+    }
+}
+
+fn validate_remote_image_url(raw: &str) -> VmResult<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|e| VmError::Runtime(format!("invalid image URL '{raw}': {e}")))?;
+    validate_remote_url_parsed(&url)?;
+    Ok(url)
+}
+
+fn validate_remote_url_parsed(url: &reqwest::Url) -> VmResult<()> {
+    if url.scheme() != "https" {
+        return Err(VmError::Runtime(format!(
+            "image downloads require HTTPS (rejected scheme '{}')",
+            url.scheme()
+        )));
+    }
+    let host_raw = url
+        .host_str()
+        .ok_or_else(|| VmError::Runtime("image URL missing host".into()))?;
+    let host_lower = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+    {
+        return Err(VmError::Runtime(format!(
+            "image URL host '{host_raw}' is blocked (local/private target)"
+        )));
+    }
+    let ip_candidate = host_lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&host_lower);
+    if let Ok(ip) = ip_candidate.parse::<IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(VmError::Runtime(format!(
+            "image URL IP '{ip}' is blocked (private/loopback/reserved)"
+        )));
+    }
+    Ok(())
+}
+
+fn build_image_download_client(enforce_https_and_ssrf: bool) -> VmResult<reqwest::Client> {
+    let redirect_policy = if enforce_https_and_ssrf {
+        reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many redirects while downloading image");
+            }
+            if let Err(e) = validate_remote_url_parsed(attempt.url()) {
+                return attempt.error(e.to_string());
+            }
+            attempt.follow()
+        })
+    } else {
+        reqwest::redirect::Policy::limited(5)
+    };
+
+    reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(redirect_policy)
+        .build()
+        .map_err(|e| VmError::Runtime(e.to_string()))
+}
+
+async fn read_response_bytes_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> VmResult<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(VmError::Runtime(format!(
+            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| VmError::Runtime(format!("stream error {label}: {e}")))?;
+        if out.len().saturating_add(bytes.len()) > max_bytes {
+            return Err(VmError::Runtime(format!(
+                "{label} exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+fn tar_binary() -> &'static str {
+    #[cfg(unix)]
+    {
+        "/usr/bin/tar"
+    }
+    #[cfg(not(unix))]
+    {
+        "tar"
+    }
+}
+
+fn validate_tar_listing_entries(verbose_listing: &str, plain_listing: &str) -> VmResult<()> {
+    let mut saw_disk_raw = false;
+    let mut total_declared_bytes = 0u64;
+
+    for raw_line in verbose_listing.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let kind = line.as_bytes()[0];
+        if kind != b'-' && kind != b'd' {
+            return Err(VmError::Runtime(format!(
+                "tar archive contains disallowed entry type '{}': {line}",
+                kind as char
+            )));
+        }
+        // Parse declared file size from either BSD tar (`perm links user group size ...`) or
+        // GNU tar (`perm user/group size ...`).
+        if kind == b'-' {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let size_opt = if fields.len() >= 5 && fields[1].chars().all(|c| c.is_ascii_digit()) {
+                fields[4].parse::<u64>().ok()
+            } else if fields.len() >= 3 {
+                fields[2].parse::<u64>().ok()
+            } else {
+                None
+            };
+            if let Some(sz) = size_opt {
+                total_declared_bytes = total_declared_bytes.saturating_add(sz);
+                if total_declared_bytes > MAX_EXTRACTED_BYTES {
+                    return Err(VmError::Runtime(format!(
+                        "tar archive declared extracted size exceeds limit ({MAX_EXTRACTED_BYTES} bytes)"
+                    )));
+                }
+            }
+        }
+    }
+
+    for raw_path in plain_listing.lines() {
+        let entry = raw_path.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if entry.starts_with('/') || entry.starts_with('\\') || entry.contains('\\') {
+            return Err(VmError::Runtime(format!(
+                "tar archive contains unsafe absolute path: {entry}"
+            )));
+        }
+        for comp in Path::new(entry).components() {
+            match comp {
+                Component::Normal(_) | Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(VmError::Runtime(format!(
+                        "tar archive contains unsafe traversal path: {entry}"
+                    )));
+                }
+            }
+        }
+        if entry == "disk.raw" || entry == "./disk.raw" {
+            saw_disk_raw = true;
+        }
+    }
+
+    if !saw_disk_raw {
+        return Err(VmError::Runtime(
+            "tar archive does not contain required 'disk.raw' entry".into(),
+        ));
+    }
+    Ok(())
+}
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
@@ -302,6 +517,32 @@ impl BaseImageManager {
     pub async fn download_and_verify<F>(
         &self,
         source_url: Option<&str>,
+        on_progress: F,
+    ) -> VmResult<BaseImageStatus>
+    where
+        F: FnMut(ImageDownloadProgress),
+    {
+        self.download_and_verify_impl(source_url, true, on_progress)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn download_and_verify_for_test<F>(
+        &self,
+        source_url: Option<&str>,
+        on_progress: F,
+    ) -> VmResult<BaseImageStatus>
+    where
+        F: FnMut(ImageDownloadProgress),
+    {
+        self.download_and_verify_impl(source_url, false, on_progress)
+            .await
+    }
+
+    async fn download_and_verify_impl<F>(
+        &self,
+        source_url: Option<&str>,
+        enforce_https_and_ssrf: bool,
         mut on_progress: F,
     ) -> VmResult<BaseImageStatus>
     where
@@ -310,11 +551,11 @@ impl BaseImageManager {
         fs::create_dir_all(&self.image_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
         let url = source_url.unwrap_or(DEFAULT_RELEASE_MANIFEST_URL);
 
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| VmError::Runtime(e.to_string()))?;
+        if enforce_https_and_ssrf {
+            validate_remote_image_url(url)?;
+        }
+
+        let client = build_image_download_client(enforce_https_and_ssrf)?;
 
         if url.ends_with(".tar.xz") {
             return self
@@ -329,15 +570,16 @@ impl BaseImageManager {
             stage: "fetching_manifest".into(),
         });
 
-        let manifest: ImageManifest = client
+        let manifest_resp = client
             .get(url)
             .send()
             .await
             .map_err(|e| VmError::Runtime(format!("failed to fetch manifest: {e}")))?
             .error_for_status()
-            .map_err(|e| VmError::Runtime(format!("manifest HTTP error: {e}")))?
-            .json()
-            .await
+            .map_err(|e| VmError::Runtime(format!("manifest HTTP error: {e}")))?;
+        let manifest_bytes =
+            read_response_bytes_capped(manifest_resp, MAX_METADATA_BYTES, "manifest.json").await?;
+        let manifest: ImageManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| VmError::Runtime(format!("invalid manifest JSON: {e}")))?;
 
         validate_manifest_completeness(&manifest, true)?;
@@ -361,6 +603,10 @@ impl BaseImageManager {
                 continue;
             }
 
+            if enforce_https_and_ssrf {
+                validate_remote_image_url(&entry.url)?;
+            }
+
             let staged_file = staging.path().join(&entry.name);
             let resp = client
                 .get(&entry.url)
@@ -369,6 +615,15 @@ impl BaseImageManager {
                 .map_err(|e| VmError::Runtime(format!("download {} failed: {e}", entry.name)))?
                 .error_for_status()
                 .map_err(|e| VmError::Runtime(format!("HTTP error for {}: {e}", entry.name)))?;
+
+            if let Some(cl) = resp.content_length()
+                && cl > MAX_DOWNLOAD_BYTES
+            {
+                return Err(VmError::Runtime(format!(
+                    "download {} exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)",
+                    entry.name
+                )));
+            }
 
             let total = resp.content_length().unwrap_or(entry.size_bytes);
             let mut out =
@@ -380,10 +635,16 @@ impl BaseImageManager {
             while let Some(chunk) = stream.next().await {
                 let bytes = chunk
                     .map_err(|e| VmError::Runtime(format!("stream error {}: {e}", entry.name)))?;
+                downloaded = downloaded.saturating_add(bytes.len() as u64);
+                if downloaded > MAX_DOWNLOAD_BYTES {
+                    return Err(VmError::Runtime(format!(
+                        "download {} exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)",
+                        entry.name
+                    )));
+                }
                 out.write_all(&bytes)
                     .map_err(|e| VmError::Runtime(e.to_string()))?;
                 hasher.update(&bytes);
-                downloaded += bytes.len() as u64;
                 on_progress(ImageDownloadProgress {
                     file_name: entry.name.clone(),
                     downloaded_bytes: downloaded,
@@ -392,7 +653,7 @@ impl BaseImageManager {
                 });
             }
             out.flush().map_err(|e| VmError::Runtime(e.to_string()))?;
-            let _ = out.sync_all();
+            out.sync_all().map_err(|e| VmError::Runtime(e.to_string()))?;
             drop(out);
 
             let actual_hex = hex::encode(hasher.finalize());
@@ -402,7 +663,6 @@ impl BaseImageManager {
                     entry.name, entry.sha256, actual_hex
                 )));
             }
-
 
             on_progress(ImageDownloadProgress {
                 file_name: entry.name.clone(),
@@ -416,8 +676,12 @@ impl BaseImageManager {
         let staged_manifest = staging.path().join("manifest.json");
         let manifest_json =
             serde_json::to_string_pretty(&manifest).map_err(|e| VmError::Runtime(e.to_string()))?;
-        fs::write(&staged_manifest, manifest_json)
+        let mut mf = File::create(&staged_manifest).map_err(|e| VmError::Runtime(e.to_string()))?;
+        mf.write_all(manifest_json.as_bytes())
             .map_err(|e| VmError::Runtime(e.to_string()))?;
+        mf.sync_all()
+            .map_err(|e| VmError::Runtime(e.to_string()))?;
+        drop(mf);
 
         publish::activate(&self.image_dir, staging)?;
 
@@ -439,11 +703,7 @@ impl BaseImageManager {
     where
         F: FnMut(ImageDownloadProgress),
     {
-        let archive_url =
-            reqwest::Url::parse(url).map_err(|e| VmError::Runtime(e.to_string()))?;
-        if archive_url.scheme() != "https" {
-            return Err(VmError::Runtime("image archives require HTTPS".into()));
-        }
+        let archive_url = validate_remote_image_url(url)?;
         let filename = archive_url
             .path_segments()
             .and_then(|mut parts| parts.next_back())
@@ -451,15 +711,17 @@ impl BaseImageManager {
         let sums_url = archive_url
             .join("SHA512SUMS")
             .map_err(|e| VmError::Runtime(e.to_string()))?;
-        let sums = client
+        validate_remote_url_parsed(&sums_url)?;
+        let sums_resp = client
             .get(sums_url)
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| VmError::Runtime(e.to_string()))?
-            .text()
-            .await
             .map_err(|e| VmError::Runtime(e.to_string()))?;
+        let sums_bytes =
+            read_response_bytes_capped(sums_resp, MAX_METADATA_BYTES, "SHA512SUMS").await?;
+        let sums = String::from_utf8(sums_bytes)
+            .map_err(|e| VmError::Runtime(format!("invalid UTF-8 in SHA512SUMS: {e}")))?;
         let expected = sums
             .lines()
             .find_map(|line| {
@@ -485,6 +747,14 @@ impl BaseImageManager {
             .error_for_status()
             .map_err(|e| VmError::Runtime(format!("HTTP error: {e}")))?;
 
+        if let Some(cl) = resp.content_length()
+            && cl > MAX_DOWNLOAD_BYTES
+        {
+            return Err(VmError::Runtime(format!(
+                "archive download exceeds maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+            )));
+        }
+
         let total = resp.content_length().unwrap_or(0);
         let mut out = File::create(&archive_part).map_err(|e| VmError::Runtime(e.to_string()))?;
         let mut downloaded = 0u64;
@@ -492,10 +762,15 @@ impl BaseImageManager {
 
         while let Some(chunk) = stream.next().await {
             let bytes = chunk.map_err(|e| VmError::Runtime(format!("stream error: {e}")))?;
+            downloaded = downloaded.saturating_add(bytes.len() as u64);
+            if downloaded > MAX_DOWNLOAD_BYTES {
+                return Err(VmError::Runtime(format!(
+                    "archive download exceeded maximum allowed size ({MAX_DOWNLOAD_BYTES} bytes)"
+                )));
+            }
             digest.update(&bytes);
             out.write_all(&bytes)
                 .map_err(|e| VmError::Runtime(e.to_string()))?;
-            downloaded += bytes.len() as u64;
             on_progress(ImageDownloadProgress {
                 file_name: "debian-12-nocloud-arm64.tar.xz".into(),
                 downloaded_bytes: downloaded,
@@ -504,10 +779,37 @@ impl BaseImageManager {
             });
         }
         out.flush().map_err(|e| VmError::Runtime(e.to_string()))?;
+        out.sync_all().map_err(|e| VmError::Runtime(e.to_string()))?;
         drop(out);
         if !hex::encode(digest.finalize()).eq_ignore_ascii_case(expected) {
             return Err(VmError::Runtime("archive SHA-512 mismatch".into()));
         }
+
+        // Inspect tar entries BEFORE extracting to reject symlinks/hardlinks, `..`, absolute
+        // paths, and declared sizes exceeding MAX_EXTRACTED_BYTES.
+        let tar = tar_binary();
+        let tv_out = tokio::process::Command::new(tar)
+            .arg("-tvJf")
+            .arg(&archive_part)
+            .output()
+            .await
+            .map_err(|e| VmError::Runtime(format!("tar inspection failed: {e}")))?;
+        if !tv_out.status.success() {
+            return Err(VmError::Runtime("tar listing returned non-zero status".into()));
+        }
+        let t_out = tokio::process::Command::new(tar)
+            .arg("-tJf")
+            .arg(&archive_part)
+            .output()
+            .await
+            .map_err(|e| VmError::Runtime(format!("tar path inspection failed: {e}")))?;
+        if !t_out.status.success() {
+            return Err(VmError::Runtime("tar path listing returned non-zero status".into()));
+        }
+        validate_tar_listing_entries(
+            &String::from_utf8_lossy(&tv_out.stdout),
+            &String::from_utf8_lossy(&t_out.stdout),
+        )?;
 
         on_progress(ImageDownloadProgress {
             file_name: ROOTFS_FILENAME.into(),
@@ -516,7 +818,9 @@ impl BaseImageManager {
             stage: "extracting".into(),
         });
 
-        let status = tokio::process::Command::new("tar")
+        let status = tokio::process::Command::new(tar)
+            .arg("--no-same-owner")
+            .arg("--no-same-permissions")
             .arg("-xJf")
             .arg(&archive_part)
             .arg("-C")
@@ -533,7 +837,11 @@ impl BaseImageManager {
         let extracted = staging.path().join("disk.raw");
         let metadata =
             fs::symlink_metadata(&extracted).map_err(|e| VmError::Runtime(e.to_string()))?;
-        if !metadata.is_file() || metadata.len() == 0 {
+        if metadata.file_type().is_symlink()
+            || !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > MAX_EXTRACTED_BYTES
+        {
             return Err(VmError::Runtime("invalid disk.raw in image archive".into()));
         }
         fs::rename(&extracted, staging.path().join(ROOTFS_FILENAME))

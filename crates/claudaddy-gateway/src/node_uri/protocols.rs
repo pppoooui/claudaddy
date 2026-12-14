@@ -8,6 +8,24 @@ use super::{
 };
 use crate::proxy_spec::{GatewayError, GatewayResult};
 
+fn url_combined_password(url: &Url) -> String {
+    let user = pct_decode(url.username());
+    match url.password() {
+        Some(pw) => format!("{user}:{}", pct_decode(pw)),
+        None => user,
+    }
+}
+
+fn require_nonzero_port(port: u16, raw: &str) -> GatewayResult<u16> {
+    if port == 0 {
+        return Err(GatewayError::InvalidProxySpec(
+            redact_uri_prefix(raw),
+            "端口不能为 0".into(),
+        ));
+    }
+    Ok(port)
+}
+
 pub(crate) fn parse_vless_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let url = Url::parse(raw)
         .map_err(|e| GatewayError::InvalidProxySpec(redact_uri_prefix(raw), e.to_string()))?;
@@ -21,7 +39,7 @@ pub(crate) fn parse_vless_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let server = clean_host(&url).ok_or_else(|| {
         GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "VLESS 链接缺少服务器地址".into())
     })?;
-    let port = url.port().unwrap_or(443);
+    let port = require_nonzero_port(url.port().unwrap_or(443), raw)?;
     let q = query_map(&url);
     let name = url
         .fragment()
@@ -138,6 +156,7 @@ pub(crate) fn parse_vmess_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     })?;
     let port: u16 = str_field("port")
         .and_then(|s| s.parse().ok())
+        .filter(|&p| p > 0)
         .ok_or_else(|| {
             GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "VMess 缺少有效 port 端口".into())
         })?;
@@ -205,7 +224,7 @@ pub(crate) fn parse_vmess_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
 pub(crate) fn parse_trojan_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let url = Url::parse(raw)
         .map_err(|e| GatewayError::InvalidProxySpec(redact_uri_prefix(raw), e.to_string()))?;
-    let password = pct_decode(url.username());
+    let password = url_combined_password(&url);
     if password.trim().is_empty() {
         return Err(GatewayError::InvalidProxySpec(
             redact_uri_prefix(raw),
@@ -215,7 +234,7 @@ pub(crate) fn parse_trojan_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let server = clean_host(&url).ok_or_else(|| {
         GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "Trojan 链接缺少服务器地址".into())
     })?;
-    let port = url.port().unwrap_or(443);
+    let port = require_nonzero_port(url.port().unwrap_or(443), raw)?;
     let q = query_map(&url);
     let name = url
         .fragment()
@@ -372,14 +391,14 @@ pub(crate) fn parse_hysteria2_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     };
     let url = Url::parse(&normalized)
         .map_err(|e| GatewayError::InvalidProxySpec(redact_uri_prefix(raw), e.to_string()))?;
-    let password = pct_decode(url.username());
+    let password = url_combined_password(&url);
     let server = clean_host(&url).ok_or_else(|| {
         GatewayError::InvalidProxySpec(
             redact_uri_prefix(raw),
             "Hysteria2 链接缺少服务器地址".into(),
         )
     })?;
-    let port = url.port().unwrap_or(443);
+    let port = require_nonzero_port(url.port().unwrap_or(443), raw)?;
     let q = query_map(&url);
     let name = url
         .fragment()
@@ -430,7 +449,7 @@ pub(crate) fn parse_hysteria2_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
 pub(crate) fn parse_anytls_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let url = Url::parse(raw)
         .map_err(|e| GatewayError::InvalidProxySpec(redact_uri_prefix(raw), e.to_string()))?;
-    let password = pct_decode(url.username());
+    let password = url_combined_password(&url);
     if password.trim().is_empty() {
         return Err(GatewayError::InvalidProxySpec(
             redact_uri_prefix(raw),
@@ -440,7 +459,7 @@ pub(crate) fn parse_anytls_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let server = clean_host(&url).ok_or_else(|| {
         GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "AnyTLS 链接缺少服务器地址".into())
     })?;
-    let port = url.port().unwrap_or(443);
+    let port = require_nonzero_port(url.port().unwrap_or(443), raw)?;
     let q = query_map(&url);
     let name = url
         .fragment()
@@ -502,7 +521,7 @@ pub(crate) fn parse_tuic_uri(raw: &str) -> GatewayResult<ParsedProxyNode> {
     let server = clean_host(&url).ok_or_else(|| {
         GatewayError::InvalidProxySpec(redact_uri_prefix(raw), "TUIC 链接缺少服务器地址".into())
     })?;
-    let port = url.port().unwrap_or(443);
+    let port = require_nonzero_port(url.port().unwrap_or(443), raw)?;
     let q = query_map(&url);
     let name = url
         .fragment()

@@ -168,6 +168,9 @@ pub struct StaticProxyConfig {
     /// or shorthand `host:port:user:pass` / `host:port`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_spec: Option<String>,
+    /// Optional OS Keychain / Credential Manager reference when `raw_spec` is stored securely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_ref: Option<String>,
     /// Kill Switch: when `enabled == true`, refuse any direct host fallback if proxy fails.
     #[serde(default = "default_true")]
     pub kill_switch: bool,
@@ -194,6 +197,7 @@ impl Default for StaticProxyConfig {
         Self {
             enabled: false,
             raw_spec: None,
+            spec_ref: None,
             kill_switch: true,
             expected_country: None,
             last_exit_ip: None,
@@ -212,6 +216,7 @@ mod store_lock;
 pub use fingerprint::*;
 pub use mounts::*;
 pub use store::{CorruptedProfile, ProfileListReport, ProfileStore};
+pub use store_lock::is_vm_lock_held;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmProfileConfig {
@@ -312,7 +317,7 @@ impl ProfileConfig {
         let id = id.into();
         validate_profile_id(&id)?;
         let now = Utc::now();
-        let salt = now.timestamp_nanos_opt().unwrap_or(0) as u128;
+        let salt = fingerprint::random_entropy_u128();
         let fingerprint = DeviceFingerprintConfig::generate_for_profile(&id, salt);
         Ok(Self {
             id,

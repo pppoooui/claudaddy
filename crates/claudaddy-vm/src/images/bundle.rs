@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ImageDownloadProgress, ImageManifest,
-    validate_manifest_completeness, validate_safe_filename,
+    ImageDownloadProgress, ImageManifest, MAX_EXTRACTED_BYTES, validate_manifest_completeness,
+    validate_safe_filename,
 };
 use crate::backend::{VmError, VmResult};
 
@@ -47,7 +47,7 @@ where
     let manifest: ImageManifest = serde_json::from_str(&manifest_raw)
         .map_err(|e| VmError::Runtime(format!("invalid bundled manifest.json: {e}")))?;
 
-    validate_manifest_completeness(&manifest, false)?;
+    validate_manifest_completeness(&manifest, true)?;
 
     fs::create_dir_all(image_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
     let staging =
@@ -59,18 +59,18 @@ where
         validate_safe_filename(&entry.name)?;
         let staged_dst = staging.path().join(&entry.name);
 
-        let compressed_src = entry.compressed_name.as_deref().and_then(|cname| {
-            if validate_safe_filename(cname).is_err() {
-                return None;
-            }
+        let compressed_src = if let Some(cname) = entry.compressed_name.as_deref() {
+            validate_safe_filename(cname)?;
             let p = bundle_dir.join(cname);
             p.is_file().then_some(p)
-        });
+        } else {
+            None
+        };
 
         let mut hasher = Sha256::new();
         let mut out = File::create(&staged_dst).map_err(|e| VmError::Runtime(e.to_string()))?;
 
-        if let Some(zst_path) = compressed_src {
+        let reported_total = if let Some(zst_path) = compressed_src {
             let total_compressed = fs::metadata(&zst_path)
                 .map(|m| m.len())
                 .unwrap_or(entry.compressed_size_bytes);
@@ -101,6 +101,13 @@ where
                 if n == 0 {
                     break;
                 }
+                total_uncompressed = total_uncompressed.saturating_add(n as u64);
+                if total_uncompressed > MAX_EXTRACTED_BYTES {
+                    return Err(VmError::Runtime(format!(
+                        "bundled image '{}' exceeds maximum allowed decompressed size ({} bytes)",
+                        entry.name, MAX_EXTRACTED_BYTES
+                    )));
+                }
                 let slice = &buf[..n];
                 hasher.update(slice);
                 if is_all_zero(slice) {
@@ -112,7 +119,6 @@ where
                         .map_err(|e| VmError::Runtime(e.to_string()))?;
                     trailing_hole = false;
                 }
-                total_uncompressed += n as u64;
 
                 let cur = bytes_read.load(Ordering::Relaxed);
                 if cur.saturating_sub(last_reported) >= 4 * 1024 * 1024 {
@@ -134,17 +140,18 @@ where
             out.sync_all().map_err(|e| VmError::Runtime(e.to_string()))?;
             drop(out);
 
-            on_progress(ImageDownloadProgress {
-                file_name: entry.name.clone(),
-                downloaded_bytes: total_compressed,
-                total_bytes: total_compressed,
-                stage: "verified".into(),
-            });
+            total_compressed
         } else {
             let src_path = bundle_dir.join(&entry.name);
             let total_size = fs::metadata(&src_path)
                 .map(|m| m.len())
                 .unwrap_or(entry.size_bytes);
+            if total_size > MAX_EXTRACTED_BYTES {
+                return Err(VmError::Runtime(format!(
+                    "bundled image '{}' exceeds maximum allowed size ({} bytes)",
+                    entry.name, MAX_EXTRACTED_BYTES
+                )));
+            }
             let mut src = File::open(&src_path).map_err(|e| {
                 VmError::Runtime(format!("missing bundled file {}: {e}", src_path.display()))
             })?;
@@ -166,6 +173,13 @@ where
                 if n == 0 {
                     break;
                 }
+                copied = copied.saturating_add(n as u64);
+                if copied > MAX_EXTRACTED_BYTES {
+                    return Err(VmError::Runtime(format!(
+                        "bundled image '{}' exceeds maximum allowed size ({} bytes)",
+                        entry.name, MAX_EXTRACTED_BYTES
+                    )));
+                }
                 let slice = &buf[..n];
                 hasher.update(slice);
                 if is_all_zero(slice) {
@@ -177,7 +191,6 @@ where
                         .map_err(|e| VmError::Runtime(e.to_string()))?;
                     trailing_hole = false;
                 }
-                copied += n as u64;
                 if copied.saturating_sub(last_reported) >= 4 * 1024 * 1024 {
                     last_reported = copied;
                     on_progress(ImageDownloadProgress {
@@ -197,30 +210,34 @@ where
             out.sync_all().map_err(|e| VmError::Runtime(e.to_string()))?;
             drop(out);
 
-            on_progress(ImageDownloadProgress {
-                file_name: entry.name.clone(),
-                downloaded_bytes: total_size,
-                total_bytes: total_size,
-                stage: "verified".into(),
-            });
+            total_size
+        };
+
+        let actual_hex = hex::encode(hasher.finalize());
+        if !actual_hex.eq_ignore_ascii_case(entry.sha256.trim()) {
+            return Err(VmError::Runtime(format!(
+                "bundled SHA-256 mismatch for {}: expected {}, got {}",
+                entry.name, entry.sha256, actual_hex
+            )));
         }
 
-        if !entry.sha256.trim().is_empty() {
-            let actual_hex = hex::encode(hasher.finalize());
-            if !actual_hex.eq_ignore_ascii_case(entry.sha256.trim()) {
-                return Err(VmError::Runtime(format!(
-                    "bundled SHA-256 mismatch for {}: expected {}, got {}",
-                    entry.name, entry.sha256, actual_hex
-                )));
-            }
-        }
-
+        on_progress(ImageDownloadProgress {
+            file_name: entry.name.clone(),
+            downloaded_bytes: reported_total,
+            total_bytes: reported_total,
+            stage: "verified".into(),
+        });
     }
 
     let staged_manifest = staging.path().join("manifest.json");
     let manifest_json =
         serde_json::to_string_pretty(&manifest).map_err(|e| VmError::Runtime(e.to_string()))?;
-    fs::write(&staged_manifest, manifest_json).map_err(|e| VmError::Runtime(e.to_string()))?;
+    let mut mf = File::create(&staged_manifest).map_err(|e| VmError::Runtime(e.to_string()))?;
+    mf.write_all(manifest_json.as_bytes())
+        .map_err(|e| VmError::Runtime(e.to_string()))?;
+    mf.sync_all()
+        .map_err(|e| VmError::Runtime(e.to_string()))?;
+    drop(mf);
 
     super::publish::activate(image_dir, staging)
 }

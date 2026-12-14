@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { type CdpTargetTab, type ContextMenuState } from "./browserModels";
 
 interface Props {
@@ -26,6 +26,8 @@ interface Props {
 export function useBrowserInputs({ profileId, onClose, onNotify, connected, setUrlInput, tabs, zoomPct, setZoomPct, setContextMenu,
   imgRef, omniboxRef, isComposingRef, activeTabIdRef, connectedRef, viewportSizeRef, refreshTabs,
   focusViewportInput, connectBrowser, }: Props) {
+  const closingTabsRef = useRef(new Set<string>());
+
   const navigateTo = useCallback(
     async (raw: string) => {
       const trimmed = raw.trim();
@@ -52,27 +54,33 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
 
   const handleCloseTab = useCallback(
     async (targetId: string) => {
+      if (closingTabsRef.current.has(targetId)) return;
+      closingTabsRef.current.add(targetId);
       setContextMenu(null);
       const remaining = tabs.filter((t) => t.id !== targetId);
       try {
-        await invoke("vm_browser_close_tab", { profileId, targetId });
-      } catch (err) {
-        onNotify(String(err), true);
-        return;
-      }
-      if (remaining.length === 0) {
-        onClose();
-        return;
-      }
-      if (activeTabIdRef.current === targetId) {
-        const idx = tabs.findIndex((t) => t.id === targetId);
-        const fallback = remaining[Math.min(idx, remaining.length - 1)];
-        if (fallback) {
-          await connectBrowser(fallback.id);
+        try {
+          await invoke("vm_browser_close_tab", { profileId, targetId });
+        } catch (err) {
+          onNotify(String(err), true);
           return;
         }
+        if (remaining.length === 0) {
+          onClose();
+          return;
+        }
+        if (activeTabIdRef.current === targetId) {
+          const idx = tabs.findIndex((t) => t.id === targetId);
+          const fallback = remaining[Math.min(idx, remaining.length - 1)];
+          if (fallback) {
+            await connectBrowser(fallback.id);
+            return;
+          }
+        }
+        await refreshTabs();
+      } finally {
+        closingTabsRef.current.delete(targetId);
       }
-      await refreshTabs();
     },
     [tabs, profileId, onClose, onNotify, connectBrowser, refreshTabs],
   );
@@ -82,9 +90,9 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
       const clamped = Math.max(50, Math.min(200, nextPct));
       setZoomPct(clamped);
       try {
-        await invoke("vm_browser_eval", {
+        await invoke<string | null>("vm_browser_action", {
           profileId,
-          expression: `document.documentElement.style.zoom = "${clamped}%"`,
+          action: { kind: "zoom", zoom_pct: clamped },
         });
       } catch {
         // Ignore
@@ -95,15 +103,9 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
 
   const handleCopySelection = useCallback(async () => {
     try {
-      const selected = await invoke<string | null>("vm_browser_eval", {
+      const selected = await invoke<string | null>("vm_browser_action", {
         profileId,
-        expression: `(() => {
-          const el = document.activeElement;
-          if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && typeof el.selectionStart === 'number') {
-            return el.value.slice(el.selectionStart, el.selectionEnd);
-          }
-          return window.getSelection ? window.getSelection().toString() : '';
-        })()`,
+        action: { kind: "copy_selection" },
       });
       if (selected) {
         await navigator.clipboard.writeText(selected);
@@ -129,28 +131,32 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
   }, [profileId, onNotify]);
 
   const sendCtrlCombo = useCallback(
-    (key: string, code: string, vk: number, shift = false) => {
+    async (key: string, code: string, vk: number, shift = false) => {
       const modifiers = 2 | (shift ? 8 : 0); // Ctrl (+ optional Shift) for Linux Chromium
-      invoke("vm_browser_key", {
-        profileId,
-        event: {
-          kind: "rawKeyDown",
-          key,
-          code,
-          windows_virtual_key_code: vk,
-          modifiers,
-        },
-      }).catch(() => { });
-      invoke("vm_browser_key", {
-        profileId,
-        event: {
-          kind: "keyUp",
-          key,
-          code,
-          windows_virtual_key_code: vk,
-          modifiers,
-        },
-      }).catch(() => { });
+      try {
+        await invoke("vm_browser_key", {
+          profileId,
+          event: {
+            kind: "rawKeyDown",
+            key,
+            code,
+            windows_virtual_key_code: vk,
+            modifiers,
+          },
+        });
+        await invoke("vm_browser_key", {
+          profileId,
+          event: {
+            kind: "keyUp",
+            key,
+            code,
+            windows_virtual_key_code: vk,
+            modifiers,
+          },
+        });
+      } catch {
+        // Ignore
+      }
     },
     [profileId],
   );
@@ -222,7 +228,7 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [profileId, zoomPct, handleNewTab, handleCloseTab, applyZoom, onClose]);
 
-  const mapCoords = (e: React.MouseEvent): { x: number; y: number } => {
+  const mapCoords = (e: MouseEvent | React.MouseEvent): { x: number; y: number } => {
     const rect = imgRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       return { x: 0, y: 0 };
@@ -244,7 +250,7 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
 
   const sendMouse = (
     kind: string,
-    e: React.MouseEvent,
+    e: MouseEvent | React.MouseEvent,
     extra?: { delta_x?: number; delta_y?: number },
   ) => {
     if (!connected) return;
@@ -291,14 +297,9 @@ export function useBrowserInputs({ profileId, onClose, onNotify, connected, setU
     let linkUrl: string | null = null;
     let selectedText = "";
     try {
-      const raw = await invoke<string | null>("vm_browser_eval", {
+      const raw = await invoke<string | null>("vm_browser_action", {
         profileId,
-        expression: `(() => {
-          const el = document.elementFromPoint(${x}, ${y});
-          const a = el ? el.closest('a[href]') : null;
-          const sel = window.getSelection ? window.getSelection().toString() : '';
-          return JSON.stringify({ href: a ? a.href : null, sel });
-        })()`,
+        action: { kind: "inspect_point", x, y },
       });
       if (raw) {
         const parsed = JSON.parse(raw) as { href?: string | null; sel?: string };

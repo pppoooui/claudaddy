@@ -14,10 +14,22 @@ pub(crate) fn peek_tcp_syn(raw: &[u8]) -> Option<(Ipv4Addr, u16)> {
         return None;
     }
     let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+    if ip.more_frags() || ip.frag_offset() != 0 {
+        return None;
+    }
+    if !ip.verify_checksum() {
+        return None;
+    }
     if ip.next_header() != IpProtocol::Tcp {
         return None;
     }
     let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
+    if !tcp.verify_checksum(
+        &IpAddress::Ipv4(ip.src_addr()),
+        &IpAddress::Ipv4(ip.dst_addr()),
+    ) {
+        return None;
+    }
     if tcp.syn() && !tcp.ack() {
         let b = ip.dst_addr().octets();
         return Some((Ipv4Addr::new(b[0], b[1], b[2], b[3]), tcp.dst_port()));

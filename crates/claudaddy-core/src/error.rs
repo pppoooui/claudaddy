@@ -13,6 +13,9 @@ pub enum CoreError {
     #[error("profile '{0}' not found")]
     ProfileNotFound(String),
 
+    #[error("profile '{0}' VM is currently running; stop it before deleting")]
+    VmRunning(String),
+
     #[error("proxy port {0} is already assigned to profile '{1}'")]
     PortConflict(u16, String),
 

@@ -13,6 +13,7 @@ type Props = Pick<WorkspaceState,
   | "selectedDir" | "setViewMode" | "activeSessionId" | "setActiveSessionId"
   | "activeSessionTitle" | "setActiveSessionTitle" | "setChatItems" | "setChatTodos"
   | "setStreamingText" | "setStreamingThinking" | "setChatStreaming" | "setStreamingLabel"
+  | "streamingTextRef"
   | "chatModel" | "chatPermMode" | "setBridgeTestOutput" | "notify"
 > & {
   activeProfile: ProfileView | null;
@@ -20,7 +21,7 @@ type Props = Pick<WorkspaceState,
 
 export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, currentProfile, selectedDir, setViewMode, activeSessionId, setActiveSessionId, activeSessionTitle, setActiveSessionTitle,
   setChatItems, setChatTodos, setStreamingText, setStreamingThinking, setChatStreaming, setStreamingLabel,
-  chatModel, chatPermMode, setBridgeTestOutput, notify, activeProfile, }: Props) {
+  streamingTextRef, chatModel, chatPermMode, setBridgeTestOutput, notify, activeProfile, }: Props) {
   const selection = useRef(0);
   const streamActive = useRef(chatStreaming);
   streamActive.current = chatStreaming;
@@ -34,6 +35,7 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
     setActiveSessionTitle("");
     setChatItems([]);
     setChatTodos([]);
+    streamingTextRef.current = "";
     setStreamingText("");
     setStreamingThinking("");
   };
@@ -86,14 +88,15 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
     }
   };
 
-  const handleSendPrompt = async (prompt: string, original?: string) => {
-    if (!activeProfile) return;
-    if (chatRequest.current) return;
+  const handleSendPrompt = async (prompt: string, original?: string): Promise<boolean> => {
+    if (!activeProfile) return false;
+    if (chatRequest.current) return false;
+    const targetProfileId = activeProfile.id;
     const mount = activeProfile.project_mounts.find(m => m.host_path === selectedDir);
     const resumed = resumeDir.current;
-    const guestCwd = activeSessionId && resumed?.session === activeSessionId && resumed.profile === activeProfile.id
+    const guestCwd = activeSessionId && resumed?.session === activeSessionId && resumed.profile === targetProfileId
       ? resumed.cwd : mount?.guest_path;
-    if (selectedDir && !mount) { notify("所选目录已取消授权", true); return; }
+    if (selectedDir && !mount) { notify("所选目录已取消授权", true); return false; }
     ++selection.current;
     const requestId = crypto.randomUUID();
     chatRequest.current = requestId;
@@ -112,13 +115,14 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
       },
     ]);
     setChatStreaming(true);
+    streamingTextRef.current = "";
     setStreamingText("");
     setStreamingThinking("");
     setStreamingLabel("正在思考与处理…");
 
     try {
       await invoke("vm_agent_chat_send", {
-        profileId: activeProfile.id,
+        profileId: targetProfileId,
         requestId,
         prompt,
         isolatedCode: original !== undefined,
@@ -127,9 +131,13 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
         model: chatModel,
         permissionMode: chatPermMode,
       });
+      return true;
     } catch (err) {
-      if (chatRequest.current !== requestId) return;
+      if (currentProfile.current !== targetProfileId || chatRequest.current !== requestId) return false;
       chatRequest.current = null;
+      streamingTextRef.current = "";
+      setStreamingText("");
+      setStreamingThinking("");
       setChatStreaming(false);
       setStreamingLabel("");
       const msg = String(err);
@@ -143,42 +151,54 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
         },
       ]);
       notify(`发送失败: ${msg}`, true);
+      return false;
     }
   };
 
   const handleAbortChat = async () => {
     if (!activeProfile) return;
+    const targetProfileId = activeProfile.id;
+    chatRequest.current = null;
+    streamingTextRef.current = "";
+    setStreamingText("");
+    setStreamingThinking("");
+    setChatStreaming(false);
+    setStreamingLabel("");
     try {
-      await invoke("vm_agent_chat_abort", { profileId: activeProfile.id });
+      await invoke("vm_agent_chat_abort", { profileId: targetProfileId });
     } catch {
       // Ignore
     }
-    setChatStreaming(false);
-    setStreamingLabel("");
   };
 
   const handleTestAppleBridge = async () => {
     if (!activeProfile) return;
+    const targetProfileId = activeProfile.id;
     try {
       const out = await invoke<BridgeExecOutput>("test_apple_bridge", {
-        profileId: activeProfile.id,
+        profileId: targetProfileId,
       });
+      if (currentProfile.current !== targetProfileId) return;
       setBridgeTestOutput(out);
       notify("Apple 白名单桥接验证成功");
     } catch (err) {
+      if (currentProfile.current !== targetProfileId) return;
       notify(`Apple 桥接测试失败: ${String(err)}`, true);
     }
   };
 
   const handleOpenSystemTerminal = async () => {
     if (!activeProfile) return;
+    const targetProfileId = activeProfile.id;
     try {
       await invoke("open_in_system_terminal", {
-        profileId: activeProfile.id,
+        profileId: targetProfileId,
         cwd: selectedDir,
       });
+      if (currentProfile.current !== targetProfileId) return;
       notify("已在 macOS 系统终端打开并注入代理地址");
     } catch (err) {
+      if (currentProfile.current !== targetProfileId) return;
       notify(`打开系统终端失败: ${String(err)}`, true);
     }
   };

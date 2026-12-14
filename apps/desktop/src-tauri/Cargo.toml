@@ -2,7 +2,7 @@
 
 [package]
 name = "claudaddy-desktop"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2024"
 license = "MIT"
 
@@ -30,7 +30,7 @@ claudaddy-vm = { path = "../../../crates/claudaddy-vm" }
 futures-util = "0.3"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 portable-pty = "0.9"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks", "gzip", "brotli", "deflate", "zstd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }

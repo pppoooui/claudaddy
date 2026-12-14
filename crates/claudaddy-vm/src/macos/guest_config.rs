@@ -75,10 +75,9 @@ pub(crate) fn write_guest_config_bundle(
 
     let env_sh = format!(
         concat!(
-            "export PATH='/opt/claudaddy-claude/bin:/usr/local/bin:/usr/bin:/bin'\n",
+            "export PATH='/usr/local/bin:/usr/bin:/bin'\n",
             "export ANTHROPIC_BASE_URL={}\n",
             "export CLAUDADDY_CDP_URL='http://127.0.0.1:9222'\n",
-            "export CLAUDADDY_AGENT_TOKEN={}\n",
             "export TZ={}\n",
             "export LANG={}\n",
             "export LC_ALL={}\n",
@@ -93,7 +92,6 @@ pub(crate) fn write_guest_config_bundle(
             "export CLAUDADDY_DPR={}\n",
         ),
         sh_quote(&format!("http://10.200.0.1:{}", profile.proxy_port)),
-        sh_quote(agent_token),
         sh_quote(tz),
         sh_quote(lang),
         sh_quote(lang),
@@ -108,10 +106,13 @@ pub(crate) fn write_guest_config_bundle(
         fp.device_scale_factor,
     );
 
-    fs::create_dir_all(guest_cfg_dir.join("agent"))
-        .map_err(|e| VmError::Runtime(e.to_string()))?;
-    fs::write(guest_cfg_dir.join("env.sh"), env_sh)
-        .map_err(|e| VmError::Runtime(e.to_string()))?;
+    ensure_dir_0700(guest_cfg_dir)?;
+    ensure_dir_0700(&guest_cfg_dir.join("agent"))?;
+    write_private_file(&guest_cfg_dir.join("env.sh"), env_sh.as_bytes())?;
+    write_private_file(
+        &guest_cfg_dir.join("agent.token"),
+        agent_token.trim().as_bytes(),
+    )?;
     fs::write(
         guest_cfg_dir.join("claudaddy-agent-daemon.js"),
         AGENT_DAEMON_JS,
@@ -140,22 +141,60 @@ pub(crate) fn write_guest_config_bundle(
         let _ = fs::set_permissions(&proxy_dst, fs::Permissions::from_mode(0o755));
     }
 
-    fs::write(
-        guest_cfg_dir.join("fingerprint.json"),
-        serde_json::to_string_pretty(fp).unwrap_or_default(),
-    )
-    .map_err(|e| VmError::Runtime(e.to_string()))?;
+    write_private_file(
+        &guest_cfg_dir.join("fingerprint.json"),
+        serde_json::to_string_pretty(fp)
+            .unwrap_or_default()
+            .as_bytes(),
+    )?;
 
     let mcp_json = build_guest_mcp_config(
         "http://127.0.0.1:9222",
         profile.vm.apple_bridge_enabled,
     );
-    fs::write(
-        guest_cfg_dir.join("mcp.json"),
-        serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
-    )
-    .map_err(|e| VmError::Runtime(e.to_string()))?;
+    write_private_file(
+        &guest_cfg_dir.join("mcp.json"),
+        serde_json::to_string_pretty(&mcp_json)
+            .unwrap_or_default()
+            .as_bytes(),
+    )?;
 
+    Ok(())
+}
+
+fn ensure_dir_0700(dir: &Path) -> VmResult<()> {
+    fs::create_dir_all(dir).map_err(|e| VmError::Runtime(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| VmError::Runtime(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, contents: &[u8]) -> VmResult<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| VmError::Runtime(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| VmError::Runtime(e.to_string()))?;
+    }
+    file.write_all(contents)
+        .map_err(|e| VmError::Runtime(e.to_string()))?;
+    file.sync_all()
+        .map_err(|e| VmError::Runtime(e.to_string()))?;
     Ok(())
 }
 

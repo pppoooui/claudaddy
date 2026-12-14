@@ -86,6 +86,22 @@ impl FakeDnsTable {
         let question_slice = &query[12..next_pos + 4];
 
         let rd = flags_in & 0x0100;
+
+        // Validate hostname strictly against RFC 1035/1123 and private/local/IP blocklists.
+        // Return NXDOMAIN (RCODE=3) with 0 answers so guests fail fast without allocating a FakeIP.
+        if !crate::tunnel::validate_public_hostname(&domain) {
+            let flags_nxdomain: u16 = 0x8080 | rd | 0x0003;
+            let mut resp = Vec::with_capacity(question_slice.len() + 12);
+            resp.extend_from_slice(tx_id);
+            resp.extend_from_slice(&flags_nxdomain.to_be_bytes());
+            resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+            resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+            resp.extend_from_slice(question_slice);
+            return Some(resp);
+        }
+
         // QR=1 (response), RA=1 (recursion available), RCODE=0 (NOERROR)
         let flags_out: u16 = 0x8080 | rd;
 
@@ -123,6 +139,7 @@ impl FakeDnsTable {
 
 fn parse_dns_qname(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
     let mut labels = Vec::new();
+    let mut total_len = 0usize;
     let mut hops = 0usize;
     while offset < packet.len() && hops < 128 {
         hops += 1;
@@ -130,12 +147,16 @@ fn parse_dns_qname(packet: &[u8], mut offset: usize) -> Option<(String, usize)> 
         if len == 0 {
             return Some((labels.join("."), offset + 1));
         }
-        // Compression pointer is not expected in question section, reject malformed.
-        if (len & 0xC0) != 0 {
+        // Compression pointer is not expected in question section, and label length must be 1..=63.
+        if (len & 0xC0) != 0 || len > 63 {
             return None;
         }
         offset += 1;
         if offset + len > packet.len() {
+            return None;
+        }
+        total_len += if labels.is_empty() { len } else { len + 1 };
+        if total_len > 253 {
             return None;
         }
         let label = std::str::from_utf8(&packet[offset..offset + len]).ok()?;
@@ -183,5 +204,45 @@ pub(crate) mod tests {
         let q6 = build_test_dns_query("api.anthropic.com", 28);
         let r6 = dns.handle_dns_query(&q6).unwrap();
         assert_eq!(u16::from_be_bytes([r6[6], r6[7]]), 0);
+    }
+
+    #[test]
+    fn fake_dns_rejects_private_loopback_ip_literals_and_crlf_qnames() {
+        let mut dns = FakeDnsTable::new();
+        for bad in [
+            "127.0.0.1",
+            "localhost",
+            "sub.localhost",
+            "printer.local",
+            "host.internal",
+            "router.home.arpa",
+            "[::1]",
+            "192.168.1.1",
+            "198.18.9.9",
+            "evil.com\r\nX-Injected: 1",
+            "evil.com:443",
+            "bad host.com",
+        ] {
+            let q = build_test_dns_query(bad, 1);
+            let resp = dns.handle_dns_query(&q).unwrap();
+            let flags = u16::from_be_bytes([resp[2], resp[3]]);
+            let rcode = flags & 0x000F;
+            let ancount = u16::from_be_bytes([resp[6], resp[7]]);
+            assert_eq!(rcode, 3, "expected NXDOMAIN for '{bad}'");
+            assert_eq!(ancount, 0, "expected 0 answers for '{bad}'");
+        }
+        assert!(dns.ip_to_domain.is_empty());
+
+        // Overlong QNAME (>253 bytes) returns None
+        let overlong = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(63)
+        );
+        assert!(overlong.len() > 253);
+        let q_long = build_test_dns_query(&overlong, 1);
+        assert!(dns.handle_dns_query(&q_long).is_none());
     }
 }

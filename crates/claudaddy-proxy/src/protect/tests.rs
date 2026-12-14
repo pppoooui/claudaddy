@@ -120,3 +120,56 @@ fn multilang_upstream_and_downstream_script_detection() {
     assert!(kr.needs_english_to_target("zh-CN"));
     assert!(!cn.needs_english_to_target("zh-CN"));
 }
+
+#[test]
+fn literal_cd_placeholder_does_not_collide_with_internal_placeholders() {
+    let input = "请保留字面量 [[CD_0]] 和 【【CD_1】】 以及文件 `src/main.rs`";
+    let masked = MaskedText::mask(input);
+    assert_eq!(masked.spans, vec!["`src/main.rs`"]);
+    assert!(
+        !masked.masked.contains("[[CD_0]]") || masked.masked.contains("[[CD1_0]]"),
+        "must pick collision-free placeholder prefix, got: {}",
+        masked.masked
+    );
+    assert!(masked.masked.contains("[[CD1_0]]"));
+    let simulated = masked.masked.replace("请保留字面量", "Please keep literal");
+    let restored = masked.restore(&simulated).unwrap();
+    assert!(restored.contains("[[CD_0]]"));
+    assert!(restored.contains("【【CD_1】】"));
+    assert!(restored.contains("`src/main.rs`"));
+}
+
+#[test]
+fn fifty_thousand_consecutive_backticks_scan_in_linear_time() {
+    let ticks = "`".repeat(50_000);
+    let inline_input = format!("hello {ticks}");
+    let start = std::time::Instant::now();
+    let masked = MaskedText::mask(&inline_input);
+    let masked_prose = MaskedText::mask_prose(&ticks);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(200),
+        "backtick scanning took too long (non-linear): {elapsed:?}"
+    );
+    assert_eq!(masked.masked, inline_input);
+    assert!(masked.spans.is_empty());
+    assert_eq!(masked_prose.masked.len(), 50_000);
+    assert!(masked_prose.spans.is_empty());
+}
+
+#[test]
+fn masks_list_indented_code_fences_with_four_or_more_spaces() {
+    let input = concat!(
+        "- 第一步：运行代码\n",
+        "    ```rust\n",
+        "    // 中文代码注释不应被翻译\n",
+        "    fn indented() {}\n",
+        "    ```\n",
+        "- 第二步：完成\n"
+    );
+    let masked = MaskedText::mask(input);
+    assert!(!masked.masked.contains("fn indented()"));
+    assert!(masked.spans.iter().any(|s| s.contains("fn indented()")));
+    let restored = masked.restore(&masked.masked).unwrap();
+    assert_eq!(restored, input);
+}

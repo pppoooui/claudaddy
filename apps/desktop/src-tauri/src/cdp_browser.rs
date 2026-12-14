@@ -1,7 +1,7 @@
-mod protocol;
+pub(crate) mod protocol;
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -81,6 +81,21 @@ struct ActiveCdpSession {
 #[derive(Clone, Default)]
 pub struct CdpBrowserManager {
     sessions: Arc<Mutex<HashMap<String, ActiveCdpSession>>>,
+    connect_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+}
+
+pub fn validate_cdp_target_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err("无效的浏览器标签页 ID".into());
+    }
+    Ok(trimmed)
 }
 
 /// Chrome extension pages, internal chrome:// pages and error pages cannot be
@@ -98,6 +113,21 @@ fn is_user_visible_tab_url(url: &str) -> bool {
 impl CdpBrowserManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    async fn lock_profile(&self, profile_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.connect_locks.lock().await;
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = locks.get(profile_id).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(Mutex::new(()));
+                locks.insert(profile_id.to_owned(), Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        lock.lock_owned().await
     }
 
     pub async fn list_tabs(cdp_port: u16) -> Result<Vec<CdpTargetTab>, String> {
@@ -148,12 +178,13 @@ impl CdpBrowserManager {
     }
 
     pub async fn close_tab(cdp_port: u16, target_id: &str) -> Result<(), String> {
+        let valid_id = validate_cdp_target_id(target_id)?;
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|e| e.to_string())?;
-        let endpoint = format!("http://127.0.0.1:{cdp_port}/json/close/{target_id}");
+        let endpoint = format!("http://127.0.0.1:{cdp_port}/json/close/{valid_id}");
         let resp = client
             .get(&endpoint)
             .send()
@@ -183,7 +214,11 @@ impl CdpBrowserManager {
         initial_url: Option<String>,
         viewport_override: Option<(u32, u32, f64)>,
     ) -> Result<CdpTargetTab, String> {
-        self.disconnect(&profile_id).await;
+        let _conn_guard = self.lock_profile(&profile_id).await;
+        if let Some(ref tid) = target_id {
+            validate_cdp_target_id(tid)?;
+        }
+        self.disconnect_unlocked(&profile_id).await;
 
         let mut tabs = Self::list_tabs(cdp_port).await?;
         let chosen = if let Some(tid) = target_id {
@@ -215,7 +250,7 @@ impl CdpBrowserManager {
                 .as_deref()
                 .ok_or_else(|| "Chromium target missing webSocketDebuggerUrl".to_string())?,
             cdp_port,
-        );
+        )?;
 
         let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
             .await
@@ -223,6 +258,7 @@ impl CdpBrowserManager {
 
         let (ws_sink, ws_source) = ws_stream.split();
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>(256);
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel::<String>();
         let next_id = Arc::new(AtomicU64::new(20));
         let pending_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -312,7 +348,8 @@ impl CdpBrowserManager {
                 app,
                 profile_id: profile_id.clone(),
                 current_tab_id: tab.id.clone(),
-                cmd_tx: cmd_tx.clone(),
+                ack_tx,
+                ack_rx,
                 cmd_rx,
                 next_id: Arc::clone(&next_id),
                 pending_calls: Arc::clone(&pending_calls),
@@ -322,7 +359,7 @@ impl CdpBrowserManager {
         );
 
         let mut guard = self.sessions.lock().await;
-        guard.insert(
+        if let Some(replaced) = guard.insert(
             profile_id,
             ActiveCdpSession {
                 cmd_tx,
@@ -334,7 +371,9 @@ impl CdpBrowserManager {
                 screen_h,
                 task,
             },
-        );
+        ) {
+            replaced.task.abort();
+        }
         Ok(tab)
     }
 
@@ -539,11 +578,16 @@ impl CdpBrowserManager {
             .await
     }
 
-    pub async fn disconnect(&self, profile_id: &str) {
+    async fn disconnect_unlocked(&self, profile_id: &str) {
         let mut guard = self.sessions.lock().await;
         if let Some(sess) = guard.remove(profile_id) {
             sess.task.abort();
         }
+    }
+
+    pub async fn disconnect(&self, profile_id: &str) {
+        let _conn_guard = self.lock_profile(profile_id).await;
+        self.disconnect_unlocked(profile_id).await;
     }
 
     pub async fn disconnect_all(&self) {
@@ -593,5 +637,21 @@ mod tests {
         let dead_port = dead_listener.local_addr().unwrap().port();
         drop(dead_listener);
         assert!(CdpBrowserManager::close_tab(dead_port, "t1").await.is_err());
+
+        // Path traversal in target_id must be rejected before connecting
+        assert!(CdpBrowserManager::close_tab(dead_port, "../version").await.is_err());
+        assert!(CdpBrowserManager::close_tab(dead_port, "a/b").await.is_err());
+    }
+
+    #[test]
+    fn rewrite_ws_url_rejects_non_devtools_ssrf_urls() {
+        assert_eq!(
+            rewrite_ws_url_to_host_port("ws://10.200.0.2:9222/devtools/page/ABC_123", 19222).unwrap(),
+            "ws://127.0.0.1:19222/devtools/page/ABC_123"
+        );
+        assert!(rewrite_ws_url_to_host_port("ws://127.0.0.1:8080/admin", 19222).is_err());
+        assert!(rewrite_ws_url_to_host_port("wss://evil.example/socket", 19222).is_err());
+        assert!(rewrite_ws_url_to_host_port("http://127.0.0.1:9222/devtools/page/1", 19222).is_err());
+        assert!(rewrite_ws_url_to_host_port("ws://10.200.0.2:9222/devtools/../secret", 19222).is_err());
     }
 }

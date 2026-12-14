@@ -2,6 +2,21 @@
 
 All notable changes to **Claudaddy** will be documented in this file.
 
+## [v1.1.8] - 2026-12-14
+
+### 安全与隔离
+- 收紧虚拟机出站连接与 Kill Switch 策略，为代理控制接口、账户凭据和诊断日志补充保护。
+- 加强共享目录、附件和 Apple Host Bridge 的路径与权限校验。配置写入与 VM 启停增加并发保护。
+- Guest 端更新 Agent 鉴权和服务管理，并默认以独立低权限用户启动 Chromium。
+
+### 稳定性
+- 改善代理切换失败后的状态恢复，限制代理停机等待，修复翻译流、会话切换、测速结果和浏览器连接的状态问题。
+- 更新签名清单校验、下载大小限制和安装回滚流程。改善镜像校验、Guest 工具安装和诊断导出。
+
+### 升级
+- macOS 14 及以上、Apple Silicon。v1.1.7 用户请退出 Claudaddy，下载 GitHub Releases 上的 v1.1.8 DMG，将 Claudaddy 拖入「应用程序」替换旧版。覆盖安装 App 会保留已有工作区。
+- 已有虚拟机若要启用新的 Guest 服务，请先确认备份，再在 VM 的 root shell 中通过设置里的「安装 Claude、Chromium 与 MCP」刷新工具并重启 VM。想让以后新建的 VM 使用随包更新的 Debian 镜像，可在设置中点「离线释放 / 修复」。这一步会更新底座，不会刷新已有 VM 的虚拟磁盘。
+
 ## [v1.1.7] - 2026-12-07
 
 ### Highlights

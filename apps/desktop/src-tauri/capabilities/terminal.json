@@ -1,6 +1,11 @@
 {
   "identifier": "terminal",
-  "description": "Local detached terminal events",
+  "description": "Local detached terminal events and minimal window controls",
   "windows": ["terminal-*"],
-  "permissions": ["core:event:default"]
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close"
+  ]
 }

@@ -19,14 +19,16 @@ type Props = Pick<WorkspaceState,
   "settingsTab" | "proxyEnabled" | "setProxyEnabled" | "proxySpecInput"
   | "setProxySpecInput" | "killSwitch" | "setKillSwitch" | "directNetStep"
   | "setDirectNetStep" | "probeResult" | "probing" | "showSubImporter"
-  | "setShowSubImporter" | "subInput" | "setSubInput" | "subFetchProxy" | "setSubFetchProxy" | "subNodes"
+  | "setShowSubImporter" | "subInput" | "setSubInput" | "subFetchProxy" | "setSubFetchProxy"
+  | "subHasSavedFetchProxy" | "subFetchProxyPreview" | "subNodes"
   | "subHasSavedUrl" | "subUrlPreview" | "subUpdatedAtMs"
   | "setSubNodes" | "subSearch" | "setSubSearch" | "subLoading"
-  | "applyingNodeUri" | "pendingUtc8" | "setPendingUtc8" | "tzStep"
+  | "applyingNodeId" | "pendingUtc8" | "setPendingUtc8" | "tzStep"
   | "setTzStep" | "syncUpstreamOnRegion" | "setSyncUpstreamOnRegion"
 > & {
   activeProfile: ProfileView;
   handleParseSubscription: (useSavedUrl?: boolean) => Promise<void>;
+  handleClearSubscriptionFetchProxy: () => Promise<void>;
   handleClearSubscription: () => Promise<void>;
   handleApplySubscriptionNode: (node: SubscriptionNodeItem) => Promise<void>;
   handleSaveProxy: () => Promise<void>;
@@ -39,9 +41,10 @@ type Props = Pick<WorkspaceState,
 
 export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, proxySpecInput, setProxySpecInput, killSwitch,
   setKillSwitch, directNetStep, setDirectNetStep, probeResult, probing, showSubImporter, setShowSubImporter,
-  subInput, setSubInput, subFetchProxy, setSubFetchProxy, subNodes, subHasSavedUrl, subUrlPreview, subUpdatedAtMs, subSearch, setSubSearch, subLoading, applyingNodeUri,
+  subInput, setSubInput, subFetchProxy, setSubFetchProxy, subHasSavedFetchProxy, subFetchProxyPreview,
+  subNodes, subHasSavedUrl, subUrlPreview, subUpdatedAtMs, subSearch, setSubSearch, subLoading, applyingNodeId,
   pendingUtc8, setPendingUtc8, tzStep, setTzStep, syncUpstreamOnRegion, setSyncUpstreamOnRegion,
-  activeProfile, handleParseSubscription, handleClearSubscription, handleApplySubscriptionNode, handleSaveProxy, handleConfirmDirectNetwork,
+  activeProfile, handleParseSubscription, handleClearSubscriptionFetchProxy, handleClearSubscription, handleApplySubscriptionNode, handleSaveProxy, handleConfirmDirectNetwork,
   handleProbeProxy, handleApplyProbeRegion, handleConfirmUtc8Step, filteredSubNodes, }: Props) {
   return (<>
     {/* TAB 2: Network & Exit IP (Static Residential / Server IP / 2-Step Confirmed Host Direct) */}
@@ -221,17 +224,26 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                     拉取代理（可选）：
                   </span>
                   <input
+                    type="password"
                     value={subFetchProxy}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSubFetchProxy(val);
-                      try {
-                        localStorage.setItem("claudaddy.sub_fetch_proxy", val);
-                      } catch {}
-                    }}
-                    placeholder="留空自动探测系统代理 / Clash 配置 / 7897·7890·10808·10809 等，或填 http://127.0.0.1:10809"
+                    onChange={(e) => setSubFetchProxy(e.target.value)}
+                    placeholder={
+                      subHasSavedFetchProxy
+                        ? `已存钥匙串${subFetchProxyPreview ? ` (${subFetchProxyPreview})` : ""}，留空沿用或输入新代理覆盖`
+                        : "留空自动探测系统代理 / Clash 配置 / 7897·7890·10808·10809 等，或填 http://127.0.0.1:10809"
+                    }
                     className="flex-1 rounded-lg bg-[#FAF9F6] border border-[#DFDDD6] px-2.5 py-1 text-[11.5px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
                   />
+                  {subHasSavedFetchProxy && (
+                    <button
+                      type="button"
+                      onClick={() => void handleClearSubscriptionFetchProxy()}
+                      title={subFetchProxyPreview ? `清除已保存的拉取代理 (${subFetchProxyPreview})` : "清除钥匙串中保存的拉取代理"}
+                      className="rounded-lg border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#6B6862] px-2 py-1 text-[11px] cursor-pointer shrink-0"
+                    >
+                      清除已存
+                    </button>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -319,14 +331,14 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                       ) : (
                         filteredSubNodes.map((node, idx) => {
                           const busy =
-                            applyingNodeUri === node.raw_uri;
+                            applyingNodeId === node.node_id;
                           const isCurrent =
                             activeProfile.static_proxy_enabled &&
                             Boolean(activeProfile.static_proxy_preview) &&
                             activeProfile.static_proxy_preview === node.redacted_preview;
                           return (
                             <div
-                              key={`${node.raw_uri}-${idx}`}
+                              key={`${node.node_id}-${idx}`}
                               className={`flex items-center justify-between gap-2.5 px-3 py-2 transition ${isCurrent ? "bg-[#FFF8F5]" : "hover:bg-white"}`}
                             >
                               <div className="min-w-0 flex-1">
@@ -353,7 +365,7 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                               </div>
                               <button
                                 type="button"
-                                disabled={Boolean(applyingNodeUri)}
+                                disabled={Boolean(applyingNodeId)}
                                 onClick={() =>
                                   handleApplySubscriptionNode(node)
                                 }
@@ -512,23 +524,6 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
           {(probeResult?.timezone ||
             activeProfile.last_timezone) && (
               <div className="pt-3 border-t border-[#F0EFEA] space-y-2.5">
-                <div className="flex items-center gap-2">
-                  <span className="text-[11px] text-[#6B6862] shrink-0">
-                    拉取代理（可选）：
-                  </span>
-                  <input
-                    value={subFetchProxy}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSubFetchProxy(val);
-                      try {
-                        localStorage.setItem("claudaddy.sub_fetch_proxy", val);
-                      } catch {}
-                    }}
-                    placeholder="留空自动探测系统代理 / Clash 配置 / 7897·7890·10808·10809 等，或填 http://127.0.0.1:10809"
-                    className="flex-1 rounded-lg bg-[#FAF9F6] border border-[#DFDDD6] px-2.5 py-1 text-[11.5px] font-mono text-[#1F1E1D] focus:outline-none focus:border-[#D97757]"
-                  />
-                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-1.5 text-[12px] text-[#57544F] cursor-pointer">
                     <input

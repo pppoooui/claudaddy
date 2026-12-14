@@ -18,7 +18,13 @@ async fn code_translate(
     if !desktop_route_allowed(state, &raw) {
         return Err("请启用独立代理和断线阻断".into());
     }
-    let profile = state.resolve_runtime_profile(raw).await?;
+    let mut profile = state.hydrate_profile_secrets(raw);
+    let vm_dir = state.store.paths().profile_vm_dir(&profile.id);
+    let (eff_proxy, _ephemeral_sb) = state
+        .singbox
+        .resolve_ephemeral_proxy(&profile.id, &vm_dir, &profile.static_proxy)
+        .await?;
+    profile.static_proxy = eff_proxy;
     let cfg = profile.translation;
     let masked = MaskedText::mask(text);
     if !reply && !masked.needs_user_to_upstream(&cfg.upstream_lang) {

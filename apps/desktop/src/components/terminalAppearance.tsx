@@ -18,8 +18,8 @@ export interface TerminalPaneProps {
   staticProxyEnabled: boolean;
   killSwitch: boolean;
   launchNonce: number;
-  onStartVm: () => Promise<void>;
-  onOneClickSetupAndStart: () => Promise<void>;
+  onStartVm: () => Promise<boolean>;
+  onOneClickSetupAndStart: () => Promise<boolean>;
   onConfirmDirectNetwork: () => Promise<void>;
   onSelectDir: (dir: string) => void;
   onPickDir: () => Promise<void>;

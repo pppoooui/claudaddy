@@ -29,7 +29,7 @@ type Props = Pick<WorkspaceState,
   handleSelectProfile: (pid: string) => Promise<void>;
   openCreateModal: () => void;
   handleDeleteProfile: (pid: string) => Promise<void>;
-  handleStartVmFor: (pid: string, silent?: boolean) => Promise<void>;
+  handleStartVmFor: (pid: string, silent?: boolean) => Promise<boolean>;
   handleStopVmFor: (pid: string) => Promise<void>;
   handleVmTranslationMode: (pid: string, mode: TranslationMode) => Promise<void>;
   handleVmOpenTerminal: (pid: string) => Promise<void>;
@@ -207,7 +207,8 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
                         setShowSettingsModal(true);
                         return;
                       }
-                      await handleStartVmFor(p.id);
+                      const started = await handleStartVmFor(p.id);
+                      if (!started) return;
                       void openWorkspaceWindow({
                         profileId: p.id,
                         profileName: displayVmName(p.name),
@@ -317,11 +318,8 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
                     e.stopPropagation();
                     if (!isSelected) await handleSelectProfile(p.id);
                     if (!pRunning) {
-                      try {
-                        await handleStartVmFor(p.id);
-                      } catch {
-                        return;
-                      }
+                      const started = await handleStartVmFor(p.id);
+                      if (!started) return;
                     }
                     setOauthModalMode(false);
                     setOauthUrl("https://ip.net.coffee/claude/");

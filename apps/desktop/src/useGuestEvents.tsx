@@ -113,7 +113,9 @@ export function useGuestEvents({ chatRequest, activeId, setAgentStatus, setActiv
         if (inner.type === "content_block_delta") {
           const delta = inner.delta as Record<string, unknown> | undefined;
           if (delta?.type === "text_delta" && typeof delta.text === "string") {
-            setStreamingText((prev) => prev + delta.text);
+            const nextText = streamingTextRef.current + delta.text;
+            streamingTextRef.current = nextText;
+            setStreamingText(nextText);
           } else if (
             delta?.type === "thinking_delta" &&
             typeof delta.thinking === "string"
@@ -133,6 +135,7 @@ export function useGuestEvents({ chatRequest, activeId, setAgentStatus, setActiv
         const msg = d.message as { content?: Array<Record<string, unknown>> } | undefined;
         const blocks = Array.isArray(msg?.content) ? msg.content : [];
         if (blocks.length > 0) {
+          streamingTextRef.current = "";
           setStreamingText("");
           setStreamingThinking("");
           const newItems: ChatDisplayItem[] = [];
@@ -257,6 +260,7 @@ export function useGuestEvents({ chatRequest, activeId, setAgentStatus, setActiv
         }
         chatReportedError = false;
         const leftover = streamingTextRef.current.trim();
+        streamingTextRef.current = "";
         if (leftover) {
           setChatItems((prev) => [
             ...prev,

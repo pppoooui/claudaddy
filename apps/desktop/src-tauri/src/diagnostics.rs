@@ -1,7 +1,7 @@
 use std::backtrace::Backtrace;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -19,10 +19,22 @@ fn secret_patterns() -> &'static [(Regex, &'static str)] {
         vec![
             (Regex::new(r"(?i)sk-[A-Za-z0-9_-]{12,}").unwrap(), "sk-[REDACTED]"),
             (Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(), "Bearer [REDACTED]"),
+            (Regex::new(r"(?i)(Authorization\s*:\s*Basic\s+)[A-Za-z0-9+/=]{4,}").unwrap(), "${1}[REDACTED]"),
+            (Regex::new(r"(?i)\bBasic\s+[A-Za-z0-9+/=]{8,}").unwrap(), "Basic [REDACTED]"),
+            (Regex::new(r#"(?i)(x-api-key\s*[:=]\s*)[^\s\r\n,;'"]+"#).unwrap(), "${1}[REDACTED]"),
+            (Regex::new(r"(?i)(Cookie\s*:\s*)[^\r\n]+").unwrap(), "${1}[REDACTED]"),
             (Regex::new(r"(?i)([?&](?:token|key|api_key|apikey|password|pass|auth)=)[^&\s]+").unwrap(), "${1}[REDACTED]"),
+            // user:pass@ in any URI scheme (http, https, socks5, socks5h, vless, trojan, hy2, etc.)
             (Regex::new(r"(?i)([a-z0-9+.-]+://)([^/\s:@]+):([^/\s@]+)@").unwrap(), "${1}[USER]:[REDACTED]@"),
-            (Regex::new(r"(?i)singbox://[A-Za-z0-9+/_=-]{16,}").unwrap(), "singbox://[REDACTED]"),
-            (Regex::new(r#"(?i)("(?:password|api_key|access_token|refresh_token|authorization|secret)"\s*:\s*")[^"]+""#).unwrap(), r#"${1}[REDACTED]""#),
+            // Single-credential proxy URIs (vless://<uuid>@, trojan://<pw>@, hysteria2://<pw>@, ss://<b64>@, etc.)
+            (Regex::new(r"(?i)((?:vless|trojan|hysteria2|hy2|anytls|tuic|ss|socks5|socks5h|http|https)://)([^/\s@#]+)@").unwrap(), "${1}[REDACTED]@"),
+            // Base64-body proxy URIs without '@' (vmess://, ss://, singbox://)
+            (Regex::new(r"(?i)(vmess://)[A-Za-z0-9+/_=-]{12,}").unwrap(), "${1}[REDACTED]"),
+            (Regex::new(r"(?i)(ss://)[A-Za-z0-9+/_=-]{16,}").unwrap(), "${1}[REDACTED]"),
+            (Regex::new(r"(?i)(singbox://)[A-Za-z0-9+/_=-]{12,}").unwrap(), "${1}[REDACTED]"),
+            // Shorthand host:port:user:pass (e.g., 1.2.3.4:1080:alice:secret)
+            (Regex::new(r#"(?i)\b([a-z0-9][a-z0-9.-]*:[0-9]{2,5}):([^:\s/@"']+):([^\s/@"',;]+)"#).unwrap(), "${1}:[USER]:[REDACTED]"),
+            (Regex::new(r#"(?i)("(?:password|api_key|access_token|refresh_token|authorization|secret|x-api-key|cookie)"\s*:\s*")[^"]+""#).unwrap(), r#"${1}[REDACTED]""#),
         ]
     })
 }
@@ -39,8 +51,27 @@ pub fn logs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("logs")
 }
 
-/// Install a zero-telemetry local panic/crash hook that persists full Rust backtraces to
-/// `<data_dir>/logs/crash-<timestamp>.log` and prunes old crash files beyond 20 entries.
+#[cfg(unix)]
+fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(content)?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    fs::write(path, content)
+}
+
+/// Install a zero-telemetry local panic/crash hook that persists sanitized Rust backtraces to
+/// `<data_dir>/logs/crash-<timestamp>-<nanos>-<pid>.log` and prunes old crash files beyond 20 entries.
 pub fn install_crash_hook(data_dir: PathBuf) {
     let dir = logs_dir(&data_dir);
     let _ = fs::create_dir_all(&dir);
@@ -48,11 +79,12 @@ pub fn install_crash_hook(data_dir: PathBuf) {
     std::panic::set_hook(Box::new(move |info| {
         let now = Utc::now();
         let ts_file = now.format("%Y%m%d-%H%M%S").to_string();
-        let crash_path = dir.join(format!("crash-{ts_file}.log"));
-        let thread_name = std::thread::current()
-            .name()
-            .unwrap_or("unnamed")
-            .to_string();
+        let nanos = now.timestamp_subsec_nanos();
+        let pid = std::process::id();
+        let crash_path = dir.join(format!("crash-{ts_file}-{nanos:09}-{pid}.log"));
+        let thread_name = sanitize_log_text(
+            std::thread::current().name().unwrap_or("unnamed"),
+        );
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -64,7 +96,7 @@ pub fn install_crash_hook(data_dir: PathBuf) {
         } else {
             "non-string panic payload".into()
         };
-        let bt = Backtrace::force_capture();
+        let bt = sanitize_log_text(&Backtrace::force_capture().to_string());
         let body = format!(
             "Claudaddy Crash Report (Zero Telemetry - Local Only)\n\
              Timestamp: {}\n\
@@ -84,7 +116,7 @@ pub fn install_crash_hook(data_dir: PathBuf) {
             bt
         );
         let _ = fs::create_dir_all(&dir);
-        let _ = fs::write(&crash_path, body);
+        let _ = write_private_file(&crash_path, body.as_bytes());
         prune_old_crashes(&dir, 20);
         prev(info);
     }));
@@ -126,11 +158,14 @@ pub fn append_frontend_crash(
     {
         let _ = fs::rename(&path, dir.join("frontend-errors.prev.log"));
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|e| e.to_string())?;
     let ts = Utc::now().to_rfc3339();
     let msg = sanitize_log_text(message);
     let stk = stack
@@ -275,15 +310,148 @@ pub fn build_diagnostics_overview(data_dir: &Path) -> DiagnosticsOverview {
     }
 }
 
+/// Stream only the trailing `max_bytes` of `path` using `SeekFrom::End`, advancing to the next
+/// newline boundary when truncated so large logs never OOM and secret prefixes are never split.
 fn read_sanitized_tail(path: &Path, max_bytes: usize) -> Option<String> {
-    let raw = fs::read(path).ok()?;
-    let slice = if raw.len() > max_bytes {
-        &raw[raw.len() - max_bytes..]
+    if max_bytes == 0 {
+        return Some(String::new());
+    }
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let truncated = file_len > max_bytes as u64;
+    if truncated {
+        file.seek(SeekFrom::End(-(max_bytes as i64))).ok()?;
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(file_len as usize));
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+
+    let slice = if truncated {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            &buf[pos + 1..]
+        } else {
+            // Single line longer than max_bytes: drop partial line so no half-prefix secret leaks
+            &[]
+        }
     } else {
-        &raw[..]
+        &buf[..]
     };
     let text = String::from_utf8_lossy(slice);
     Some(sanitize_log_text(&text))
+}
+
+fn is_forbidden_export_parent(canonical_parent: &Path) -> bool {
+    let forbidden_system = [
+        Path::new("/System"),
+        Path::new("/Library"),
+        Path::new("/Applications"),
+        Path::new("/usr"),
+        Path::new("/bin"),
+        Path::new("/sbin"),
+        Path::new("/etc"),
+        Path::new("/private/etc"),
+        Path::new("/var/root"),
+        Path::new("/private/var/root"),
+    ];
+    if forbidden_system
+        .iter()
+        .any(|p| canonical_parent == *p || canonical_parent.starts_with(p))
+    {
+        return true;
+    }
+
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home_canon = fs::canonicalize(&home).unwrap_or(home);
+        let sensitive_rel = [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".claude",
+            "Library/LaunchAgents",
+            "Library/LaunchDaemons",
+            "Library/Keychains",
+        ];
+        for rel in sensitive_rel {
+            let blocked = home_canon.join(rel);
+            if canonical_parent == blocked || canonical_parent.starts_with(&blocked) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_export_destination(dest: &Path) -> Result<PathBuf, String> {
+    if !dest.is_absolute() {
+        return Err("诊断包导出路径必须为绝对路径".into());
+    }
+    if dest.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("诊断包导出路径禁止包含 '..'".into());
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "诊断包导出文件名无效".to_string())?;
+    let out_path = if file_name.ends_with(".tar.gz") {
+        dest.to_path_buf()
+    } else if dest.extension().is_none() {
+        dest.with_file_name(format!("{file_name}.tar.gz"))
+    } else {
+        return Err("诊断包导出路径必须以 .tar.gz 结尾".into());
+    };
+
+    // Reject symlinks on the target file itself
+    if let Ok(meta) = fs::symlink_metadata(&out_path)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err("诊断包导出目标不能是符号链接或目录".into());
+    }
+
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| "诊断包导出路径缺少父目录".to_string())?;
+    if !parent.exists() {
+        return Err("诊断包导出目标父目录不存在，请选择已有目录".into());
+    }
+    if let Ok(pmeta) = fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return Err("诊断包导出目标目录不能是符号链接".into());
+    }
+
+    let canon_parent = fs::canonicalize(parent).map_err(|e| format!("无法规范化导出目录：{e}"))?;
+    if is_forbidden_export_parent(&canon_parent) {
+        return Err("禁止将诊断包导出到系统目录或敏感凭据目录".into());
+    }
+
+    let leaf = out_path
+        .file_name()
+        .ok_or_else(|| "诊断包导出文件名无效".to_string())?;
+    Ok(canon_parent.join(leaf))
+}
+
+fn copy_file_nofollow(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut reader = File::open(src).map_err(|e| format!("读取临时诊断归档失败：{e}"))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    let mut writer = opts
+        .open(dst)
+        .map_err(|e| format!("写入诊断包失败（已拒绝软链跟随）：{e}"))?;
+    std::io::copy(&mut reader, &mut writer).map_err(|e| format!("写入诊断包数据失败：{e}"))?;
+    writer.flush().map_err(|e| format!("刷新诊断包失败：{e}"))?;
+    Ok(())
 }
 
 pub async fn export_local_diagnostics_bundle(
@@ -292,14 +460,8 @@ pub async fn export_local_diagnostics_bundle(
 ) -> Result<DiagnosticsExportResult, String> {
     let data_dir = state.store.paths().data_dir().to_path_buf();
     let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    let out_path = match dest_path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => {
-            let mut pb = PathBuf::from(p);
-            if pb.extension().is_none() {
-                pb.set_extension("tar.gz");
-            }
-            pb
-        }
+    let raw_out_path = match dest_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p.trim()),
         None => {
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
@@ -308,10 +470,7 @@ pub async fn export_local_diagnostics_bundle(
                 .join(format!("claudaddy-diagnostics-{ts}.tar.gz"))
         }
     };
-
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
-    }
+    let out_path = validate_export_destination(&raw_out_path)?;
 
     let tmp = tempfile::tempdir().map_err(|e| format!("创建临时目录失败：{e}"))?;
     let root_name = format!("claudaddy-diagnostics-{ts}");
@@ -430,10 +589,11 @@ pub async fn export_local_diagnostics_bundle(
         }
     }
 
-    // 5. Pack .tar.gz using macOS /usr/bin/tar
+    // 5. Pack .tar.gz into temp file first, then copy to destination with O_NOFOLLOW
+    let tmp_tar = tmp.path().join("diagnostics.tar.gz");
     let status = Command::new("/usr/bin/tar")
         .arg("-czf")
-        .arg(&out_path)
+        .arg(&tmp_tar)
         .arg("-C")
         .arg(tmp.path())
         .arg(&root_name)
@@ -442,6 +602,8 @@ pub async fn export_local_diagnostics_bundle(
     if !status.success() {
         return Err("tar 打包诊断文件返回非零退出码".into());
     }
+
+    copy_file_nofollow(&tmp_tar, &out_path)?;
 
     let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
     Ok(DiagnosticsExportResult {
@@ -454,15 +616,80 @@ pub async fn export_local_diagnostics_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
-    fn sanitizes_api_keys_tokens_and_proxy_credentials() {
-        let raw = "Authorization: Bearer abcdef1234567890 key=sk-1234567890abcdef1234 url=https://a.com/sub?token=deadbeef123456 proxy=socks5://alice:s3cr3t@1.2.3.4:1080 singbox://eyJuYW1lIjoiYSJ9MTIzNDU2";
+    fn sanitizes_api_keys_tokens_and_all_proxy_protocols() {
+        let raw = concat!(
+            "Authorization: Bearer abcdef1234567890\n",
+            "Authorization: Basic dXNlcjpzZWNyZXQ=\n",
+            "x-api-key: sk-ant-api03-1234567890abcdef\n",
+            "Cookie: session=topsecretcookie; csrf=abc\n",
+            "url=https://a.com/sub?token=deadbeef123456\n",
+            "proxy=socks5://alice:s3cr3t@1.2.3.4:1080\n",
+            "vless://550e8400-e29b-41d4-a716-446655440000@node.example.com:443?security=reality#HK\n",
+            "trojan://supersecretpw@node.example.com:443#JP\n",
+            "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQ=@node.example.com:8388#SG\n",
+            "ss://YWVzLTI1Ni1nY206cGFzc3dvcmRAMTIzLjQ1LjY3Ljg5OjgzODg=\n",
+            "vmess://eyJhZGQiOiIxLjIuMy40IiwicG9ydCI6NDQzfQ==\n",
+            "hysteria2://hy2secretpw@node.example.com:443?sni=a.com\n",
+            "hy2://anotherhy2pw@node.example.com:443\n",
+            "anytls://anytlspw@node.example.com:443\n",
+            "tuic://uuid:tuicpass@node.example.com:443\n",
+            "singbox://eyJuYW1lIjoiYSJ9MTIzNDU2\n",
+            "shorthand=203.0.113.10:1080:myuser:mypass123\n"
+        );
         let clean = sanitize_log_text(raw);
-        assert!(!clean.contains("abcdef1234567890"));
-        assert!(!clean.contains("sk-1234567890"));
-        assert!(!clean.contains("deadbeef123456"));
-        assert!(!clean.contains("s3cr3t"));
-        assert!(!clean.contains("eyJuYW1lIjoiYSJ9"));
+        for leaked in [
+            "abcdef1234567890",
+            "dXNlcjpzZWNyZXQ=",
+            "sk-ant-api03-1234567890",
+            "topsecretcookie",
+            "deadbeef123456",
+            "s3cr3t",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "supersecretpw",
+            "YWVzLTI1Ni1nY206cGFzc3dvcmQ=",
+            "YWVzLTI1Ni1nY206cGFzc3dvcmRAMTIzLjQ1LjY3Ljg5OjgzODg=",
+            "eyJhZGQiOiIxLjIuMy40IiwicG9ydCI6NDQzfQ==",
+            "hy2secretpw",
+            "anotherhy2pw",
+            "anytlspw",
+            "tuicpass",
+            "eyJuYW1lIjoiYSJ9",
+            "mypass123",
+        ] {
+            assert!(!clean.contains(leaked), "leaked secret '{leaked}' in:\n{clean}");
+        }
+    }
+
+    #[test]
+    fn read_sanitized_tail_seeks_to_newline_boundary() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("big.log");
+        let content = format!(
+            "{}\nline1 Authorization: Bearer secret123456789\nline2 ok\n",
+            "A".repeat(200)
+        );
+        fs::write(&file, content).unwrap();
+        let tail = read_sanitized_tail(&file, 64).unwrap();
+        assert!(!tail.contains("secret123456789"));
+        assert!(tail.contains("line2 ok"));
+    }
+
+    #[test]
+    fn export_destination_rejects_non_targz_and_symlinks() {
+        let dir = tempdir().unwrap();
+        assert!(validate_export_destination(&dir.path().join("settings.json")).is_err());
+        assert!(validate_export_destination(&dir.path().join("diag.tar.gz")).is_ok());
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real.txt");
+            fs::write(&target, b"x").unwrap();
+            let link = dir.path().join("link.tar.gz");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(validate_export_destination(&link).is_err());
+        }
     }
 }

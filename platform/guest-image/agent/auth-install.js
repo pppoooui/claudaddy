@@ -1,6 +1,8 @@
 "use strict";
 
+const crypto = require("crypto");
 const fs = require("fs");
+const path = require("path");
 const { spawn } = require("child_process");
 const { StringDecoder } = require("string_decoder");
 
@@ -16,8 +18,12 @@ function stripAnsi(input) {
 }
 
 function writeNdjson(res, obj) {
-  if (!res.writableEnded) {
-    res.write(`${JSON.stringify(obj)}\n`);
+  if (!res.writableEnded && !res.destroyed) {
+    try {
+      res.write(`${JSON.stringify(obj)}\n`);
+    } catch {
+      // Ignore write-after-destroy errors
+    }
   }
 }
 
@@ -29,55 +35,135 @@ function extractOauthUrl(text) {
   return m ? m[0].replace(/[.,;]+$/, "") : null;
 }
 
-function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, state }) {
+function signalProcessGroup(child, signal) {
+  if (!child || !child.pid) return;
+  try {
+    process.kill(-child.pid, signal);
+    return;
+  } catch (err) {
+    if (err && err.code === "ESRCH") return;
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Ignore already exited
+  }
+}
+
+function killProcessGroupWithEscalation(child, initialSignal = "SIGTERM", escalateMs = 3000) {
+  if (!child || !child.pid) return () => {};
+  let exited = child.exitCode !== null || child.signalCode !== null;
+  if (exited) return () => {};
+
+  signalProcessGroup(child, initialSignal);
+  const timer = setTimeout(() => {
+    if (!exited && child.exitCode === null && child.signalCode === null) {
+      signalProcessGroup(child, "SIGKILL");
+    }
+  }, escalateMs);
+  if (typeof timer.unref === "function") timer.unref();
+
+  const stop = () => {
+    exited = true;
+    clearTimeout(timer);
+  };
+  child.once("exit", stop);
+  child.once("close", stop);
+  return stop;
+}
+
+function createAuthInstallHandlers({
+  readJsonBody,
+  sendJson,
+  getAgentStatus,
+  state,
+  clearUsageCache = () => {},
+}) {
+  function cancelActiveLogin() {
+    if (state.activeLoginChild) {
+      const child = state.activeLoginChild;
+      state.activeLoginChild = null;
+      killProcessGroupWithEscalation(child, "SIGTERM", 3000);
+    }
+  }
+
   async function handleInstallClaude(req, res) {
-    const body = await readJsonBody(req);
+    if (state.installingClaude) {
+      return sendJson(res, 409, {
+        error: "Claude Code 正在安装或更新中，请等待当前任务完成",
+      });
+    }
+    state.installingClaude = true;
+
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      state.installingClaude = false;
+      throw err;
+    }
+
     const env = statusMod.loadRuntimeEnv();
     res.writeHead(200, {
       "Content-Type": "application/x-ndjson; charset=utf-8",
       "Cache-Control": "no-cache",
     });
+
     const isUpdate = Boolean(body.update);
     const hasSharedMount = shared.ensureSharedClaudeMounted();
     if (hasSharedMount) {
       shared.syncGuestClaudeLinks();
     }
+    const sharedWritable = hasSharedMount && shared.isSharedClaudeWritable();
 
-    if (!isUpdate && fs.existsSync(shared.SHARED_CLAUDE_BIN)) {
+    const finishEarly = (payload) => {
+      state.installingClaude = false;
+      writeNdjson(res, payload);
+      if (!res.writableEnded) res.end();
+    };
+
+    if (!isUpdate && fs.existsSync(shared.LOCAL_CLAUDE_BIN)) {
       writeNdjson(res, {
         type: "log",
-        text: "检测到全虚拟机共享的官方 Claude Code 已就绪，无需重复下载。",
+        text: "检测到官方 Claude Code 已就绪，无需重复下载。",
       });
       const st = await getAgentStatus(true);
-      writeNdjson(res, {
+      return finishEarly({
         type: "done",
         ok: st.claude_installed,
         exit_code: 0,
         status: st,
-        error: st.claude_installed ? null : "共享 Claude Code 检测异常",
+        error: st.claude_installed ? null : "Claude Code 检测异常",
       });
-      res.end();
-      return;
     }
 
     const ownerToken = shared.makeOwnerToken();
     let acquiredLock = false;
     let stopHeartbeat = () => {};
 
-    if (hasSharedMount) {
+    if (sharedWritable) {
       const beforeStamp = statusMod.statStamp(shared.SHARED_CLAUDE_BIN);
       acquiredLock = shared.tryAcquireSharedLock(ownerToken);
       if (!acquiredLock && shared.isSharedInstallLocked()) {
         writeNdjson(res, {
           type: "log",
-          text: "另一台虚拟机正在后台下载共享官方 Claude Code（全虚拟机共用，仅需下载一次），等待完成后自动就绪…",
+          text: "另一台虚拟机正在后台下载共享官方 Claude Code，等待完成后自动就绪…",
         });
         const deadline = Date.now() + 240_000;
-        while (Date.now() < deadline && shared.isSharedInstallLocked()) {
+        while (
+          Date.now() < deadline &&
+          shared.isSharedInstallLocked() &&
+          !res.destroyed &&
+          !res.writableEnded
+        ) {
           await new Promise((r) => setTimeout(r, 1000));
           if (!isUpdate && fs.existsSync(shared.SHARED_CLAUDE_BIN) && !shared.isSharedInstallLocked()) {
             break;
           }
+        }
+        if (res.destroyed || res.writableEnded) {
+          state.installingClaude = false;
+          return;
         }
         shared.syncGuestClaudeLinks();
         const afterStamp = statusMod.statStamp(shared.SHARED_CLAUDE_BIN);
@@ -86,54 +172,52 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
           ? st.claude_installed && afterStamp !== beforeStamp && !shared.isSharedInstallLocked()
           : st.claude_installed && !shared.isSharedInstallLocked();
         if (completedByPeer) {
-          writeNdjson(res, { type: "done", ok: true, exit_code: 0, status: st, error: null });
-          res.end();
-          return;
+          return finishEarly({ type: "done", ok: true, exit_code: 0, status: st, error: null });
         }
         acquiredLock = shared.tryAcquireSharedLock(ownerToken);
       }
 
       if (!acquiredLock) {
         const st = await getAgentStatus(true);
-        writeNdjson(res, {
+        return finishEarly({
           type: "done",
           ok: false,
           exit_code: 1,
           status: st,
           error: "另一台虚拟机仍在占用共享安装锁（等待超时），请稍后重试。",
         });
-        res.end();
-        return;
       }
       stopHeartbeat = shared.startLockHeartbeat(ownerToken);
     }
 
-    state.installingClaude = true;
     const stageDir = `/tmp/claudaddy-claude-stage-${ownerToken}`;
-    if (hasSharedMount) {
-      try {
-        fs.rmSync(stageDir, { recursive: true, force: true });
-        fs.mkdirSync(stageDir, { recursive: true });
-      } catch {
-        // Ignore
-      }
+    try {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+      fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+    } catch {
+      // Ignore
     }
 
     const pkgSpec = isUpdate
       ? "@anthropic-ai/claude-code@latest"
       : "@anthropic-ai/claude-code";
-    const args = hasSharedMount
-      ? ["install", "-g", "--prefix", stageDir, "--no-audit", "--no-fund", pkgSpec]
-      : ["install", "-g", "--no-audit", "--no-fund", pkgSpec];
+    const args = ["install", "-g", "--prefix", stageDir, "--no-audit", "--no-fund", pkgSpec];
 
     writeNdjson(res, {
       type: "log",
-      text: isUpdate
-        ? "正在更新全虚拟机共享的最新官方原版 Claude Code…"
-        : "正在下载全虚拟机共享的官方原版 Claude Code（仅需下载一次，多虚拟机同时可用）…",
+      text: sharedWritable
+        ? isUpdate
+          ? "正在更新共享目录中的最新官方原版 Claude Code…"
+          : "正在下载官方原版 Claude Code…"
+        : isUpdate
+          ? "正在为当前隔离虚拟机更新最新官方原版 Claude Code…"
+          : "正在为当前隔离虚拟机下载官方原版 Claude Code…",
     });
 
-    const child = spawn("npm", args, { env });
+    const child = spawn("npm", args, { env, detached: true });
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+    }
     const stdoutDec = new StringDecoder("utf8");
     const stderrDec = new StringDecoder("utf8");
     const emitLog = (dec, chunk) => {
@@ -143,7 +227,13 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
     child.stdout.on("data", (c) => emitLog(stdoutDec, c));
     child.stderr.on("data", (c) => emitLog(stderrDec, c));
 
+    let released = false;
+    let clientClosed = false;
+    let stopKillTimer = () => {};
     const releaseAll = () => {
+      if (released) return;
+      released = true;
+      stopKillTimer();
       try {
         fs.rmSync(stageDir, { recursive: true, force: true });
       } catch {
@@ -154,44 +244,74 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
       state.installingClaude = false;
     };
 
-    child.on("close", async (code) => {
-      const tailOut = stripAnsi(stdoutDec.end()).trim();
-      const tailErr = stripAnsi(stderrDec.end()).trim();
-      if (tailOut) writeNdjson(res, { type: "log", text: tailOut });
-      if (tailErr) writeNdjson(res, { type: "log", text: tailErr });
-
-      let publishErr = null;
-      if (code === 0 && hasSharedMount) {
-        try {
-          writeNdjson(res, {
-            type: "log",
-            text: "正在同步到全虚拟机共享目录 (/opt/claudaddy-claude)…",
-          });
-          await shared.publishStagedToShared(stageDir, ownerToken);
-        } catch (e) {
-          publishErr = e && e.message ? e.message : String(e);
-        }
+    res.on("close", () => {
+      if (!res.writableEnded && !released) {
+        clientClosed = true;
+        stopKillTimer = killProcessGroupWithEscalation(child, "SIGTERM", 3000);
       }
-      releaseAll();
+    });
 
-      const st = await getAgentStatus(true);
-      const ok = code === 0 && !publishErr && st.claude_installed;
-      writeNdjson(res, {
-        type: "done",
-        ok,
-        exit_code: code,
-        status: st,
-        error: ok
-          ? null
-          : publishErr || "官方 Claude Code 安装失败，请检查「网络与出口 IP」配置后重试",
+    child.on("close", (code) => {
+      (async () => {
+        const tailOut = stripAnsi(stdoutDec.end()).trim();
+        const tailErr = stripAnsi(stderrDec.end()).trim();
+        if (tailOut) writeNdjson(res, { type: "log", text: tailOut });
+        if (tailErr) writeNdjson(res, { type: "log", text: tailErr });
+
+        let publishErr = null;
+        if (code === 0 && !clientClosed) {
+          try {
+            if (sharedWritable) {
+              writeNdjson(res, {
+                type: "log",
+                text: "正在原子发布到共享目录 (/opt/claudaddy-claude)…",
+              });
+              await shared.publishStagedToShared(stageDir, ownerToken);
+            } else {
+              writeNdjson(res, {
+                type: "log",
+                text: "正在原子安装到当前虚拟机独立环境 (/usr/local)…",
+              });
+              await shared.publishStagedToLocal(stageDir, ownerToken);
+            }
+          } catch (e) {
+            publishErr = e && e.message ? e.message : String(e);
+          }
+        }
+        releaseAll();
+
+        if (clientClosed || res.writableEnded) return;
+        const st = await getAgentStatus(true);
+        const ok = code === 0 && !publishErr && st.claude_installed;
+        writeNdjson(res, {
+          type: "done",
+          ok,
+          exit_code: code,
+          status: st,
+          error: ok
+            ? null
+            : publishErr || "官方 Claude Code 安装失败，请检查「网络与出口 IP」配置后重试",
+        });
+        if (!res.writableEnded) res.end();
+      })().catch((err) => {
+        releaseAll();
+        if (!res.writableEnded) {
+          writeNdjson(res, {
+            type: "done",
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+          });
+          res.end();
+        }
       });
-      res.end();
     });
 
     child.on("error", (err) => {
       releaseAll();
-      writeNdjson(res, { type: "done", ok: false, error: err.message });
-      res.end();
+      if (!res.writableEnded) {
+        writeNdjson(res, { type: "done", ok: false, error: err.message });
+        res.end();
+      }
     });
   }
 
@@ -199,18 +319,29 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
     const body = await readJsonBody(req);
     const env = statusMod.loadRuntimeEnv();
     statusMod.ensureOpenUrlScript();
+
+    cancelActiveLogin();
+
+    // Per-attempt unique OAuth URL file in a 0700 directory (eliminates /tmp hijacking).
+    fs.mkdirSync(statusMod.OAUTH_URL_DIR, { recursive: true, mode: 0o700 });
     try {
-      fs.unlinkSync(statusMod.OAUTH_URL_FILE);
+      fs.chmodSync(statusMod.OAUTH_URL_DIR, 0o700);
     } catch {
       // Ignore
     }
-    if (state.activeLoginChild) {
-      try {
-        state.activeLoginChild.kill("SIGTERM");
-      } catch {
-        // Ignore
+    const attemptUrlFile = path.join(
+      statusMod.OAUTH_URL_DIR,
+      `oauth-url-${process.pid}-${crypto.randomBytes(12).toString("hex")}.txt`,
+    );
+
+    const args = ["auth", "login"];
+    if (body.method === "console") args.push("--console");
+    if (typeof body.email === "string" && body.email.trim()) {
+      const email = body.email.trim();
+      if (email.startsWith("-") || /[\r\n\0]/.test(email)) {
+        return sendJson(res, 400, { error: "invalid email address" });
       }
-      state.activeLoginChild = null;
+      args.push("--email", email);
     }
 
     res.writeHead(200, {
@@ -218,86 +349,111 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
       "Cache-Control": "no-cache",
     });
 
-    const args = ["auth", "login"];
-    if (body.method === "console") args.push("--console");
-    if (typeof body.email === "string" && body.email.trim()) {
-      args.push("--email", body.email.trim());
+    const loginEnv = {
+      ...env,
+      BROWSER: statusMod.OPEN_URL_SCRIPT,
+      CLAUDADDY_OAUTH_URL_FILE: attemptUrlFile,
+      TERM: "dumb",
+    };
+    const child = spawn("claude", args, { env: loginEnv, detached: true });
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
     }
-
-    const loginEnv = { ...env, BROWSER: statusMod.OPEN_URL_SCRIPT, TERM: "dumb" };
-    const child = spawn("claude", args, { env: loginEnv });
     state.activeLoginChild = child;
 
     let emittedUrl = null;
-    const emitUrlIfFound = (candidate) => {
-      if (candidate && candidate !== emittedUrl) {
-        emittedUrl = candidate;
-        writeNdjson(res, { type: "auth_url", url: candidate });
+    const emitUrlIfFound = (rawCandidate) => {
+      const validated = extractOauthUrl(rawCandidate);
+      if (validated && validated !== emittedUrl) {
+        emittedUrl = validated;
+        writeNdjson(res, { type: "auth_url", url: validated });
       }
     };
 
     const urlPoll = setInterval(() => {
       try {
-        if (fs.existsSync(statusMod.OAUTH_URL_FILE)) {
-          const urlTxt = fs.readFileSync(statusMod.OAUTH_URL_FILE, "utf8").trim();
-          if (urlTxt.startsWith("https://")) emitUrlIfFound(urlTxt);
+        if (fs.existsSync(attemptUrlFile)) {
+          const urlTxt = fs.readFileSync(attemptUrlFile, "utf8").trim();
+          if (urlTxt) emitUrlIfFound(urlTxt);
         }
       } catch {
         // Ignore
       }
     }, 250);
+    if (typeof urlPoll.unref === "function") urlPoll.unref();
 
     const stdoutDec = new StringDecoder("utf8");
     const stderrDec = new StringDecoder("utf8");
     const handleText = (dec, chunk) => {
       const txt = stripAnsi(dec.write(chunk));
-      const found = extractOauthUrl(txt);
-      if (found) emitUrlIfFound(found);
+      emitUrlIfFound(txt);
       const trimmed = txt.trim();
       if (trimmed) writeNdjson(res, { type: "log", text: trimmed });
     };
     child.stdout.on("data", (c) => handleText(stdoutDec, c));
     child.stderr.on("data", (c) => handleText(stderrDec, c));
 
+    let cleaned = false;
+    let stopKillTimer = () => {};
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(urlPoll);
+      stopKillTimer();
+      try {
+        fs.unlinkSync(attemptUrlFile);
+      } catch {
+        // Ignore
+      }
       if (state.activeLoginChild === child) state.activeLoginChild = null;
     };
 
-    req.on("close", () => {
-      if (!res.writableEnded) {
+    res.on("close", () => {
+      if (!res.writableEnded && !cleaned) {
+        stopKillTimer = killProcessGroupWithEscalation(child, "SIGTERM", 3000);
         cleanup();
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Ignore
-        }
       }
     });
 
-    child.on("close", async (code) => {
-      const tail = stripAnsi(stdoutDec.end() + stderrDec.end()).trim();
-      if (tail) {
-        const found = extractOauthUrl(tail);
-        if (found) emitUrlIfFound(found);
-        writeNdjson(res, { type: "log", text: tail });
-      }
-      cleanup();
-      const st = await getAgentStatus(true);
-      writeNdjson(res, {
-        type: "done",
-        ok: code === 0 || st.logged_in,
-        exit_code: code,
-        status: st,
-        error: code === 0 || st.logged_in ? null : `登录未完成（退出码 ${code}）`,
+    child.on("close", (code) => {
+      (async () => {
+        const tail = stripAnsi(stdoutDec.end() + stderrDec.end()).trim();
+        if (tail) {
+          emitUrlIfFound(tail);
+          writeNdjson(res, { type: "log", text: tail });
+        }
+        cleanup();
+        statusMod.invalidateAuthCache();
+        clearUsageCache();
+        if (res.writableEnded || res.destroyed) return;
+        const st = await getAgentStatus(true);
+        writeNdjson(res, {
+          type: "done",
+          ok: code === 0 || st.logged_in,
+          exit_code: code,
+          status: st,
+          error: code === 0 || st.logged_in ? null : `登录未完成（退出码 ${code}）`,
+        });
+        if (!res.writableEnded) res.end();
+      })().catch((err) => {
+        cleanup();
+        if (!res.writableEnded) {
+          writeNdjson(res, {
+            type: "done",
+            ok: false,
+            error: err && err.message ? err.message : String(err),
+          });
+          res.end();
+        }
       });
-      res.end();
     });
 
     child.on("error", (err) => {
       cleanup();
-      writeNdjson(res, { type: "done", ok: false, error: err.message });
-      res.end();
+      if (!res.writableEnded) {
+        writeNdjson(res, { type: "done", ok: false, error: err.message });
+        res.end();
+      }
     });
   }
 
@@ -313,6 +469,7 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
       }
     }
     statusMod.invalidateAuthCache();
+    clearUsageCache();
     const st = await getAgentStatus(true);
     const ok = logoutRes.ok && st.auth_confirmed && !st.logged_in && !unlinkErr;
     const errParts = [];
@@ -330,11 +487,19 @@ function createAuthInstallHandlers({ readJsonBody, sendJson, getAgentStatus, sta
     });
   }
 
-  return { handleInstallClaude, handleAuthLogin, handleAuthLogout };
+  return {
+    handleInstallClaude,
+    handleAuthLogin,
+    handleAuthLogout,
+    cancelActiveLogin,
+  };
 }
 
 module.exports = {
   stripAnsi,
   writeNdjson,
+  extractOauthUrl,
+  signalProcessGroup,
+  killProcessGroupWithEscalation,
   createAuthInstallHandlers,
 };

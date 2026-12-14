@@ -17,7 +17,9 @@ export function DockableTerminal(props: TerminalPaneProps) {
   const label = `terminal-${profileId}`;
   const [detached, setDetached] = useState<boolean | null>(null);
   const [pending, setPending] = useState(false);
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
     let active = true;
     let closed = false;
     const registration = listen<string>("terminal-window-closed", e => {
@@ -31,16 +33,26 @@ export function DockableTerminal(props: TerminalPaneProps) {
     }).catch(err => {
       if (active) { setDetached(false); onNotify(String(err), true); }
     });
-    return () => { active = false; void registration.then(fn => fn()); };
+    return () => { active = false; mountedRef.current = false; void registration.then(fn => fn()); };
   }, [label, profileId, onNotify]);
 
   async function toggle() {
+    if (pending) return;
     setPending(true);
     try {
       const existing = await WebviewWindow.getByLabel(label);
       if (existing) {
-        if (detached) await existing.close();
-        else { await existing.setFocus(); setDetached(true); }
+        if (detached) {
+          await existing.close();
+          if (mountedRef.current) setDetached(false);
+        } else {
+          await existing.setFocus();
+          if (mountedRef.current) setDetached(true);
+        }
+        return;
+      }
+      if (detached) {
+        if (mountedRef.current) setDetached(false);
         return;
       }
       const query = new URLSearchParams({ view: "terminal", profile: profileId, target,
@@ -51,10 +63,13 @@ export function DockableTerminal(props: TerminalPaneProps) {
         void win.once("tauri://created", () => resolve()).catch(reject);
         void win.once("tauri://error", e => reject(e.payload)).catch(reject);
       });
-      setDetached(Boolean(await WebviewWindow.getByLabel(label)));
+      const stillExists = Boolean(await WebviewWindow.getByLabel(label));
+      if (mountedRef.current) setDetached(stillExists);
     } catch (err) {
-      onNotify(`终端窗口操作失败：${String(err)}`, true);
-    } finally { setPending(false); }
+      if (mountedRef.current) onNotify(`终端窗口操作失败：${String(err)}`, true);
+    } finally {
+      if (mountedRef.current) setPending(false);
+    }
   }
 
   if (detached === null) return null;
@@ -94,7 +109,11 @@ export function DetachedTerminal({ query }: { query: URLSearchParams }) {
     const attachment = replay.begin();
     const report = (err: unknown) => { if (active) setError(String(err)); };
     const resize = terminalResize(profileId, () => host ? "host" : "vm", () => term, report);
-    const observer = new ResizeObserver(() => { fit.fit(); if (ready) resize.schedule(); });
+    const observer = new ResizeObserver(() => {
+      if (!el.clientWidth || !el.clientHeight) return;
+      fit.fit();
+      if (ready) resize.schedule();
+    });
     observer.observe(el);
     const input = term.onData(data => {
       if (!ready) return;

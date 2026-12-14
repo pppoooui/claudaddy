@@ -130,7 +130,7 @@ async fn online_upgrade_preserves_previous_version_when_last_file_checksum_fails
     });
 
     let err = mgr
-        .download_and_verify(Some(&format!("http://127.0.0.1:{port}/manifest.json")), |_| {})
+        .download_and_verify_for_test(Some(&format!("http://127.0.0.1:{port}/manifest.json")), |_| {})
         .await
         .unwrap_err();
     assert!(err.to_string().contains("SHA-256 mismatch"));
@@ -227,10 +227,151 @@ async fn extracts_sparse_zstd_bundle_and_verifies_sha256() {
     )
     .unwrap();
     let bad_mgr = BaseImageManager::from_dir(bad_dst.path());
+    let bad_events = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bad_events_cb = Arc::clone(&bad_events);
     let err = bad_mgr
-        .install_from_bundle(bundle.path(), |_| {})
+        .install_from_bundle(bundle.path(), move |p| {
+            bad_events_cb
+                .lock()
+                .unwrap()
+                .push(format!("{}:{}", p.file_name, p.stage));
+        })
         .await
         .unwrap_err();
     assert!(err.to_string().contains("SHA-256 mismatch"));
+    assert!(
+        !bad_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == &format!("{ROOTFS_FILENAME}:verified")),
+        "stage 'verified' must NEVER be emitted for a file whose SHA-256 fails"
+    );
     assert!(!bad_mgr.rootfs_path().exists());
+}
+
+#[tokio::test]
+async fn bundle_rejects_empty_sha256_and_unsafe_compressed_name() {
+    let bundle = TempDir::new().unwrap();
+    let dst = TempDir::new().unwrap();
+    let raw = b"fake-rootfs-bytes";
+    fs::write(bundle.path().join(ROOTFS_FILENAME), raw).unwrap();
+
+    // 1. Empty SHA-256 must be rejected
+    let empty_sha_manifest = ImageManifest {
+        version: "1.0.0".into(),
+        arch: "aarch64".into(),
+        files: vec![ImageFileEntry {
+            name: ROOTFS_FILENAME.into(),
+            url: String::new(),
+            sha256: String::new(),
+            size_bytes: raw.len() as u64,
+            compressed_name: None,
+            compressed_size_bytes: 0,
+        }],
+    };
+    fs::write(
+        bundle.path().join("manifest.json"),
+        serde_json::to_string_pretty(&empty_sha_manifest).unwrap(),
+    )
+    .unwrap();
+    let mgr = BaseImageManager::from_dir(dst.path());
+    let err = mgr.install_from_bundle(bundle.path(), |_| {}).await.unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256"),
+        "expected SHA-256 rejection, got: {err}"
+    );
+
+    // 2. Unsafe compressed_name (`../evil.zst`) must return Err (not be silently ignored)
+    let bad_cname_manifest = ImageManifest {
+        version: "1.0.0".into(),
+        arch: "aarch64".into(),
+        files: vec![ImageFileEntry {
+            name: ROOTFS_FILENAME.into(),
+            url: String::new(),
+            sha256: hex::encode(Sha256::digest(raw)),
+            size_bytes: raw.len() as u64,
+            compressed_name: Some("../evil.zst".into()),
+            compressed_size_bytes: 0,
+        }],
+    };
+    fs::write(
+        bundle.path().join("manifest.json"),
+        serde_json::to_string_pretty(&bad_cname_manifest).unwrap(),
+    )
+    .unwrap();
+    let err2 = mgr.install_from_bundle(bundle.path(), |_| {}).await.unwrap_err();
+    assert!(
+        err2.to_string().contains("unsafe manifest filename"),
+        "expected unsafe filename error, got: {err2}"
+    );
+}
+
+#[tokio::test]
+async fn remote_download_enforces_https_and_blocks_private_targets() {
+    let dst = TempDir::new().unwrap();
+    let mgr = BaseImageManager::from_dir(dst.path());
+
+    for bad_url in [
+        "http://example.com/manifest.json",
+        "https://127.0.0.1/manifest.json",
+        "https://localhost/manifest.json",
+        "https://192.168.1.10/manifest.json",
+        "https://[::1]/manifest.json",
+        "https://169.254.169.254/latest/meta-data",
+    ] {
+        let err = mgr
+            .download_and_verify(Some(bad_url), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("HTTPS") || err.to_string().contains("blocked"),
+            "expected URL '{bad_url}' to be blocked, got: {err}"
+        );
+    }
+
+    // Tar inspection rejects symlinks, traversal, and absolute paths
+    assert!(
+        validate_tar_listing_entries(
+            "lrwxrwxrwx 0 root root 0 Jan 1 00:00 disk.raw -> /etc/passwd",
+            "disk.raw"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_tar_listing_entries(
+            "-rw-r--r-- 0 root root 1024 Jan 1 00:00 ../disk.raw",
+            "../disk.raw"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_tar_listing_entries(
+            "-rw-r--r-- 0 root root 1024 Jan 1 00:00 /disk.raw",
+            "/disk.raw"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_tar_listing_entries(
+            "-rw-r--r-- 0 root root 1024 Jan 1 00:00 disk.raw",
+            "disk.raw"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn publish_activate_cleans_up_obsolete_tmp_staging_dirs() {
+    let root = TempDir::new().unwrap();
+    let old_gen = tempfile::tempdir_in(root.path()).unwrap();
+    let old_path = old_gen.path().to_path_buf();
+    publish::activate(root.path(), old_gen).unwrap();
+    assert!(old_path.exists());
+
+    let new_gen = tempfile::tempdir_in(root.path()).unwrap();
+    let new_path = new_gen.path().to_path_buf();
+    publish::activate(root.path(), new_gen).unwrap();
+    assert!(new_path.exists());
+    assert!(!old_path.exists(), "obsolete .tmp* staging dir must be removed");
 }

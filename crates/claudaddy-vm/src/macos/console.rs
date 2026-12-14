@@ -128,14 +128,11 @@ pub(crate) fn spawn_boot_watchdog(
     })
 }
 
-/// Configure inherited `AF_UNIX` `SOCK_DGRAM` fd for `claudaddy-vz-helper` (clear FD_CLOEXEC
-/// and enlarge socket buffers to 4 MiB to avoid `ENOBUFS` bursts).
-pub(crate) fn prepare_inherited_net_fd(guest_fd: i32) {
+/// Configure `AF_UNIX` `SOCK_DGRAM` socket buffers to 4 MiB to avoid `ENOBUFS` bursts.
+/// Keeps `FD_CLOEXEC` intact in the parent process so unrelated child processes never inherit
+/// this raw L2 Ethernet socket; call `clear_cloexec_in_pre_exec` inside `Command::pre_exec`.
+pub(crate) fn prepare_net_socket_buffers(guest_fd: i32) {
     unsafe {
-        let flags = libc::fcntl(guest_fd, libc::F_GETFD);
-        if flags >= 0 {
-            libc::fcntl(guest_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-        }
         let buf_sz: libc::c_int = 4 * 1024 * 1024;
         libc::setsockopt(
             guest_fd,
@@ -152,4 +149,17 @@ pub(crate) fn prepare_inherited_net_fd(guest_fd: i32) {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+}
+
+/// Clear `FD_CLOEXEC` on `guest_fd` inside a child `pre_exec` hook (after `fork`, immediately
+/// before `exec`) so only the spawned `claudaddy-vz-helper` inherits the L2 network socket.
+pub(crate) unsafe fn clear_cloexec_in_pre_exec(guest_fd: i32) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(guest_fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(guest_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }

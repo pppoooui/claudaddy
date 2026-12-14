@@ -33,6 +33,12 @@ pub fn clone_disk_image(src: &Path, dst: &Path) -> VmResult<CloneMethod> {
     #[cfg(target_os = "macos")]
     {
         if try_apfs_clonefile(src, &tmp) {
+            if let Err(e) = harden_disk_permissions(&tmp) {
+                let _ = fs::remove_file(&tmp);
+                return Err(VmError::Runtime(format!(
+                    "failed to set disk permissions: {e}"
+                )));
+            }
             if let Err(e) = fs::rename(&tmp, dst) {
                 let _ = fs::remove_file(&tmp);
                 return Err(VmError::Runtime(format!("atomic disk publish failed: {e}")));
@@ -52,6 +58,7 @@ fn publish_copy(mut source: impl io::Read, tmp: &Path, dst: &Path) -> VmResult<(
         io::copy(&mut source, &mut dst_file)?;
         dst_file.sync_all()?;
         drop(dst_file);
+        harden_disk_permissions(tmp)?;
         fs::rename(tmp, dst)?;
         Ok(())
     })();
@@ -61,6 +68,19 @@ fn publish_copy(mut source: impl io::Read, tmp: &Path, dst: &Path) -> VmResult<(
         return Err(VmError::Runtime(format!("disk copy failed: {e}")));
     }
 
+    Ok(())
+}
+
+fn harden_disk_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
     Ok(())
 }
 

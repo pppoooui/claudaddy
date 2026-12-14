@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { type BookmarkItem, type CdpTargetTab, type ContextMenuState, extractHost, type FramePayload, loadSavedBookmarks, type MetaPayload } from "./browserModels";
 
 interface Props {
@@ -39,6 +39,35 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
   setActiveTabId, setErrorMsg, maximized, showBookmarksBar, setBookmarks, setZoomPct, contextMenu,
   setContextMenu, viewportRef, imeInputRef, activeTabIdRef, omniboxFocusedRef, viewportSizeRef,
   lastSentResizeRef, openedInitialOauthUrlRef, }: Props) {
+  const mountedRef = useRef(true);
+  const connectSeqRef = useRef(0);
+  const timersRef = useRef<Set<number>>(new Set());
+
+  const clearPendingTimers = useCallback(() => {
+    for (const id of timersRef.current) {
+      window.clearTimeout(id);
+    }
+    timersRef.current.clear();
+  }, []);
+
+  const scheduleTimer = useCallback((fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      if (mountedRef.current) fn();
+    }, ms);
+    timersRef.current.add(id);
+    return id;
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      connectSeqRef.current += 1;
+      clearPendingTimers();
+    };
+  }, [clearPendingTimers]);
+
   useEffect(() => {
     setBookmarks(loadSavedBookmarks(profileId));
   }, [profileId]);
@@ -79,6 +108,7 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
       const list = await invoke<CdpTargetTab[]>("vm_browser_list_tabs", {
         profileId,
       });
+      if (!mountedRef.current) return;
       setTabs(list);
       const cur = list.find((t) => t.id === activeTabIdRef.current);
       if (cur && cur.url && cur.url !== "about:blank") {
@@ -104,11 +134,20 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
       reuseBlank = false,
       reuseExistingHost = false,
     ) => {
+      const seq = ++connectSeqRef.current;
+      clearPendingTimers();
+      if (!mountedRef.current) return;
       setConnecting(true);
       setErrorMsg(null);
       setContextMenu(null);
       const { w, h, dpr } = measureViewport();
       lastSentResizeRef.current = { w, h };
+      const isStale = () => !mountedRef.current || connectSeqRef.current !== seq;
+      const cleanupIfUnmounted = () => {
+        if (!mountedRef.current) {
+          void invoke("vm_browser_disconnect", { profileId }).catch(() => { });
+        }
+      };
       try {
         const pageLanguage = localStorage.getItem(`page-language-${profileId}`) ?? "node";
         let tab: CdpTargetTab;
@@ -118,6 +157,7 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
           const existingTabs = await invoke<CdpTargetTab[]>("vm_browser_list_tabs", {
             profileId,
           });
+          if (isStale()) return;
           const targetHost = extractHost(urlOverride);
           const existing = targetHost
             ? existingTabs.find((t) => extractHost(t.url) === targetHost)
@@ -132,6 +172,10 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
               viewportHeight: h,
               deviceScaleFactor: dpr,
             });
+            if (isStale()) {
+              cleanupIfUnmounted();
+              return;
+            }
             await invoke("vm_browser_navigate", {
               profileId,
               url: urlOverride,
@@ -168,6 +212,10 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
             deviceScaleFactor: dpr,
           });
         }
+        if (isStale()) {
+          cleanupIfUnmounted();
+          return;
+        }
         setActiveTabId(tab.id);
         setZoomPct(100);
         const displayUrl =
@@ -178,17 +226,29 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
         }
         setConnected(true);
         await refreshTabs();
-        setTimeout(() => refreshTabs(), 1200);
-        setTimeout(() => focusViewportInput(), 60);
+        if (isStale()) {
+          cleanupIfUnmounted();
+          return;
+        }
+        scheduleTimer(() => {
+          if (connectSeqRef.current === seq) void refreshTabs();
+        }, 1200);
+        scheduleTimer(() => {
+          if (connectSeqRef.current === seq) focusViewportInput();
+        }, 60);
       } catch (err) {
-        const msg = String(err);
-        setErrorMsg(msg);
-        setConnected(false);
+        if (!isStale()) {
+          const msg = String(err);
+          setErrorMsg(msg);
+          setConnected(false);
+        }
       } finally {
-        setConnecting(false);
+        if (!isStale()) {
+          setConnecting(false);
+        }
       }
     },
-    [profileId, measureViewport, refreshTabs, focusViewportInput],
+    [profileId, measureViewport, refreshTabs, focusViewportInput, clearPendingTimers, scheduleTimer],
   );
 
   // Subscribe to CDP screencast frames & Chrome navigation/tab/loading metadata
@@ -253,11 +313,13 @@ export function useBrowserConnection({ profileId, initialViewportWidth, initialV
 
     return () => {
       disposed = true;
+      connectSeqRef.current += 1;
+      clearPendingTimers();
       unlistenFrame?.();
       unlistenMeta?.();
       invoke("vm_browser_disconnect", { profileId }).catch(() => { });
     };
-  }, [profileId, vmRunning, connectBrowser, refreshTabs]);
+  }, [profileId, vmRunning, connectBrowser, refreshTabs, clearPendingTimers]);
 
   // Periodically keep tab titles & URLs fresh (catches SPA document.title updates)
   useEffect(() => {

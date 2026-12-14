@@ -169,9 +169,26 @@ export function OfficialPluginsView({
   const [pluginSpec, setPluginSpec] = useState("");
 
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const profileIdRef = useRef(profileId);
+  profileIdRef.current = profileId;
+  const loadSeqRef = useRef(0);
+
+  // Reset plugin/MCP/error state when switching active VM profile
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setState(null);
+    setLoading(false);
+    setErrorText(null);
+    setBusyKey(null);
+    setSearch("");
+    setTab("all");
+    setAddMenuOpen(false);
+    setRowMenuKey(null);
+    setModalMode(null);
+  }, [profileId]);
 
   useEffect(() => {
-    if (!addMenuOpen && !rowMenuKey) return;
+    if (!addMenuOpen && !rowMenuKey && !modalMode) return;
     const onDown = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
       if (addMenuOpen && !target?.closest("[data-add-plugin-menu]")) {
@@ -185,6 +202,7 @@ export function OfficialPluginsView({
       if (event.key === "Escape") {
         setAddMenuOpen(false);
         setRowMenuKey(null);
+        setModalMode(null);
       }
     };
     window.addEventListener("mousedown", onDown);
@@ -193,23 +211,29 @@ export function OfficialPluginsView({
       window.removeEventListener("mousedown", onDown);
       window.removeEventListener("keydown", onKey);
     };
-  }, [addMenuOpen, rowMenuKey]);
+  }, [addMenuOpen, rowMenuKey, modalMode]);
 
   const loadPlugins = useCallback(async () => {
     if (!profileId || !vmRunning || !agentReady) return;
+    const targetId = profileId;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setErrorText(null);
     try {
-      const data = await invoke<PluginsStateResponse>("vm_agent_list_plugins", { profileId });
+      const data = await invoke<PluginsStateResponse>("vm_agent_list_plugins", { profileId: targetId });
+      if (profileIdRef.current !== targetId || loadSeqRef.current !== seq) return;
       setState({
         mcp_servers: Array.isArray(data.mcp_servers) ? data.mcp_servers : [],
         plugins: Array.isArray(data.plugins) ? data.plugins : [],
         skills: Array.isArray(data.skills) ? data.skills : [],
       });
     } catch (err) {
+      if (profileIdRef.current !== targetId || loadSeqRef.current !== seq) return;
       setErrorText(String(err));
     } finally {
-      setLoading(false);
+      if (profileIdRef.current === targetId && loadSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [profileId, vmRunning, agentReady]);
 
@@ -218,49 +242,57 @@ export function OfficialPluginsView({
   }, [loadPlugins]);
 
   const handleToggleMcp = async (item: McpServerItem) => {
+    const targetId = profileId;
     setBusyKey(`mcp:${item.name}`);
     try {
       const next = await invoke<PluginsStateResponse>("vm_agent_toggle_mcp", {
-        profileId,
+        profileId: targetId,
         name: item.name,
         enabled: !item.enabled,
       });
+      if (profileIdRef.current !== targetId) return;
       setState(next);
       onNotify(`${item.name} 已${!item.enabled ? "启用" : "停用"}（下次对话生效）`);
     } catch (err) {
+      if (profileIdRef.current !== targetId) return;
       onNotify(`切换 MCP 失败: ${String(err)}`, true);
     } finally {
-      setBusyKey(null);
+      if (profileIdRef.current === targetId) setBusyKey(null);
     }
   };
 
   const handleRemoveMcp = async (name: string) => {
+    const targetId = profileId;
     setBusyKey(`mcp:${name}`);
     try {
       const next = await invoke<PluginsStateResponse>("vm_agent_remove_mcp", {
-        profileId,
+        profileId: targetId,
         name,
       });
+      if (profileIdRef.current !== targetId) return;
       setState(next);
       onNotify(`已移除 MCP 服务：${name}`);
     } catch (err) {
+      if (profileIdRef.current !== targetId) return;
       onNotify(`移除 MCP 失败: ${String(err)}`, true);
     } finally {
-      setBusyKey(null);
+      if (profileIdRef.current === targetId) setBusyKey(null);
     }
   };
 
   const handleAddMcp = async () => {
+    const targetId = profileId;
     setBusyKey("mcp:add");
     try {
       const next = await invoke<PluginsStateResponse>("vm_agent_add_mcp", {
-        profileId,
+        profileId: targetId,
         name: mcpName.trim(),
         transport: mcpTransport,
         command: mcpTransport === "stdio" ? mcpCommand.trim() : undefined,
         args: mcpTransport === "stdio" ? mcpArgs.trim() : undefined,
         url: mcpTransport !== "stdio" ? mcpUrl.trim() : undefined,
       });
+      if (profileIdRef.current !== targetId) return;
       setState(next);
       setMcpName("");
       setMcpArgs("");
@@ -268,9 +300,10 @@ export function OfficialPluginsView({
       setModalMode(null);
       onNotify("已保存 MCP 服务到虚拟机 ~/.claude.json");
     } catch (err) {
+      if (profileIdRef.current !== targetId) return;
       onNotify(`添加 MCP 失败: ${String(err)}`, true);
     } finally {
-      setBusyKey(null);
+      if (profileIdRef.current === targetId) setBusyKey(null);
     }
   };
 
@@ -280,23 +313,27 @@ export function OfficialPluginsView({
   ) => {
     const cleanTarget = target.trim();
     if (!cleanTarget) return;
+    const targetId = profileId;
     setBusyKey(`plugin:${action}:${cleanTarget}`);
     try {
       const res = await invoke<{ ok?: boolean; output?: string; state?: PluginsStateResponse }>(
         "vm_agent_plugin_cli",
-        { profileId, action, target: cleanTarget },
+        { profileId: targetId, action, target: cleanTarget },
       );
+      if (profileIdRef.current !== targetId) return;
       if (res.state) setState(res.state);
       else await loadPlugins();
+      if (profileIdRef.current !== targetId) return;
       if (action === "install") {
         setPluginSpec("");
         setModalMode(null);
       }
       onNotify(res.output ? res.output.split("\n")[0].slice(0, 100) : `插件操作 ${action} 已完成`);
     } catch (err) {
+      if (profileIdRef.current !== targetId) return;
       onNotify(`插件操作失败: ${String(err)}`, true);
     } finally {
-      setBusyKey(null);
+      if (profileIdRef.current === targetId) setBusyKey(null);
     }
   };
 
@@ -686,9 +723,9 @@ export function OfficialPluginsView({
                 </div>
               ))}
 
-            {((showMcp && visibleMcps.length === 0) &&
-              (showPlugins && visiblePlugins.length === 0) &&
-              (showSkills && visibleSkills.length === 0)) && (
+            {(!showMcp || visibleMcps.length === 0) &&
+              (!showPlugins || visiblePlugins.length === 0) &&
+              (!showSkills || visibleSkills.length === 0) && (
               <div className="py-6 text-[13px] text-[#8A8A86]">没有匹配的已安装外挂程式。</div>
             )}
           </div>
@@ -884,7 +921,7 @@ export function OfficialPluginsView({
                 value={pluginSpec}
                 onChange={(e) => setPluginSpec(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && pluginSpec.trim()) {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && pluginSpec.trim()) {
                     void handlePluginAction("install", pluginSpec);
                   }
                 }}

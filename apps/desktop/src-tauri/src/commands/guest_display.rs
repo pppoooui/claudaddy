@@ -13,6 +13,7 @@ fn desktop_route_allowed(state: &AppState, profile: &claudaddy_core::ProfileConf
 
 #[tauri::command]
 async fn guest_display(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
@@ -20,6 +21,13 @@ async fn guest_display(
 ) -> Result<(String, String), String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
+
+    let label = window.label();
+    let expected_desktop = format!("desktop-{profile_id}");
+    if label != "main" && !label.starts_with("workspace-") && label != expected_desktop {
+        return Err(format!("当前窗口 ({label}) 无权启动此虚拟机的访客桌面"));
+    }
+
     let profile = state
         .store
         .load_profile(&profile_id)
@@ -40,7 +48,7 @@ async fn guest_display(
         .await
         .is_none()
     {
-        start_profile_vm(app, state.clone(), profile_id.clone()).await?;
+        start_profile_vm_inner(app, &state, profile_id.clone()).await?;
     }
     let active = state.vm_backend.active_mounts(&profile_id).await;
     if active.is_none() || mounts_pending_restart(active.as_deref(), &mounts) {
@@ -60,21 +68,14 @@ async fn guest_display(
             .vm_backend
             .update_static_proxy(&profile_id, runtime.static_proxy)
             .await;
-        std::fs::write(
-            state
-                .store
-                .paths()
-                .profile_vm_dir(&profile_id)
-                .join("official-display"),
-            b"",
-        )
-        .map_err(|e| e.to_string())?;
     }
     let endpoint = state
         .vm_backend
         .host_agent_endpoint(&profile_id)
         .await
         .ok_or("VM 未就绪")?;
+    let vm_dir = state.store.paths().profile_vm_dir(&profile_id);
+    let ssh_dir = vm_dir.join("ssh");
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let script = tmp.path().join("ssh.py");
     let guest = tmp.path().join("guest.sh");
@@ -88,21 +89,21 @@ async fn guest_display(
             .collect::<String>()
     );
     let mut child = tokio::process::Command::new("/usr/bin/python3")
-        .arg(script)
-        .args([&alias, &folder])
-        .arg(guest)
+        .arg(&script)
+        .arg(&alias)
+        .arg(&ssh_dir)
+        .arg(&folder)
+        .arg(&guest)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .stdout(Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| e.to_string())?;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(&endpoint).unwrap())
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = serde_json::to_vec(&endpoint).map_err(|e| e.to_string())?;
+        stdin.write_all(&payload).await.map_err(|e| e.to_string())?;
+    }
     let result = child.wait_with_output().await.map_err(|e| e.to_string())?;
     if !result.status.success() {
         let errors = String::from_utf8_lossy(&result.stderr);
@@ -126,7 +127,13 @@ async fn guest_display(
         listener.local_addr().map_err(|e| e.to_string())?,
         path
     );
-    tokio::spawn(async move {
+
+    // Mark official-display ONLY after guest desktop startup & local listener succeed.
+    std::fs::create_dir_all(&vm_dir).map_err(|e| e.to_string())?;
+    std::fs::write(vm_dir.join("official-display"), b"").map_err(|e| e.to_string())?;
+
+    let ssh_config = ssh_dir.join("config");
+    let handle = tokio::spawn(async move {
         use futures_util::{SinkExt, StreamExt};
         use tokio::io::AsyncReadExt;
         use tokio_tungstenite::tungstenite::{
@@ -157,6 +164,8 @@ async fn guest_display(
         };
         drop(listener);
         let Ok(mut ssh) = tokio::process::Command::new("/usr/bin/ssh")
+            .arg("-F")
+            .arg(&ssh_config)
             .args([
                 "-oBatchMode=yes",
                 &alias,
@@ -170,16 +179,57 @@ async fn guest_display(
             return;
         };
         let (mut sink, mut stream) = ws.split();
-        let mut input = ssh.stdin.take().unwrap();
-        let mut output = ssh.stdout.take().unwrap();
-        tokio::select! {
-        _=async {while let Some(Ok(Message::Binary(data)))=stream.next().await{
-        if input.write_all(&data).await.is_err(){break}
-        }}=>{},
-        _=async {let mut buffer=vec![0;65536];while let Ok(n)=output.read(&mut buffer).await{
-        if n==0||sink.send(Message::binary(buffer[..n].to_vec())).await.is_err(){break}
-        }}=>{}
+        let Some(mut input) = ssh.stdin.take() else {
+            return;
+        };
+        let Some(mut output) = ssh.stdout.take() else {
+            return;
+        };
+        let mut buffer = vec![0u8; 65536];
+        loop {
+            tokio::select! {
+                ws_msg = stream.next() => {
+                    match ws_msg {
+                        Some(Ok(Message::Binary(data))) => {
+                            if input.write_all(&data).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            if sink.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_)))
+                        | Some(Ok(Message::Text(_)))
+                        | Some(Ok(Message::Frame(_))) => {
+                            continue;
+                        }
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            break;
+                        }
+                    }
+                }
+                read_res = output.read(&mut buffer) => {
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sink.send(Message::binary(buffer[..n].to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
+
+    {
+        let mut tasks = state.guest_display_tasks.lock().await;
+        if let Some(old) = tasks.insert(profile_id, handle) {
+            old.abort();
+        }
+    }
+
     Ok((url, folder))
 }

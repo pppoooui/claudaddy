@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use claudaddy_core::{AppPaths, ProfileConfig, ResolvedProjectMount};
+use claudaddy_core::{
+    AppPaths, ProfileConfig, ResolvedProjectMount, is_vm_lock_held, validate_hostname,
+    validate_locale, validate_machine_id, validate_profile_id, validate_timezone,
+};
 #[cfg(unix)]
 use claudaddy_gateway::{HostForwardSpec, RunningUnixGateway, ZeroLeakGatewayConfig};
 use serde::{Deserialize, Serialize};
@@ -24,7 +27,7 @@ mod console;
 mod guest_config;
 
 use guest_config::{
-    HelperLaunchConfig, HelperSharedDir, generate_agent_token, write_guest_config_bundle,
+    HelperLaunchConfig, HelperSharedDir, generate_agent_token, sh_quote, write_guest_config_bundle,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,8 +57,8 @@ struct RunningMacVm {
     memory_mb: u64,
     active_mounts: Vec<ResolvedProjectMount>,
     watchdog_handle: Option<tokio::task::JoinHandle<()>>,
-    bridge_handle: Option<tokio::task::JoinHandle<()>>,
-    bridge_socket_path: Option<PathBuf>,
+    #[cfg(unix)]
+    bridge_handle: Option<apple_bridge_server::AppleBridgeHandle>,
 }
 
 /// Real macOS Apple Silicon backend driving Apple `Virtualization.framework` via
@@ -64,6 +67,7 @@ pub struct MacVzBackend {
     paths: AppPaths,
     helper_binary: Option<PathBuf>,
     instances: Arc<Mutex<HashMap<String, RunningMacVm>>>,
+    profile_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Default for MacVzBackend {
@@ -78,7 +82,22 @@ impl MacVzBackend {
             paths,
             helper_binary,
             instances: Arc::new(Mutex::new(HashMap::new())),
+            profile_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    fn profile_lock(&self, profile_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .profile_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.entry(profile_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn is_external_vm_running(&self, profile_id: &str) -> bool {
+        is_vm_lock_held(&self.paths.profile_vm_lock_path(profile_id)).unwrap_or(false)
     }
 
     pub fn resolve_helper_binary(&self) -> Option<PathBuf> {
@@ -100,9 +119,13 @@ impl MacVzBackend {
                 }
             }
         }
-        let dev_path = PathBuf::from("platform/macos-vz-helper/.build/release/claudaddy-vz-helper");
-        if dev_path.exists() {
-            return Some(dev_path);
+        #[cfg(debug_assertions)]
+        {
+            let dev_path =
+                PathBuf::from("platform/macos-vz-helper/.build/release/claudaddy-vz-helper");
+            if dev_path.exists() {
+                return Some(dev_path);
+            }
         }
         None
     }
@@ -217,6 +240,38 @@ impl MacVzBackend {
     }
 }
 
+async fn cleanup_dead_vm(mut dead: RunningMacVm) {
+    if let Some(wd) = dead.watchdog_handle.take() {
+        wd.abort();
+    }
+    #[cfg(unix)]
+    {
+        if let Some(bh) = dead.bridge_handle.take() {
+            bh.stop();
+            drop(bh);
+        }
+        dead.gateway.shutdown().await;
+    }
+    let _ = fs::remove_file(&dead.status_file);
+}
+
+fn validate_cmdline_workdir(workdir: &str) -> VmResult<()> {
+    if workdir.is_empty() {
+        return Ok(());
+    }
+    if workdir.len() > 128
+        || workdir.contains("..")
+        || !workdir
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(VmError::Runtime(format!(
+            "unsafe claudaddy_workdir for kernel cmdline: '{workdir}'"
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl VmBackend for MacVzBackend {
     fn backend_name(&self) -> &'static str {
@@ -224,8 +279,20 @@ impl VmBackend for MacVzBackend {
     }
 
     async fn provision(&self, profile: &ProfileConfig, base_image: &Path) -> VmResult<()> {
+        validate_profile_id(&profile.id).map_err(|e| VmError::Runtime(e.to_string()))?;
+        let _profile_guard = self.profile_lock(&profile.id).lock_owned().await;
         let dst = self.profile_disk_path(&profile.id);
-        let method = clone_disk_image(base_image, &dst)?;
+        if dst.exists() {
+            return Err(VmError::Runtime(format!(
+                "VM disk already exists at {}; refusing to overwrite",
+                dst.display()
+            )));
+        }
+        let src = base_image.to_path_buf();
+        let dst_clone = dst.clone();
+        let method = tokio::task::spawn_blocking(move || clone_disk_image(&src, &dst_clone))
+            .await
+            .map_err(|e| VmError::Runtime(format!("disk clone task failed: {e}")))??;
         info!(
             profile = %profile.id,
             dst = %dst.display(),
@@ -236,6 +303,8 @@ impl VmBackend for MacVzBackend {
     }
 
     async fn start(&self, profile: &ProfileConfig, mounts: &[MountSpec]) -> VmResult<VmStatus> {
+        validate_profile_id(&profile.id).map_err(|e| VmError::Runtime(e.to_string()))?;
+
         #[cfg(not(unix))]
         {
             let _ = (profile, mounts);
@@ -249,23 +318,41 @@ impl VmBackend for MacVzBackend {
             use std::os::unix::io::AsRawFd;
             use std::os::unix::net::UnixDatagram;
 
-            let mut guard = self.instances.lock().await;
-            if let Some(existing) = guard.get_mut(&profile.id)
-                && matches!(existing.child.try_wait(), Ok(None))
-            {
-                return Ok(VmStatus {
-                    profile_id: profile.id.clone(),
-                    backend: self.backend_name().into(),
-                    state: VmState::Running,
-                    exit_ip: existing.exit_ip.clone(),
-                    timezone: existing.timezone.clone(),
-                    chromium_cdp_port: existing.cdp_port,
-                    claude_cli_version: None,
-                    cpu_percent: None,
-                    memory_used_mb: None,
-                    memory_limit_mb: Some(existing.memory_mb),
-                    vcpu_count: Some(existing.cpus),
-                });
+            let _profile_guard = self.profile_lock(&profile.id).lock_owned().await;
+
+            // Briefly inspect/remove existing instance under map lock without blocking other VMs.
+            let dead_existing = {
+                let mut guard = self.instances.lock().await;
+                if let Some(existing) = guard.get_mut(&profile.id) {
+                    if matches!(existing.child.try_wait(), Ok(None)) {
+                        return Ok(VmStatus {
+                            profile_id: profile.id.clone(),
+                            backend: self.backend_name().into(),
+                            state: VmState::Running,
+                            exit_ip: existing.exit_ip.clone(),
+                            timezone: existing.timezone.clone(),
+                            chromium_cdp_port: existing.cdp_port,
+                            claude_cli_version: None,
+                            cpu_percent: None,
+                            memory_used_mb: None,
+                            memory_limit_mb: Some(existing.memory_mb),
+                            vcpu_count: Some(existing.cpus),
+                        });
+                    }
+                    guard.remove(&profile.id)
+                } else {
+                    None
+                }
+            };
+            if let Some(dead) = dead_existing {
+                cleanup_dead_vm(dead).await;
+            }
+
+            if self.is_external_vm_running(&profile.id) {
+                return Err(VmError::Runtime(format!(
+                    "VM '{}' is already running in another process (vm/vm.lock is held); refusing to double-boot rootfs",
+                    profile.id
+                )));
             }
 
             // Reject duplicate guest mount tags before starting the hypervisor.
@@ -294,8 +381,64 @@ impl VmBackend for MacVzBackend {
 
             let disk_path = self.profile_disk_path(&profile.id);
             if !disk_path.exists() {
-                clone_disk_image(std::path::Path::new(&img_status.rootfs_path), &disk_path)?;
+                let src_rootfs = PathBuf::from(&img_status.rootfs_path);
+                let dst_disk = disk_path.clone();
+                tokio::task::spawn_blocking(move || clone_disk_image(&src_rootfs, &dst_disk))
+                    .await
+                    .map_err(|e| VmError::Runtime(format!("disk clone task failed: {e}")))??;
             }
+
+            let mut fp = profile.fingerprint.clone();
+            fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
+            let tz = fp.timezone.clone();
+            let lang = fp.locale.clone();
+
+            // Strictly re-validate fingerprint fields before interpolating into Linux kernel cmdline.
+            if !validate_timezone(&tz) {
+                return Err(VmError::Runtime(format!(
+                    "invalid timezone '{tz}' for kernel cmdline"
+                )));
+            }
+            if !validate_locale(&lang) {
+                return Err(VmError::Runtime(format!(
+                    "invalid locale '{lang}' for kernel cmdline"
+                )));
+            }
+            if !validate_hostname(&fp.hostname) {
+                return Err(VmError::Runtime(format!(
+                    "invalid hostname '{}' for kernel cmdline",
+                    fp.hostname
+                )));
+            }
+            if !validate_machine_id(&fp.machine_id) {
+                return Err(VmError::Runtime(format!(
+                    "invalid machine_id '{}' for kernel cmdline",
+                    fp.machine_id
+                )));
+            }
+
+            let shared_dirs: Vec<HelperSharedDir> = mounts
+                .iter()
+                .map(|m| HelperSharedDir {
+                    host_path: m.host_path.display().to_string(),
+                    guest_name: m.guest_tag.clone(),
+                    read_only: m.read_only,
+                })
+                .collect();
+            let active_mounts: Vec<ResolvedProjectMount> = mounts
+                .iter()
+                .map(|m| ResolvedProjectMount {
+                    host_path: m.host_path.display().to_string(),
+                    guest_name: m.guest_tag.clone(),
+                    guest_path: m.guest_mount_point.clone(),
+                })
+                .collect();
+
+            let first_workdir = shared_dirs
+                .first()
+                .map(|d| d.guest_name.clone())
+                .unwrap_or_default();
+            validate_cmdline_workdir(&first_workdir)?;
 
             let (host_sock, guest_sock) = UnixDatagram::pair()
                 .map_err(|e| VmError::Runtime(format!("socketpair failed: {e}")))?;
@@ -325,103 +468,109 @@ impl VmBackend for MacVzBackend {
             let agent_token = generate_agent_token();
 
             let guest_fd = guest_sock.as_raw_fd();
-            console::prepare_inherited_net_fd(guest_fd);
+            console::prepare_net_socket_buffers(guest_fd);
 
-            let mut fp = profile.fingerprint.clone();
-            fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
-            let tz = fp.timezone.clone();
-            let lang = fp.locale.clone();
-
-            let shared_dirs: Vec<HelperSharedDir> = mounts
-                .iter()
-                .map(|m| HelperSharedDir {
-                    host_path: m.host_path.display().to_string(),
-                    guest_name: m.guest_tag.clone(),
-                    read_only: m.read_only,
-                })
-                .collect();
-            let active_mounts: Vec<ResolvedProjectMount> = mounts
-                .iter()
-                .map(|m| ResolvedProjectMount {
-                    host_path: m.host_path.display().to_string(),
-                    guest_name: m.guest_tag.clone(),
-                    guest_path: m.guest_mount_point.clone(),
-                })
-                .collect();
-
-            let first_workdir = shared_dirs
-                .first()
-                .map(|d| d.guest_name.as_str())
-                .unwrap_or("");
-
+            // Launch helper and bridge; if any step fails after gateway/bridge start, cleanly
+            // tear down both so no ports or sockets leak.
             let vm_dir = self.paths.profile_vm_dir(&profile.id);
             let guest_cfg_dir = vm_dir.join("guest-config");
             let shared_claude_dir = self.paths.shared_claude_dir();
-            fs::create_dir_all(&guest_cfg_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
-            fs::create_dir_all(&shared_claude_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
-
-            write_guest_config_bundle(&guest_cfg_dir, profile, &fp, &agent_token, first_workdir)?;
-
-            // Wire real Apple Host Bridge Unix socket server when enabled for this profile
-            let (bridge_socket_path, bridge_handle) = if profile.vm.apple_bridge_enabled {
-                let sock_path = vm_dir.join("apple-bridge.sock");
-                let handle = apple_bridge_server::spawn_apple_bridge_server(
-                    &sock_path,
-                    profile.id.clone(),
-                    mounts,
-                )?;
-                (Some(sock_path), Some(handle))
-            } else {
-                (None, None)
-            };
-
             let config_path = vm_dir.join("launch.json");
             let status_file = vm_dir.join("status.json");
             let efi_vars_path = vm_dir.join("efi-vars.bin");
             let machine_id_path = vm_dir.join("machine-id.bin");
 
-            let helper_cfg = HelperLaunchConfig {
-                profile_id: profile.id.clone(),
-                boot_mode: img_status.boot_mode.clone(),
-                kernel_path: (img_status.boot_mode == "linux").then_some(img_status.kernel_path),
-                initrd_path: (img_status.boot_mode == "linux").then_some(img_status.initrd_path),
-                efi_vars_path: efi_vars_path.display().to_string(),
-                machine_id_path: machine_id_path.display().to_string(),
-                disk_path: disk_path.display().to_string(),
-                cmdline: (img_status.boot_mode == "linux").then(|| {
-                    format!(
-                        "console=hvc0 root=/dev/vda1 rw fastboot arm64.nosme arm64.nosve net.ifnames=0 claudaddy_proxy_port={} claudaddy_tz={} claudaddy_lang={} claudaddy_workdir={}",
-                        profile.proxy_port, tz, lang, first_workdir
-                    )
-                }),
-                cpus: profile.vm.cpus,
-                memory_mb: profile.vm.memory_mb,
-                net_socket_fd: Some(guest_fd),
-                mac_address: Some(fp.mac_address.clone()),
-                shared_dirs,
-                guest_config_dir: guest_cfg_dir.display().to_string(),
-                shared_claude_dir: shared_claude_dir.display().to_string(),
-                status_file_path: status_file.display().to_string(),
-                apple_bridge_socket_path: bridge_socket_path
-                    .as_ref()
-                    .map(|p| p.display().to_string()),
-            };
+            let mut bridge_handle: Option<apple_bridge_server::AppleBridgeHandle> = None;
 
-            let cfg_bytes = serde_json::to_vec_pretty(&helper_cfg)
-                .map_err(|e| VmError::Runtime(e.to_string()))?;
-            fs::write(&config_path, cfg_bytes).map_err(|e| VmError::Runtime(e.to_string()))?;
+            let launch_res: VmResult<Child> = (|| {
+                fs::create_dir_all(&guest_cfg_dir).map_err(|e| VmError::Runtime(e.to_string()))?;
+                fs::create_dir_all(&shared_claude_dir)
+                    .map_err(|e| VmError::Runtime(e.to_string()))?;
 
-            let mut child = Command::new(&helper)
-                .arg("--config")
-                .arg(&config_path)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| VmError::Runtime(format!("failed to launch vz helper: {e}")))?;
+                write_guest_config_bundle(
+                    &guest_cfg_dir,
+                    profile,
+                    &fp,
+                    &agent_token,
+                    &first_workdir,
+                )?;
+
+                if profile.vm.apple_bridge_enabled {
+                    let sock_path = apple_bridge_server::compute_short_bridge_socket_path(
+                        self.paths.data_dir(),
+                        &profile.id,
+                    )?;
+                    let handle = apple_bridge_server::spawn_apple_bridge_server(
+                        &sock_path,
+                        profile.id.clone(),
+                        mounts,
+                    )?;
+                    bridge_handle = Some(handle);
+                }
+
+                let helper_cfg = HelperLaunchConfig {
+                    profile_id: profile.id.clone(),
+                    boot_mode: img_status.boot_mode.clone(),
+                    kernel_path: (img_status.boot_mode == "linux")
+                        .then_some(img_status.kernel_path),
+                    initrd_path: (img_status.boot_mode == "linux")
+                        .then_some(img_status.initrd_path),
+                    efi_vars_path: efi_vars_path.display().to_string(),
+                    machine_id_path: machine_id_path.display().to_string(),
+                    disk_path: disk_path.display().to_string(),
+                    cmdline: (img_status.boot_mode == "linux").then(|| {
+                        format!(
+                            "console=hvc0 root=/dev/vda1 rw fastboot arm64.nosme arm64.nosve net.ifnames=0 claudaddy_proxy_port={} claudaddy_tz={} claudaddy_lang={} claudaddy_workdir={}",
+                            profile.proxy_port, tz, lang, first_workdir
+                        )
+                    }),
+                    cpus: profile.vm.cpus,
+                    memory_mb: profile.vm.memory_mb,
+                    net_socket_fd: Some(guest_fd),
+                    mac_address: Some(fp.mac_address.clone()),
+                    shared_dirs,
+                    guest_config_dir: guest_cfg_dir.display().to_string(),
+                    shared_claude_dir: shared_claude_dir.display().to_string(),
+                    status_file_path: status_file.display().to_string(),
+                    apple_bridge_socket_path: bridge_handle
+                        .as_ref()
+                        .map(|h| h.socket_path().display().to_string()),
+                };
+
+                let cfg_bytes = serde_json::to_vec_pretty(&helper_cfg)
+                    .map_err(|e| VmError::Runtime(e.to_string()))?;
+                fs::write(&config_path, cfg_bytes)
+                    .map_err(|e| VmError::Runtime(e.to_string()))?;
+
+                let mut cmd = Command::new(&helper);
+                cmd.arg("--config")
+                    .arg(&config_path)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                // Clear FD_CLOEXEC ONLY in the forked child immediately before exec so sibling
+                // processes never inherit this VM's raw L2 Ethernet socket.
+                unsafe {
+                    cmd.pre_exec(move || console::clear_cloexec_in_pre_exec(guest_fd));
+                }
+                cmd.spawn()
+                    .map_err(|e| VmError::Runtime(format!("failed to launch vz helper: {e}")))
+            })();
 
             drop(guest_sock);
+
+            let mut child = match launch_res {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(bh) = bridge_handle.take() {
+                        bh.stop();
+                        drop(bh);
+                    }
+                    gateway.shutdown().await;
+                    return Err(e);
+                }
+            };
 
             let channels = console::attach_console_pumps(&mut child, profile.id.clone());
             let watchdog_handle = bound_agent_port.map(|agent_port| {
@@ -433,28 +582,30 @@ impl VmBackend for MacVzBackend {
                 )
             });
 
-            guard.insert(
-                profile.id.clone(),
-                RunningMacVm {
-                    child,
-                    gateway,
-                    console_tx: channels.tx,
-                    console_out: channels.out,
-                    console_scrollback: channels.scrollback,
-                    exit_ip: profile.static_proxy.last_exit_ip.clone(),
-                    timezone: Some(tz.clone()),
-                    cdp_port: bound_cdp_port,
-                    agent_port: bound_agent_port,
-                    agent_token,
-                    status_file,
-                    cpus: profile.vm.cpus,
-                    memory_mb: profile.vm.memory_mb,
-                    active_mounts,
-                    watchdog_handle,
-                    bridge_handle,
-                    bridge_socket_path,
-                },
-            );
+            {
+                let mut guard = self.instances.lock().await;
+                guard.insert(
+                    profile.id.clone(),
+                    RunningMacVm {
+                        child,
+                        gateway,
+                        console_tx: channels.tx,
+                        console_out: channels.out,
+                        console_scrollback: channels.scrollback,
+                        exit_ip: profile.static_proxy.last_exit_ip.clone(),
+                        timezone: Some(tz.clone()),
+                        cdp_port: bound_cdp_port,
+                        agent_port: bound_agent_port,
+                        agent_token,
+                        status_file,
+                        cpus: profile.vm.cpus,
+                        memory_mb: profile.vm.memory_mb,
+                        active_mounts,
+                        watchdog_handle,
+                        bridge_handle,
+                    },
+                );
+            }
 
             Ok(VmStatus {
                 profile_id: profile.id.clone(),
@@ -473,17 +624,24 @@ impl VmBackend for MacVzBackend {
     }
 
     async fn stop(&self, profile_id: &str) -> VmResult<()> {
-        let mut guard = self.instances.lock().await;
-        if let Some(mut running) = guard.remove(profile_id) {
+        validate_profile_id(profile_id).map_err(|e| VmError::Runtime(e.to_string()))?;
+        let _profile_guard = self.profile_lock(profile_id).lock_owned().await;
+
+        let running = {
+            let mut guard = self.instances.lock().await;
+            guard.remove(profile_id)
+        };
+
+        if let Some(mut running) = running {
             if let Some(wd) = running.watchdog_handle.take() {
                 wd.abort();
             }
-            if let Some(bh) = running.bridge_handle.take() {
-                bh.abort();
-            }
             #[cfg(unix)]
             {
-                apple_bridge_server::cleanup_bridge_socket(running.bridge_socket_path.as_ref());
+                if let Some(bh) = running.bridge_handle.take() {
+                    bh.stop();
+                    drop(bh);
+                }
                 let _ = running
                     .console_tx
                     .send(b"\x03\nsync && poweroff\n".to_vec())
@@ -510,45 +668,58 @@ impl VmBackend for MacVzBackend {
     }
 
     async fn status(&self, profile_id: &str) -> VmResult<VmStatus> {
-        let mut guard = self.instances.lock().await;
-        let mut exited = false;
-        if let Some(running) = guard.get_mut(profile_id) {
-            let still_alive = match running.child.try_wait() {
-                Ok(None) => true,
-                Ok(Some(_)) | Err(_) => {
-                    warn!(profile = %profile_id, "vz helper process exited");
-                    false
+        validate_profile_id(profile_id).map_err(|e| VmError::Runtime(e.to_string()))?;
+
+        let dead_vm = {
+            let mut guard = self.instances.lock().await;
+            if let Some(running) = guard.get_mut(profile_id) {
+                let still_alive = match running.child.try_wait() {
+                    Ok(None) => true,
+                    Ok(Some(_)) | Err(_) => {
+                        warn!(profile = %profile_id, "vz helper process exited");
+                        false
+                    }
+                };
+                if still_alive {
+                    return Ok(VmStatus {
+                        profile_id: profile_id.to_string(),
+                        backend: self.backend_name().into(),
+                        state: VmState::Running,
+                        exit_ip: running.exit_ip.clone(),
+                        timezone: running.timezone.clone(),
+                        chromium_cdp_port: running.cdp_port,
+                        claude_cli_version: None,
+                        cpu_percent: None,
+                        memory_used_mb: None,
+                        memory_limit_mb: Some(running.memory_mb),
+                        vcpu_count: Some(running.cpus),
+                    });
                 }
-            };
-            if still_alive {
-                return Ok(VmStatus {
-                    profile_id: profile_id.to_string(),
-                    backend: self.backend_name().into(),
-                    state: VmState::Running,
-                    exit_ip: running.exit_ip.clone(),
-                    timezone: running.timezone.clone(),
-                    chromium_cdp_port: running.cdp_port,
-                    claude_cli_version: None,
-                    cpu_percent: None,
-                    memory_used_mb: None,
-                    memory_limit_mb: Some(running.memory_mb),
-                    vcpu_count: Some(running.cpus),
-                });
+                guard.remove(profile_id)
+            } else {
+                None
             }
-            exited = true;
+        };
+
+        if let Some(dead) = dead_vm {
+            cleanup_dead_vm(dead).await;
         }
-        if exited && let Some(mut dead) = guard.remove(profile_id) {
-            if let Some(wd) = dead.watchdog_handle.take() {
-                wd.abort();
-            }
-            if let Some(bh) = dead.bridge_handle.take() {
-                bh.abort();
-            }
-            #[cfg(unix)]
-            {
-                apple_bridge_server::cleanup_bridge_socket(dead.bridge_socket_path.as_ref());
-                dead.gateway.shutdown().await;
-            }
+
+        // Detect still-running orphan VM held by another process via cross-process vm/vm.lock.
+        if self.is_external_vm_running(profile_id) {
+            return Ok(VmStatus {
+                profile_id: profile_id.to_string(),
+                backend: self.backend_name().into(),
+                state: VmState::Running,
+                exit_ip: None,
+                timezone: None,
+                chromium_cdp_port: None,
+                claude_cli_version: None,
+                cpu_percent: None,
+                memory_used_mb: None,
+                memory_limit_mb: None,
+                vcpu_count: None,
+            });
         }
 
         let disk_exists = self.profile_disk_path(profile_id).exists();
@@ -572,10 +743,12 @@ impl VmBackend for MacVzBackend {
     }
 
     async fn exec_in_guest(&self, profile_id: &str, cmd: &[String]) -> VmResult<GuestExecResult> {
+        validate_profile_id(profile_id).map_err(|e| VmError::Runtime(e.to_string()))?;
         if cmd.is_empty() {
             return Err(VmError::Runtime("empty command".into()));
         }
-        let line = format!("{}\n", cmd.join(" "));
+        let quoted: Vec<String> = cmd.iter().map(|arg| sh_quote(arg)).collect();
+        let line = format!("{}\n", quoted.join(" "));
         self.write_console(profile_id, line.as_bytes()).await?;
         Ok(GuestExecResult {
             exit_code: 0,

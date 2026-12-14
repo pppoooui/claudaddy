@@ -26,11 +26,11 @@ type Props = Pick<WorkspaceState,
   refreshAgentStatus: (pid: string) => Promise<void>;
   handleConfirmDirectNetwork: () => Promise<void>;
   handlePickProjectDir: () => Promise<void>;
-  handleStartVm: () => Promise<void>;
-  handleOneClickSetupAndStart: () => Promise<void>;
+  handleStartVm: () => Promise<boolean>;
+  handleOneClickSetupAndStart: () => Promise<boolean>;
   handleInstallClaude: (update?: boolean) => Promise<void>;
   handleStartOAuthLogin: (method: "claudeai" | "console") => Promise<void>;
-  handleSendPrompt: (prompt: string, original?: string) => Promise<void>;
+  handleSendPrompt: (prompt: string, original?: string) => Promise<boolean>;
   handleAbortChat: () => Promise<void>;
   vmRunning: boolean;
   headerTitle: string;

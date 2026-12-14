@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type {
   ImageDownloadProgress,
   ProfileView
@@ -9,7 +9,7 @@ import type { WorkspaceState } from "./useWorkspaceState";
 import { ALL_TIMEZONE_OPTIONS, isUtcPlusEightTimezone } from "./workspaceOptions";
 
 type Props = Pick<WorkspaceState,
-  "setBoot" | "activeId" | "setSelectedDir" | "setProxyEnabled"
+  "currentProfile" | "setBoot" | "activeId" | "setSelectedDir" | "setProxyEnabled"
   | "setProxySpecInput" | "setKillSwitch" | "setDirectNetStep" | "setProbeResult"
   | "setTransProvider" | "setTransBaseUrl" | "setTransModel" | "setUpstreamLang"
   | "setTransLang" | "setTransKeyInput" | "setVmCpus" | "setUtcEightConfirmed"
@@ -22,22 +22,37 @@ type Props = Pick<WorkspaceState,
   handleSelectDirectory: (dir: string | null) => void;
   activeProfile: ProfileView | null;
   loadBootstrap: () => Promise<void>;
-  refreshRuntime: (pid: string) => Promise<void>;
+  refreshRuntime: (pid: string, options?: { force?: boolean }) => Promise<void>;
 };
 
-export function useProfileFormSync({ setBoot, activeId, setSelectedDir, handleSelectDirectory, setProxyEnabled, setProxySpecInput, setKillSwitch, setDirectNetStep,
+export function useProfileFormSync({ currentProfile, setBoot, activeId, setSelectedDir, handleSelectDirectory, setProxyEnabled, setProxySpecInput, setKillSwitch, setDirectNetStep,
   setProbeResult, setTransProvider, setTransBaseUrl, setTransModel, setUpstreamLang, setTransLang,
   setTransKeyInput, setVmCpus, setUtcEightConfirmed, setPendingUtc8, setTzStep, setCustomTzMode,
   setVmMemoryMb, setAppleBridgeEnabled, setFpTimezone, setFpLocale, setFpAcceptLang, setFpHostname,
   setFpMac, setFpMachineId, setFpUserAgent, setFpWidth, setFpHeight, setFpDpr, setDownloadProgress,
   setBridgeTestOutput, notify, activeProfile, loadBootstrap, refreshRuntime, }: Props) {
+  const lastSyncedProfileIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     loadBootstrap();
   }, [loadBootstrap]);
 
-  // Sync form states when active profile changes
+  // Sync form states & reset temporary UI state ONLY when switching to a different VM profile.
+  // Same-profile refreshes (e.g., background probe or cross-window updates) preserve unsaved
+  // form drafts, probeResult, and 2-step confirmation state.
   useEffect(() => {
     if (!activeProfile) return;
+
+    setSelectedDir((prev) => {
+      if (prev && activeProfile.shared_dirs.includes(prev)) return prev;
+      return activeProfile.shared_dirs[0] ?? null;
+    });
+
+    if (lastSyncedProfileIdRef.current === activeProfile.id) {
+      return;
+    }
+    lastSyncedProfileIdRef.current = activeProfile.id;
+
     setProxyEnabled(activeProfile.static_proxy_enabled);
     setProxySpecInput("");
     setKillSwitch(activeProfile.kill_switch);
@@ -77,14 +92,7 @@ export function useProfileFormSync({ setBoot, activeId, setSelectedDir, handleSe
     setFpDpr(activeProfile.fingerprint.device_scale_factor);
     setBridgeTestOutput(null);
 
-    setSelectedDir((prev) => {
-      if (prev && activeProfile.shared_dirs.includes(prev)) return prev;
-      return activeProfile.shared_dirs[0] ?? null;
-    });
-
-    refreshRuntime(activeProfile.id);
-    const interval = setInterval(() => refreshRuntime(activeProfile.id), 3500);
-    return () => clearInterval(interval);
+    void refreshRuntime(activeProfile.id, { force: true });
   }, [activeProfile, refreshRuntime]);
 
   // Listen to native macOS folder drag-and-drop & base image download progress
@@ -96,11 +104,12 @@ export function useProfileFormSync({ setBoot, activeId, setSelectedDir, handleSe
     listen<{ paths?: string[] }>("tauri://drag-drop", async (ev) => {
       if (disposed) return;
       const paths = ev.payload?.paths ?? [];
-      if (!activeId || paths.length === 0) return;
+      const targetProfileId = activeId;
+      if (!targetProfileId || paths.length === 0) return;
       for (const dirPath of paths) {
         try {
           const updated = await invoke<ProfileView>("add_project_dir", {
-            profileId: activeId,
+            profileId: targetProfileId,
             dirPath,
           });
           setBoot((b) =>
@@ -113,9 +122,12 @@ export function useProfileFormSync({ setBoot, activeId, setSelectedDir, handleSe
               }
               : b,
           );
-          if (disposed) return;
-          handleSelectDirectory(updated.shared_dirs.includes(dirPath) ? dirPath : updated.shared_dirs.at(-1) ?? null);
-          notify(`已授权项目目录: ${dirPath}`);
+          if (disposed || currentProfile.current !== targetProfileId) return;
+          const canonicalDir = updated.shared_dirs.includes(dirPath)
+            ? dirPath
+            : updated.project_mounts.at(-1)?.host_path ?? updated.shared_dirs.at(-1) ?? null;
+          handleSelectDirectory(canonicalDir);
+          notify(`已授权项目目录: ${canonicalDir ?? dirPath}`);
         } catch (err) {
           if (!disposed) notify(String(err), true);
         }

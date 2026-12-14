@@ -2,11 +2,11 @@ use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant as StdInstant;
+use std::time::{Duration as StdDuration, Instant as StdInstant};
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState};
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpProtocol, Ipv4Address,
     Ipv4Packet, UdpPacket,
@@ -35,9 +35,20 @@ pub const GATEWAY_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 1);
 pub const GUEST_IP: Ipv4Addr = Ipv4Addr::new(10, 200, 0, 2);
 pub const SUBNET_PREFIX: u8 = 24;
 
+const MAX_TCP_SOCKETS: usize = 256;
+const MAX_LISTENING_SOCKETS: usize = 64;
+const LISTENING_SOCKET_TTL: StdDuration = StdDuration::from_secs(15);
+const TCP_SOCKET_TIMEOUT_SECS: u64 = 60;
+const TCP_SOCKET_KEEPALIVE_SECS: u64 = 20;
+
 enum TcpBridge {
     /// Waiting for guest-initiated TCP handshake completion.
-    Listening { dst_ip: Ipv4Addr, dst_port: u16 },
+    Listening {
+        dst_ip: Ipv4Addr,
+        dst_port: u16,
+        created_at: StdInstant,
+        saw_syn_received: bool,
+    },
     /// Active bidirectional stream (either Guest -> Upstream Proxy, OR Host -> Guest CDP forward).
     Connected {
         to_peer: Option<mpsc::Sender<Vec<u8>>>,
@@ -47,6 +58,7 @@ enum TcpBridge {
         guest_half_closed: bool,
         is_egress: bool,
         opened_policy_epoch: u64,
+        policy_aborted: bool,
     },
 }
 
@@ -54,6 +66,7 @@ enum TcpBridge {
 pub struct ZeroLeakRouter {
     config: Arc<RwLock<ZeroLeakGatewayConfig>>,
     policy_epoch_tx: Arc<watch::Sender<u64>>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
     stats: Arc<GatewayStats>,
     dns: FakeDnsTable,
     device: VirtualEthDevice,
@@ -62,6 +75,23 @@ pub struct ZeroLeakRouter {
     tcp_bridges: HashMap<SocketHandle, TcpBridge>,
     next_ephemeral_port: u16,
     epoch: StdInstant,
+}
+
+impl Drop for ZeroLeakRouter {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
 }
 
 impl ZeroLeakRouter {
@@ -77,10 +107,12 @@ impl ZeroLeakRouter {
         let _ = iface.routes_mut().add_default_ipv4_route(GATEWAY_IP);
 
         let (policy_epoch_tx, _) = watch::channel(0u64);
+        let (shutdown_tx, _) = watch::channel(false);
 
         Self {
             config: Arc::new(RwLock::new(config)),
             policy_epoch_tx: Arc::new(policy_epoch_tx),
+            shutdown_tx: Arc::new(shutdown_tx),
             stats: Arc::new(GatewayStats::default()),
             dns: FakeDnsTable::new(),
             device,
@@ -104,6 +136,11 @@ impl ZeroLeakRouter {
         Arc::clone(&self.policy_epoch_tx)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn shutdown_handle(&self) -> Arc<watch::Sender<bool>> {
+        Arc::clone(&self.shutdown_tx)
+    }
+
     fn now_smol(&self) -> SmolInstant {
         SmolInstant::from_millis(self.epoch.elapsed().as_millis() as i64)
     }
@@ -115,10 +152,16 @@ impl ZeroLeakRouter {
         to_host: mpsc::Sender<Vec<u8>>,
         from_host: mpsc::Receiver<Vec<u8>>,
     ) {
+        if self.tcp_bridges.len() >= MAX_TCP_SOCKETS {
+            warn!(guest_port, "host-to-guest forward rejected: MAX_TCP_SOCKETS reached");
+            return;
+        }
         let rx_buf = TcpSocketBuffer::new(vec![0u8; 65536]);
         let tx_buf = TcpSocketBuffer::new(vec![0u8; 65536]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
         sock.set_nagle_enabled(false);
+        sock.set_timeout(Some(SmolDuration::from_secs(TCP_SOCKET_TIMEOUT_SECS)));
+        sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_SOCKET_KEEPALIVE_SECS)));
 
         let local_port = self.next_ephemeral_port;
         self.next_ephemeral_port = if self.next_ephemeral_port >= 60_000 {
@@ -150,6 +193,7 @@ impl ZeroLeakRouter {
                     guest_half_closed: false,
                     is_egress: false,
                     opened_policy_epoch: *self.policy_epoch_tx.borrow(),
+                    policy_aborted: false,
                 },
             );
         }
@@ -184,13 +228,33 @@ impl ZeroLeakRouter {
         for handle in handles {
             let state = self.sockets.get::<TcpSocket>(handle).state();
 
-            if let Some(TcpBridge::Listening { dst_ip, dst_port }) = self.tcp_bridges.get(&handle)
-                && matches!(state, TcpState::Established | TcpState::CloseWait)
+            let mut promoted = None;
+            let mut evict_listener = false;
+            if let Some(TcpBridge::Listening {
+                dst_ip,
+                dst_port,
+                created_at,
+                saw_syn_received,
+            }) = self.tcp_bridges.get_mut(&handle)
             {
-                let dst_ip = *dst_ip;
-                let dst_port = *dst_port;
+                if matches!(state, TcpState::Established | TcpState::CloseWait) {
+                    promoted = Some((*dst_ip, *dst_port));
+                } else if state == TcpState::SynReceived {
+                    *saw_syn_received = true;
+                } else if (state == TcpState::Listen && *saw_syn_received)
+                    || created_at.elapsed() >= LISTENING_SOCKET_TTL
+                {
+                    evict_listener = true;
+                }
+            }
+
+            if let Some((dst_ip, dst_port)) = promoted {
                 let bridge = self.spawn_upstream_relay(dst_ip, dst_port, current_policy_epoch);
                 self.tcp_bridges.insert(handle, bridge);
+            } else if evict_listener {
+                self.sockets.get_mut::<TcpSocket>(handle).abort();
+                to_remove.push(handle);
+                continue;
             }
 
             let sock = self.sockets.get_mut::<TcpSocket>(handle);
@@ -203,15 +267,22 @@ impl ZeroLeakRouter {
                 guest_half_closed,
                 is_egress,
                 opened_policy_epoch,
+                policy_aborted,
             }) = self.tcp_bridges.get_mut(&handle)
             {
-                // Enforce hot policy changes / Kill Switch tightening immediately on active egress relays
+                // Enforce hot policy changes / Kill Switch tightening immediately on active egress relays.
+                // Do NOT remove the socket from `self.sockets` yet — let `iface.poll(now2)` emit the
+                // RST frame first, and reap the resulting `Closed` socket on the next tick.
                 if *is_egress && *opened_policy_epoch != current_policy_epoch {
-                    *to_peer = None;
-                    pending_tx_to_guest.clear();
-                    *peer_closed = true;
-                    sock.abort();
-                    to_remove.push(handle);
+                    if !*policy_aborted {
+                        *to_peer = None;
+                        pending_tx_to_guest.clear();
+                        *peer_closed = true;
+                        *policy_aborted = true;
+                        sock.abort();
+                    } else if matches!(state, TcpState::Closed | TcpState::TimeWait) {
+                        to_remove.push(handle);
+                    }
                     continue;
                 }
 
@@ -314,7 +385,8 @@ impl ZeroLeakRouter {
                 b,
                 TcpBridge::Listening {
                     dst_ip: ip,
-                    dst_port: p
+                    dst_port: p,
+                    ..
                 } if *ip == dst_ip && *p == dst_port
             ) && self.sockets.get::<TcpSocket>(*h).state() == TcpState::Listen
         });
@@ -322,15 +394,36 @@ impl ZeroLeakRouter {
             return;
         }
 
+        if self.tcp_bridges.len() >= MAX_TCP_SOCKETS {
+            return;
+        }
+        let listening_count = self
+            .tcp_bridges
+            .values()
+            .filter(|b| matches!(b, TcpBridge::Listening { .. }))
+            .count();
+        if listening_count >= MAX_LISTENING_SOCKETS {
+            return;
+        }
+
         let rx_buf = TcpSocketBuffer::new(vec![0u8; 65536]);
         let tx_buf = TcpSocketBuffer::new(vec![0u8; 65536]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
         sock.set_nagle_enabled(false);
+        sock.set_timeout(Some(SmolDuration::from_secs(TCP_SOCKET_TIMEOUT_SECS)));
+        sock.set_keep_alive(Some(SmolDuration::from_secs(TCP_SOCKET_KEEPALIVE_SECS)));
         let local_ep = (IpAddress::Ipv4(dst_ip), dst_port);
         if sock.listen(local_ep).is_ok() {
             let handle = self.sockets.add(sock);
-            self.tcp_bridges
-                .insert(handle, TcpBridge::Listening { dst_ip, dst_port });
+            self.tcp_bridges.insert(
+                handle,
+                TcpBridge::Listening {
+                    dst_ip,
+                    dst_port,
+                    created_at: StdInstant::now(),
+                    saw_syn_received: false,
+                },
+            );
         }
     }
 
@@ -352,6 +445,9 @@ impl ZeroLeakRouter {
         let cfg_lock = Arc::clone(&self.config);
         let stats = Arc::clone(&self.stats);
         let mut policy_rx = self.policy_epoch_tx.subscribe();
+        let mut shutdown_rx_dial = self.shutdown_tx.subscribe();
+        let mut shutdown_rx_rd = self.shutdown_tx.subscribe();
+        let mut shutdown_rx_wr = self.shutdown_tx.subscribe();
         let allowed_port_now = self
             .config
             .try_read()
@@ -389,15 +485,31 @@ impl ZeroLeakRouter {
             };
 
             let stream_res = if is_local_proxy {
-                dial_fut.await
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx_dial) => {
+                        Err(crate::GatewayError::KillSwitchBlocked("gateway shut down".into()))
+                    }
+                    _ = from_up_tx.closed() => {
+                        Err(crate::GatewayError::KillSwitchBlocked("guest socket closed".into()))
+                    }
+                    res = dial_fut => res,
+                }
             } else {
                 tokio::select! {
-                    res = dial_fut => res,
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx_dial) => {
+                        Err(crate::GatewayError::KillSwitchBlocked("gateway shut down".into()))
+                    }
+                    _ = from_up_tx.closed() => {
+                        Err(crate::GatewayError::KillSwitchBlocked("guest socket closed".into()))
+                    }
                     _ = policy_rx.changed() => {
                         Err(crate::GatewayError::KillSwitchBlocked(
                             "connection aborted due to updated network policy".into(),
                         ))
                     }
+                    res = dial_fut => res,
                 }
             };
 
@@ -424,14 +536,21 @@ impl ZeroLeakRouter {
             let reader_fut = async move {
                 let mut buf = [0u8; 8192];
                 loop {
-                    match rd.read(&mut buf).await {
-                        Ok(0) | Err(_) => {
-                            let _ = from_up_reader.send(Vec::new()).await;
-                            break;
-                        }
-                        Ok(n) => {
-                            if from_up_reader.send(buf[..n].to_vec()).await.is_err() {
-                                break;
+                    tokio::select! {
+                        biased;
+                        _ = from_up_reader.closed() => break,
+                        _ = wait_for_shutdown(&mut shutdown_rx_rd) => break,
+                        res = rd.read(&mut buf) => {
+                            match res {
+                                Ok(0) | Err(_) => {
+                                    let _ = from_up_reader.send(Vec::new()).await;
+                                    break;
+                                }
+                                Ok(n) => {
+                                    if from_up_reader.send(buf[..n].to_vec()).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -439,9 +558,20 @@ impl ZeroLeakRouter {
             };
 
             let writer_fut = async move {
-                while let Some(data) = to_up_rx.recv().await {
-                    if wr.write_all(&data).await.is_err() {
-                        break;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut shutdown_rx_wr) => break,
+                        maybe_data = to_up_rx.recv() => {
+                            match maybe_data {
+                                Some(data) => {
+                                    if wr.write_all(&data).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
                     }
                 }
                 let _ = wr.shutdown().await;
@@ -468,6 +598,7 @@ impl ZeroLeakRouter {
             guest_half_closed: false,
             is_egress,
             opened_policy_epoch,
+            policy_aborted: false,
         }
     }
 

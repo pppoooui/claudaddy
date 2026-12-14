@@ -70,6 +70,11 @@ impl AppPaths {
         self.profile_dir(profile_id).join("vm")
     }
 
+    /// Cross-process advisory lock file held while this profile's VM is running.
+    pub fn profile_vm_lock_path(&self, profile_id: &str) -> PathBuf {
+        self.profile_vm_dir(profile_id).join("vm.lock")
+    }
+
     /// Persistent host directory holding the single shared official `@anthropic-ai/claude-code`
     /// installation mounted into every VM via VirtioFS (`/opt/claudaddy-claude`) so Claude Code
     /// is downloaded once and usable simultaneously by all VMs while accounts remain 100% isolated.

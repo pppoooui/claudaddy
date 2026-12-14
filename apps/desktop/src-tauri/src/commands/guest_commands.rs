@@ -1,5 +1,29 @@
 // MARK: - Guest Agent Daemon Commands (Graphical Code Workspace & Official OAuth)
 
+fn validate_safe_identifier<'a>(id: &'a str, label: &str) -> Result<&'a str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return Err(format!("无效的{label}"));
+    }
+    Ok(trimmed)
+}
+
+fn validate_guest_cwd(cwd: &str) -> Result<(), String> {
+    if std::path::Path::new(cwd)
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("安全拦截：工作目录路径禁止包含 '..'".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn vm_agent_status(
     state: State<'_, AppState>,
@@ -24,14 +48,17 @@ async fn vm_agent_status(
 
 #[tauri::command]
 async fn vm_agent_install_claude(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     update: Option<bool>,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_ndjson_stream(
         app,
+        &state.vm_agent_streams,
         "vm-agent-install-event",
         profile_id,
         port,
@@ -44,14 +71,17 @@ async fn vm_agent_install_claude(
 
 #[tauri::command]
 async fn vm_agent_auth_login(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
     method: Option<String>,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_ndjson_stream(
         app,
+        &state.vm_agent_streams,
         "vm-agent-auth-event",
         profile_id,
         port,
@@ -64,10 +94,12 @@ async fn vm_agent_auth_login(
 
 #[tauri::command]
 async fn vm_agent_auth_submit_code(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     code: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -81,9 +113,11 @@ async fn vm_agent_auth_submit_code(
 
 #[tauri::command]
 async fn vm_agent_auth_cancel(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -97,9 +131,11 @@ async fn vm_agent_auth_cancel(
 
 #[tauri::command]
 async fn vm_agent_auth_logout(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -126,23 +162,27 @@ async fn vm_agent_get_session(
     profile_id: String,
     session_id: String,
 ) -> Result<serde_json::Value, String> {
+    let valid_sid = validate_safe_identifier(&session_id, "会话 ID")?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
-    let path = format!("/v1/sessions/{session_id}");
+    let path = format!("/v1/sessions/{valid_sid}");
     vm_agent::get_json(port, &token, &path, Duration::from_secs(8)).await
 }
 
 #[tauri::command]
 async fn vm_agent_delete_session(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     session_id: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
+    let valid_sid = validate_safe_identifier(&session_id, "会话 ID")?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
         &token,
         "/v1/sessions/delete",
-        serde_json::json!({ "session_id": session_id }),
+        serde_json::json!({ "session_id": valid_sid }),
         Duration::from_secs(6),
     )
     .await
@@ -206,11 +246,13 @@ async fn vm_agent_list_plugins(
 
 #[tauri::command]
 async fn vm_agent_toggle_mcp(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     name: String,
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -225,6 +267,7 @@ async fn vm_agent_toggle_mcp(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn vm_agent_add_mcp(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     name: String,
@@ -233,6 +276,7 @@ async fn vm_agent_add_mcp(
     args: Option<String>,
     url: Option<String>,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -252,10 +296,12 @@ async fn vm_agent_add_mcp(
 
 #[tauri::command]
 async fn vm_agent_remove_mcp(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     name: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -269,11 +315,13 @@ async fn vm_agent_remove_mcp(
 
 #[tauri::command]
 async fn vm_agent_plugin_cli(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     action: String,
     target: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -288,6 +336,7 @@ async fn vm_agent_plugin_cli(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn vm_agent_chat_send(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
@@ -300,6 +349,13 @@ async fn vm_agent_chat_send(
     permission_mode: Option<String>,
     effort: Option<String>,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
+    if let Some(ref sid) = session_id {
+        validate_safe_identifier(sid, "会话 ID")?;
+    }
+    if let Some(ref c) = cwd {
+        validate_guest_cwd(c)?;
+    }
     if isolated_code == Some(true) {
         let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
         if !profile.static_proxy.enabled || !profile.static_proxy.kill_switch {
@@ -313,8 +369,12 @@ async fn vm_agent_chat_send(
         let configured = profile.vm.resolved_project_mounts();
         // Resumed sessions resolve cwd from their transcript inside the guest.
         let stale_mount_in_use = active.iter().any(|mount| {
-            !configured.contains(mount) && (session_id.is_some() || cwd.is_none()
-                || cwd.as_deref().is_some_and(|path| std::path::Path::new(path).starts_with(&mount.guest_path)))
+            !configured.contains(mount)
+                && (session_id.is_some()
+                    || cwd.is_none()
+                    || cwd
+                        .as_deref()
+                        .is_some_and(|path| std::path::Path::new(path).starts_with(&mount.guest_path)))
         });
         if stale_mount_in_use {
             return Err("所选工作目录的挂载待确认，请重启虚拟机使共享目录变更生效".into());
@@ -322,6 +382,7 @@ async fn vm_agent_chat_send(
     }
     vm_agent::post_ndjson_stream(
         app,
+        &state.vm_agent_streams,
         "vm-agent-chat-event",
         profile_id,
         port,
@@ -342,9 +403,11 @@ async fn vm_agent_chat_send(
 
 #[tauri::command]
 async fn vm_agent_chat_abort(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -361,6 +424,7 @@ async fn vm_agent_chat_abort(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn vm_browser_connect(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
@@ -371,6 +435,11 @@ async fn vm_browser_connect(
     viewport_height: Option<u32>,
     device_scale_factor: Option<f64>,
 ) -> Result<CdpTargetTab, String> {
+    require_main_or_workspace(&window)?;
+    let valid_target_id = match target_id {
+        Some(ref tid) => Some(validate_safe_identifier(tid, "浏览器标签页 ID")?.to_string()),
+        None => None,
+    };
     let cdp_port = state.resolve_cdp_port(&profile_id).await?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let mut fp = profile.fingerprint.clone();
@@ -390,7 +459,7 @@ async fn vm_browser_connect(
             cdp_port,
             fp,
             profile.vm.cpus,
-            target_id,
+            valid_target_id,
             initial_url,
             vp_override,
         )
@@ -399,9 +468,11 @@ async fn vm_browser_connect(
 
 #[tauri::command]
 async fn vm_browser_disconnect(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.disconnect(&profile_id).await;
     Ok(())
 }
@@ -418,6 +489,7 @@ async fn vm_browser_list_tabs(
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 async fn vm_browser_new_tab(
+    window: tauri::Window,
     app: AppHandle,
     state: State<'_, AppState>,
     profile_id: String,
@@ -428,6 +500,7 @@ async fn vm_browser_new_tab(
     device_scale_factor: Option<f64>,
     reuse_blank: Option<bool>,
 ) -> Result<CdpTargetTab, String> {
+    require_main_or_workspace(&window)?;
     let cdp_port = state.resolve_cdp_port(&profile_id).await?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let mut fp = profile.fingerprint.clone();
@@ -480,20 +553,25 @@ async fn vm_browser_new_tab(
 
 #[tauri::command]
 async fn vm_browser_close_tab(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     target_id: String,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
+    let valid_tid = validate_safe_identifier(&target_id, "浏览器标签页 ID")?;
     let cdp_port = state.resolve_cdp_port(&profile_id).await?;
-    CdpBrowserManager::close_tab(cdp_port, &target_id).await
+    CdpBrowserManager::close_tab(cdp_port, valid_tid).await
 }
 
 #[tauri::command]
 async fn vm_browser_navigate(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     url: String,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.navigate(&profile_id, &url).await
 }
 
@@ -506,32 +584,56 @@ fn browser_accept_language<'a>(choice: Option<&str>, node: &'a str) -> &'a str {
 }
 
 #[tauri::command]
-async fn vm_browser_language(state: State<'_, AppState>, profile_id: String, language: String) -> Result<(), String> {
+async fn vm_browser_language(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+    language: String,
+) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let header = browser_accept_language(Some(&language), &profile.fingerprint.accept_language);
-    state.cdp_browser.send_cdp(&profile_id, "Network.setExtraHTTPHeaders",
-        serde_json::json!({ "headers": { "Accept-Language": header } })).await?;
+    state
+        .cdp_browser
+        .send_cdp(
+            &profile_id,
+            "Network.setExtraHTTPHeaders",
+            serde_json::json!({ "headers": { "Accept-Language": header } }),
+        )
+        .await?;
     state.cdp_browser.reload(&profile_id).await
 }
 
 #[tauri::command]
-async fn vm_browser_reload(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+async fn vm_browser_reload(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.reload(&profile_id).await
 }
 
 #[tauri::command]
-async fn vm_browser_stop(state: State<'_, AppState>, profile_id: String) -> Result<(), String> {
+async fn vm_browser_stop(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.stop_loading(&profile_id).await
 }
 
 #[tauri::command]
 async fn vm_browser_resize(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     width: u32,
     height: u32,
     device_scale_factor: Option<f64>,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state
         .cdp_browser
         .resize_viewport(&profile_id, width, height, device_scale_factor.unwrap_or(1.0))
@@ -539,37 +641,67 @@ async fn vm_browser_resize(
 }
 
 #[tauri::command]
-async fn vm_browser_eval(
+async fn vm_browser_action(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
-    expression: String,
+    action: BrowserAction,
 ) -> Result<Option<String>, String> {
+    require_main_or_workspace(&window)?;
+    let expression = match action {
+        BrowserAction::Zoom { zoom_pct } => {
+            let pct = zoom_pct.clamp(50, 200);
+            format!(
+                "(() => {{ document.documentElement.style.zoom = '{pct}%'; return '{pct}'; }})()"
+            )
+        }
+        BrowserAction::CopySelection => {
+            "(() => { const s = window.getSelection(); return s ? s.toString() : ''; })()"
+                .to_string()
+        }
+        BrowserAction::InspectPoint { x, y } => {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("无效的页面坐标".into());
+            }
+            let cx = x.clamp(0.0, 10000.0);
+            let cy = y.clamp(0.0, 10000.0);
+            format!(
+                "(() => {{ const el = document.elementFromPoint({cx}, {cy}); const a = el && el.closest ? el.closest('a[href]') : null; const s = window.getSelection(); return JSON.stringify({{ href: a ? a.href : null, sel: s ? s.toString() : '' }}); }})()"
+            )
+        }
+    };
     state.cdp_browser.eval_string(&profile_id, &expression).await
 }
 
 #[tauri::command]
 async fn vm_browser_history(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     delta: i32,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.history_delta(&profile_id, delta).await
 }
 
 #[tauri::command]
 async fn vm_browser_mouse(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     event: MouseInputEvent,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.mouse_event(&profile_id, event).await
 }
 
 #[tauri::command]
 async fn vm_browser_key(
+    window: tauri::Window,
     state: State<'_, AppState>,
     profile_id: String,
     event: KeyInputEvent,
 ) -> Result<(), String> {
+    require_main_or_workspace(&window)?;
     state.cdp_browser.key_event(&profile_id, event).await
 }

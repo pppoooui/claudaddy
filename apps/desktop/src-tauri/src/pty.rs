@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use claudaddy_core::Utf8StreamDecoder;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -27,16 +28,22 @@ struct Transcript {
 }
 
 struct PtySession {
+    generation: u64,
     history: Arc<Mutex<Transcript>>,
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Interactive cross-platform PTY supervisor powering the embedded 100% original Claude Code TUI.
 #[derive(Clone, Default)]
 pub struct PtyManager {
     sessions: Arc<Mutex<HashMap<String, PtySession>>>,
+    next_generation: Arc<AtomicU64>,
 }
 
 pub struct PtySpawnOptions {
@@ -60,7 +67,7 @@ impl PtyManager {
         session_id: &str,
         attachment: Option<&str>,
     ) -> Result<Option<String>, String> {
-        let mut sessions = self.sessions.lock().expect("pty mutex poisoned");
+        let mut sessions = lock_unpoisoned(&self.sessions);
         Self::attach_existing(sessions.get_mut(session_id), attachment)
     }
 
@@ -79,7 +86,7 @@ impl PtyManager {
         {
             return Ok(None);
         }
-        let mut history = session.history.lock().expect("pty history poisoned");
+        let mut history = lock_unpoisoned(&session.history);
         history.attachment = attachment.map(str::to_owned);
         Ok(Some(history.text.clone()))
     }
@@ -95,7 +102,7 @@ impl PtyManager {
             rows,
             auto_launch_claude,
         } = opts;
-        let mut guard = self.sessions.lock().expect("pty mutex poisoned");
+        let mut guard = lock_unpoisoned(&self.sessions);
         if reuse
             && let Some(history) =
                 Self::attach_existing(guard.get_mut(&session_id), attachment.as_deref())?
@@ -104,6 +111,7 @@ impl PtyManager {
         }
         if let Some(mut old) = guard.remove(&session_id) {
             let _ = old.child.kill();
+            let _ = old.child.wait();
         }
 
         let pty_system = native_pty_system();
@@ -137,20 +145,28 @@ impl PtyManager {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("CLAUDADDY_ACTIVE", "1");
 
-        let child = pair
+        let mut child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("failed to spawn shell '{shell}': {e}"))?;
         drop(pair.slave);
 
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(|e| format!("failed to clone PTY reader: {e}"))?;
-        let mut writer = pair
-            .master
-            .take_writer()
-            .map_err(|e| format!("failed to acquire PTY writer: {e}"))?;
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to clone PTY reader: {e}"));
+            }
+        };
+        let mut writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to acquire PTY writer: {e}"));
+            }
+        };
 
         // Print a crisp one-line banner and optionally invoke official `claude` CLI directly.
         if auto_launch_claude {
@@ -159,12 +175,15 @@ impl PtyManager {
             let _ = writer.flush();
         }
 
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let history = Arc::new(Mutex::new(Transcript {
             text: String::new(),
             attachment,
         }));
         let output_history = Arc::clone(&history);
+        let sessions_ref = Arc::clone(&self.sessions);
         let sid_thread = session_id.clone();
+
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut utf8 = Utf8StreamDecoder::new();
@@ -173,27 +192,42 @@ impl PtyManager {
                     Ok(0) | Err(_) => {
                         let tail = utf8.finish();
                         if !tail.is_empty() {
+                            let att = lock_unpoisoned(&output_history).attachment.clone();
                             let _ = app.emit(
                                 "pty-output",
                                 PtyOutputPayload {
                                     session_id: sid_thread.clone(),
                                     data: tail,
-                                    attachment: output_history.lock().unwrap().attachment.clone(),
+                                    attachment: att,
                                 },
                             );
                         }
-                        let _ = app.emit(
-                            "pty-exit",
-                            PtyExitPayload {
-                                session_id: sid_thread.clone(),
-                            },
-                        );
+                        // Only reap & emit exit if this generation is still the active session
+                        let mut removed_current = None;
+                        {
+                            let mut map = lock_unpoisoned(&sessions_ref);
+                            if map
+                                .get(&sid_thread)
+                                .is_some_and(|sess| sess.generation == generation)
+                            {
+                                removed_current = map.remove(&sid_thread);
+                            }
+                        }
+                        if let Some(mut sess) = removed_current {
+                            let _ = sess.child.wait();
+                            let _ = app.emit(
+                                "pty-exit",
+                                PtyExitPayload {
+                                    session_id: sid_thread.clone(),
+                                },
+                            );
+                        }
                         break;
                     }
                     Ok(n) => {
                         let text = utf8.push(&buf[..n]);
                         if !text.is_empty() {
-                            let mut buf = output_history.lock().expect("pty history poisoned");
+                            let mut buf = lock_unpoisoned(&output_history);
                             buf.text.push_str(&text);
                             if buf.text.len() > 256 * 1024 {
                                 let mut start = buf.text.len() - 192 * 1024;
@@ -221,6 +255,7 @@ impl PtyManager {
         guard.insert(
             session_id,
             PtySession {
+                generation,
                 history,
                 master: pair.master,
                 writer,
@@ -231,7 +266,7 @@ impl PtyManager {
     }
 
     pub fn write(&self, session_id: &str, data: &str) -> Result<(), String> {
-        let mut guard = self.sessions.lock().expect("pty mutex poisoned");
+        let mut guard = lock_unpoisoned(&self.sessions);
         let sess = guard
             .get_mut(session_id)
             .ok_or_else(|| format!("PTY session '{session_id}' not found"))?;
@@ -243,7 +278,7 @@ impl PtyManager {
     }
 
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let guard = self.sessions.lock().expect("pty mutex poisoned");
+        let guard = lock_unpoisoned(&self.sessions);
         if let Some(sess) = guard.get(session_id) {
             sess.master
                 .resize(PtySize {
@@ -258,23 +293,36 @@ impl PtyManager {
     }
 
     pub fn close(&self, session_id: &str) {
-        let mut guard = self.sessions.lock().expect("pty mutex poisoned");
-        if let Some(mut sess) = guard.remove(session_id) {
+        let removed = lock_unpoisoned(&self.sessions).remove(session_id);
+        if let Some(mut sess) = removed {
             let _ = sess.child.kill();
+            let _ = sess.child.wait();
         }
     }
 
     pub fn close_all(&self) {
-        let mut guard = self.sessions.lock().expect("pty mutex poisoned");
-        for (_, mut sess) in guard.drain() {
+        let all: Vec<PtySession> = lock_unpoisoned(&self.sessions)
+            .drain()
+            .map(|(_, v)| v)
+            .collect();
+        for mut sess in all {
             let _ = sess.child.kill();
+            let _ = sess.child.wait();
         }
     }
 }
 
-/// Open macOS native Terminal.app (or Windows Terminal) directly in `cwd` with `ANTHROPIC_BASE_URL`
+/// Open macOS native Terminal.app directly in `cwd` with `ANTHROPIC_BASE_URL`
 /// exported so the user can also run 100% native system terminal alongside the embedded TUI.
 pub fn open_in_system_terminal(cwd: Option<&str>, proxy_url: &str) -> Result<(), String> {
+    if proxy_url.chars().any(char::is_control) {
+        return Err("无效的代理地址（包含非法控制字符）".into());
+    }
+    if let Some(dir) = cwd
+        && dir.chars().any(char::is_control)
+    {
+        return Err("工作目录路径包含非法控制字符，已拒绝打开系统终端".into());
+    }
     #[cfg(target_os = "macos")]
     {
         let cd_part = match cwd {

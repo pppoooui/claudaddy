@@ -3,6 +3,7 @@ import {
   Copy,
   ExternalLink
 } from "lucide-react";
+import { useEffect, useRef } from "react";
 import { type ContextMenuState } from "./browserModels";
 
 interface Props {
@@ -11,7 +12,7 @@ interface Props {
   oauthMode: boolean;
   onSubmitAuthCode: ((code: string) => Promise<void>) | undefined;
   vmRunning: boolean;
-  onStartVm: () => Promise<void>;
+  onStartVm: () => Promise<boolean>;
   onNotify: (msg: string, isError?: boolean) => void;
   connected: boolean;
   connecting: boolean;
@@ -34,8 +35,8 @@ interface Props {
   connectBrowser: (targetId?: string, urlOverride?: string, openNewTab?: boolean, reuseBlank?: boolean, reuseExistingHost?: boolean) => Promise<void>;
   handleNewTab: (url?: string) => Promise<void>;
   handlePasteFromClipboard: () => Promise<void>;
-  sendCtrlCombo: (key: string, code: string, vk: number, shift?: boolean) => void;
-  sendMouse: (kind: string, e: React.MouseEvent, extra?: { delta_x?: number; delta_y?: number; }) => void;
+  sendCtrlCombo: (key: string, code: string, vk: number, shift?: boolean) => Promise<void>;
+  sendMouse: (kind: string, e: MouseEvent | React.MouseEvent, extra?: { delta_x?: number; delta_y?: number; }) => void;
   handleWheel: (e: React.WheelEvent) => void;
   handleContextMenu: (e: React.MouseEvent) => Promise<void>;
   handleViewportKeyDown: (e: React.KeyboardEvent) => void;
@@ -47,6 +48,27 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
   setSubmittingCode, errorMsg, contextMenu, setContextMenu, viewportRef, imgRef, imeInputRef,
   isComposingRef, lastHoverSentRef, focusViewportInput, connectBrowser, handleNewTab, handlePasteFromClipboard,
   sendCtrlCombo, sendMouse, handleWheel, handleContextMenu, handleViewportKeyDown, handleViewportKeyUp, }: Props) {
+  const mouseDownRef = useRef(false);
+  const sendMouseRef = useRef(sendMouse);
+  sendMouseRef.current = sendMouse;
+  const windowMouseUpRef = useRef<((ev: MouseEvent) => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (windowMouseUpRef.current) {
+        window.removeEventListener("mouseup", windowMouseUpRef.current);
+        windowMouseUpRef.current = null;
+      }
+      mouseDownRef.current = false;
+    };
+  }, []);
+
+  const detachWindowMouseUp = () => {
+    if (windowMouseUpRef.current) {
+      window.removeEventListener("mouseup", windowMouseUpRef.current);
+      windowMouseUpRef.current = null;
+    }
+  };
   return (<>
     {/* Interactive Full-Bleed Chrome Viewport Canvas */}
     <div
@@ -111,9 +133,24 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
             e.preventDefault();
             setContextMenu(null);
             focusViewportInput();
+            mouseDownRef.current = true;
+            detachWindowMouseUp();
+            const onWinUp = (ev: MouseEvent) => {
+              detachWindowMouseUp();
+              if (!mouseDownRef.current) return;
+              mouseDownRef.current = false;
+              sendMouseRef.current("mouseReleased", ev);
+            };
+            windowMouseUpRef.current = onWinUp;
+            window.addEventListener("mouseup", onWinUp);
             sendMouse("mousePressed", e);
           }}
-          onMouseUp={(e) => sendMouse("mouseReleased", e)}
+          onMouseUp={(e) => {
+            detachWindowMouseUp();
+            if (!mouseDownRef.current) return;
+            mouseDownRef.current = false;
+            sendMouse("mouseReleased", e);
+          }}
           onMouseMove={(e) => {
             if (e.buttons > 0) {
               sendMouse("mouseMoved", e);
@@ -149,17 +186,6 @@ export function BrowserViewport({ profileId, initialUrl, oauthMode, onSubmitAuth
                 <button
                   onClick={async () => {
                     await onStartVm();
-                    setTimeout(
-                      () =>
-                        connectBrowser(
-                          undefined,
-                          initialUrl || "https://claude.ai",
-                          Boolean(initialUrl),
-                          true,
-                          Boolean(initialUrl),
-                        ),
-                      3500,
-                    );
                   }}
                   className="rounded-full bg-[#1A73E8] hover:bg-[#1557B0] text-white px-4 py-2 text-xs font-medium cursor-pointer"
                 >

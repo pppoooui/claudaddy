@@ -1,7 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { getCurrentWebviewWindow, WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
   Archive,
   Check,
@@ -200,6 +201,8 @@ type GroupMode = "folder" | "flat";
 type SortMode = "updated" | "name";
 type FilterShowMode = "active" | "pinned" | "archived";
 
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
 export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const profileId = query.get("profile") ?? "";
   const initialDir = query.get("dir") || null;
@@ -281,10 +284,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [startingVm, setStartingVm] = useState(false);
+  const [droppedAttachments, setDroppedAttachments] = useState<StagedAttachment[]>([]);
 
   const requestIdRef = useRef<string | null>(null);
   const resumeDirRef = useRef<{ sessionId: string; cwd: string } | null>(null);
   const streamingTextRef = useRef("");
+  const sessionLoadSeqRef = useRef(0);
   const activePrefsRef = useRef<SessionPrefs>({ model, effort, permissionMode });
   activePrefsRef.current = { model, effort, permissionMode };
   const chatReportedErrorRef = useRef(false);
@@ -296,7 +301,6 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const searchModalInputRef = useRef<HTMLInputElement | null>(null);
   const headerMenuRef = useRef<HTMLDivElement | null>(null);
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
-  streamingTextRef.current = streamingText;
 
   const updateSessionMeta = useCallback(
     (updater: (prev: SessionMetaState) => SessionMetaState) => {
@@ -373,9 +377,10 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   }, []);
 
   const profile: ProfileView | null = useMemo(
-    () => boot?.profiles.find((p) => p.id === profileId) ?? boot?.profiles[0] ?? null,
+    () => boot?.profiles.find((p) => p.id === profileId) ?? null,
     [boot, profileId],
   );
+  const profileDeleted = Boolean(boot && !profile);
 
   const translationMode: TranslationMode =
     translationModeOverride ?? runtime?.mode ?? profile?.translation_mode ?? "off";
@@ -524,15 +529,19 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
   // Keep profile metadata (exit IP, country code, proxy mode, fingerprint) synced with main window
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<string>("profile-updated", (event) => {
+      if (disposed) return;
       if (!event.payload || event.payload === profileId) {
         void refreshBoot();
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [profileId, refreshBoot]);
@@ -566,12 +575,13 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   ]);
 
   useEffect(() => {
+    if (profileDeleted) return;
     void refreshAgentStatus();
     const timer = window.setInterval(() => {
       void refreshAgentStatus();
     }, 4000);
     return () => window.clearInterval(timer);
-  }, [refreshAgentStatus]);
+  }, [refreshAgentStatus, profileDeleted]);
 
   const refreshAccountUsage = useCallback(
     async (force = false, silent = true) => {
@@ -604,12 +614,13 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   );
 
   useEffect(() => {
+    if (profileDeleted) return;
     void refreshSessions();
     if (agentStatus?.logged_in) {
       void refreshModels(true);
       void refreshAccountUsage(false, true);
     }
-  }, [refreshSessions, refreshModels, refreshAccountUsage, agentStatus?.logged_in]);
+  }, [refreshSessions, refreshModels, refreshAccountUsage, agentStatus?.logged_in, profileDeleted]);
 
   // Display-only translation for TodoWrite labels
   useEffect(() => {
@@ -669,15 +680,27 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     });
   }, [todos, todoTranslations, translationMode, profileId, translationTargetLang]);
 
-  const stopActiveRunIfAny = useCallback(() => {
+  const stopActiveRunIfAny = useCallback(async () => {
     if (!requestIdRef.current) return;
     requestIdRef.current = null;
-    void invoke("vm_agent_chat_abort", { profileId }).catch(() => { });
+    streamingTextRef.current = "";
+    setItems((prev) =>
+      prev.some((it) => it.translating)
+        ? prev.map((it) => (it.translating ? { ...it, translating: false } : it))
+        : prev,
+    );
+    try {
+      await invoke("vm_agent_chat_abort", { profileId });
+    } catch {
+      // Ignore abort errors
+    }
   }, [profileId]);
 
   const resetConversation = useCallback(() => {
+    sessionLoadSeqRef.current += 1;
     requestIdRef.current = null;
     resumeDirRef.current = null;
+    streamingTextRef.current = "";
     setActiveSessionId(null);
     setActiveSessionTitle("");
     setActiveTab("chat");
@@ -687,11 +710,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     setStreamingThinking("");
     setStreaming(false);
     setStreamingLabel("");
+    setDroppedAttachments([]);
     setConversationKey((k) => k + 1);
   }, []);
 
   const newSession = useCallback(() => {
-    stopActiveRunIfAny();
+    void stopActiveRunIfAny();
     resetConversation();
   }, [stopActiveRunIfAny, resetConversation]);
 
@@ -708,6 +732,14 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     window.setTimeout(() => searchModalInputRef.current?.focus(), 20);
   }, []);
 
+  const hasAnyModalOpen = Boolean(
+    searchModalOpen ||
+      pendingRenameSession ||
+      pendingDeleteSession ||
+      pendingRemoveProject ||
+      confirmLogout,
+  );
+
   useEffect(() => {
     const title = activeTab === "plugins" ? "外挂程式" : activeSessionTitle || "新建工作会话";
     document.title = `${title} · Claude Code`;
@@ -715,12 +747,49 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey)) return;
+      if (event.isComposing) return;
+      if (event.key === "Escape" && hasAnyModalOpen) {
+        if (searchModalOpen) {
+          event.preventDefault();
+          setSearchModalOpen(false);
+          return;
+        }
+        if (pendingRenameSession) {
+          event.preventDefault();
+          setPendingRenameSession(null);
+          return;
+        }
+        if (!busyModal) {
+          if (pendingDeleteSession) {
+            event.preventDefault();
+            setPendingDeleteSession(null);
+            return;
+          }
+          if (pendingRemoveProject) {
+            event.preventDefault();
+            setPendingRemoveProject(null);
+            return;
+          }
+          if (confirmLogout) {
+            event.preventDefault();
+            setConfirmLogout(false);
+            return;
+          }
+        }
+        return;
+      }
+      if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
       const key = event.key.toLowerCase();
       if (key === "k") {
+        if (pendingRenameSession || pendingDeleteSession || pendingRemoveProject || confirmLogout) {
+          return;
+        }
         event.preventDefault();
         openSearchModal();
-      } else if (key === "n") {
+        return;
+      }
+      if (hasAnyModalOpen) return;
+      if (key === "n") {
         event.preventDefault();
         newSession();
       } else if (key === "b") {
@@ -733,16 +802,29 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openSearchModal, newSession, focusMainWindow]);
+  }, [
+    hasAnyModalOpen,
+    searchModalOpen,
+    pendingRenameSession,
+    pendingDeleteSession,
+    pendingRemoveProject,
+    confirmLogout,
+    busyModal,
+    openSearchModal,
+    newSession,
+    focusMainWindow,
+  ]);
 
   const loadSession = useCallback(
     async (sessionId: string, title?: string) => {
       if (!profile) return;
+      const seq = ++sessionLoadSeqRef.current;
       try {
         const data = await invoke<NativeSessionTranscript>("vm_agent_get_session", {
           profileId,
           sessionId,
         });
+        if (seq !== sessionLoadSeqRef.current) return;
         const mount = profile.project_mounts.find(
           (m) => data.cwd === m.guest_path || data.cwd.startsWith(`${m.guest_path}/`),
         );
@@ -750,7 +832,8 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           notify("该历史会话的项目目录已取消授权，无法打开", true);
           return;
         }
-        stopActiveRunIfAny();
+        await stopActiveRunIfAny();
+        if (seq !== sessionLoadSeqRef.current) return;
         const resolvedSessionId = data.session_id || sessionId;
         resumeDirRef.current = { sessionId: resolvedSessionId, cwd: data.cwd };
         setActiveSessionId(resolvedSessionId);
@@ -769,10 +852,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         setSelectedDir(mount?.host_path ?? null);
         setItems(data.items ?? []);
         setTodos(data.todos ?? []);
+        streamingTextRef.current = "";
         setStreamingText("");
         setStreamingThinking("");
         setStreaming(false);
         setStreamingLabel("");
+        setDroppedAttachments([]);
         setConversationKey((k) => k + 1);
         if (sessionMeta.unread[resolvedSessionId]) {
           updateSessionMeta((prev) => {
@@ -782,6 +867,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           });
         }
       } catch (err) {
+        if (seq !== sessionLoadSeqRef.current) return;
         notify(`加载历史会话失败: ${String(err)}`, true);
       }
     },
@@ -826,7 +912,9 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         if (inner.type === "content_block_delta") {
           const delta = inner.delta as Record<string, unknown> | undefined;
           if (delta?.type === "text_delta" && typeof delta.text === "string") {
-            setStreamingText((prev) => prev + delta.text);
+            const nextText = streamingTextRef.current + delta.text;
+            streamingTextRef.current = nextText;
+            setStreamingText(nextText);
           } else if (delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
             setStreamingThinking((prev) => prev + delta.thinking);
           }
@@ -843,6 +931,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         const message = event.message as { content?: Array<Record<string, unknown>> } | undefined;
         const blocks = Array.isArray(message?.content) ? message.content : [];
         if (blocks.length === 0) return;
+        streamingTextRef.current = "";
         setStreamingText("");
         setStreamingThinking("");
         const nextItems: ChatDisplayItem[] = [];
@@ -969,6 +1058,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         }
         chatReportedErrorRef.current = false;
         const leftover = streamingTextRef.current.trim();
+        streamingTextRef.current = "";
         if (leftover) {
           appendItem({
             id: `tx-end-${Date.now()}`,
@@ -1032,6 +1122,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   );
 
   const handlePickDir = useCallback(async () => {
+    const prevPaths = new Set((profile?.project_mounts ?? []).map((m) => m.host_path));
     try {
       const picked = await openDialog({
         directory: true,
@@ -1051,18 +1142,26 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             }
           : previous,
       );
-      setSelectedDir(picked);
+      const canonicalDir =
+        updated.project_mounts.find((m) => !prevPaths.has(m.host_path))?.host_path ??
+        updated.project_mounts.find((m) => m.host_path === picked)?.host_path ??
+        updated.project_mounts.at(-1)?.host_path ??
+        picked;
+      setSelectedDir(canonicalDir);
       newSession();
       notify("已授权项目目录（如 VM 已运行，新建目录需重启 VM 生效）");
     } catch (err) {
       notify(`添加目录失败: ${String(err)}`, true);
     }
-  }, [profileId, newSession, notify]);
+  }, [profile?.project_mounts, profileId, newSession, notify]);
 
   const confirmRemoveProject = useCallback(async () => {
     if (!pendingRemoveProject) return;
     setBusyModal(true);
     try {
+      if (selectedDir === pendingRemoveProject.hostPath) {
+        await stopActiveRunIfAny();
+      }
       const updated = await invoke<ProfileView>("remove_project_dir", {
         profileId,
         dirPath: pendingRemoveProject.hostPath,
@@ -1086,7 +1185,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     } finally {
       setBusyModal(false);
     }
-  }, [pendingRemoveProject, profileId, selectedDir, resetConversation, notify]);
+  }, [pendingRemoveProject, profileId, selectedDir, stopActiveRunIfAny, resetConversation, notify]);
 
   const confirmDeleteSession = useCallback(async () => {
     if (!pendingDeleteSession) return;
@@ -1106,7 +1205,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         return { ...prev, sessionPrefs };
       });
       if (activeSessionId === pendingDeleteSession.session_id) {
-        stopActiveRunIfAny();
+        await stopActiveRunIfAny();
         resetConversation();
       }
       notify("已删除该历史会话");
@@ -1121,16 +1220,30 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const handleLogout = useCallback(async () => {
     setBusyModal(true);
     try {
-      await invoke("vm_agent_auth_logout", { profileId });
+      const res = await invoke<{ ok: boolean; error?: string; status?: VmAgentStatus }>(
+        "vm_agent_auth_logout",
+        { profileId },
+      );
+      if (!res.ok || res.status?.logged_in !== false) {
+        throw new Error(res.error || "无法确认退出状态");
+      }
+      await stopActiveRunIfAny();
       setConfirmLogout(false);
-      await refreshAgentStatus();
+      resetConversation();
+      setSessions([]);
+      setAccountUsage(null);
+      if (res.status) {
+        setAgentStatus({ ...res.status, available: true });
+      } else {
+        await refreshAgentStatus();
+      }
       notify("已退出当前虚拟机 Claude 账号");
     } catch (err) {
       notify(`退出登录失败: ${String(err)}`, true);
     } finally {
       setBusyModal(false);
     }
-  }, [profileId, refreshAgentStatus, notify]);
+  }, [profileId, stopActiveRunIfAny, resetConversation, refreshAgentStatus, notify]);
 
   const resolveAttachmentMount = useCallback(() => {
     if (!profile) return null;
@@ -1151,14 +1264,15 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const handlePickAttachment = useCallback(async (): Promise<StagedAttachment | null> => {
     const mount = resolveAttachmentMount();
     if (!mount) return null;
-    const picked = await openDialog({
-      multiple: false,
-      directory: false,
-      title: "选择要发送给 Claude 的附件",
-    });
-    if (typeof picked !== "string" || !picked) return null;
     try {
+      const picked = await openDialog({
+        multiple: false,
+        directory: false,
+        title: "选择要发送给 Claude 的附件",
+      });
+      if (typeof picked !== "string" || !picked) return null;
       const destination = await invoke<string>("stage_attachment", {
+        profileId,
         hostDir: mount.host_path,
         sourcePath: picked,
       });
@@ -1172,10 +1286,14 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       notify(`添加附件失败: ${String(err)}`, true);
       return null;
     }
-  }, [resolveAttachmentMount, notify]);
+  }, [profileId, resolveAttachmentMount, notify]);
 
   const handleStagePastedFile = useCallback(
     async (file: File): Promise<StagedAttachment | null> => {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        notify(`附件过大（最大 25 MB）：${file.name || "文件"}`, true);
+        return null;
+      }
       const mount = resolveAttachmentMount();
       if (!mount) return null;
       try {
@@ -1184,6 +1302,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         const ext = file.type?.split("/")[1] || "png";
         const rawName = file.name && file.name !== "image.png" ? file.name : `screenshot.${ext}`;
         const destination = await invoke<string>("stage_attachment_bytes", {
+          profileId,
           hostDir: mount.host_path,
           fileName: rawName,
           bytes,
@@ -1198,8 +1317,65 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         return null;
       }
     },
-    [resolveAttachmentMount, notify],
+    [profileId, resolveAttachmentMount, notify],
   );
+
+  const consumeDroppedAttachments = useCallback(() => {
+    setDroppedAttachments([]);
+  }, []);
+
+  // Native macOS Finder drag-drop into the detached workspace window
+  useEffect(() => {
+    if (profileDeleted) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (disposed || event.payload.type !== "drop") return;
+        if (!loggedInRef.current) return;
+        const paths = event.payload.paths ?? [];
+        if (paths.length === 0) return;
+        const mount = resolveAttachmentMount();
+        if (!mount) return;
+        const staged: StagedAttachment[] = [];
+        for (const sourcePath of paths) {
+          try {
+            const destination = await invoke<string>("stage_attachment", {
+              profileId,
+              hostDir: mount.host_path,
+              sourcePath,
+            });
+            if (disposed) return;
+            const stagedFilename =
+              destination.split(/[/\\]/).filter(Boolean).pop() ?? "attachment";
+            const displayName =
+              sourcePath.split(/[/\\]/).filter(Boolean).pop() ?? stagedFilename;
+            staged.push({
+              name: displayName,
+              guestPath: `${mount.guest_path}/.claudaddy-attachments/${stagedFilename}`,
+            });
+          } catch (err) {
+            if (!disposed) notify(`添加拖入附件失败: ${String(err)}`, true);
+          }
+        }
+        if (!disposed && staged.length > 0) {
+          setDroppedAttachments((prev) => [...prev, ...staged]);
+          setActiveTab("chat");
+          notify(`已添加 ${staged.length} 个拖入附件`);
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [profileId, profileDeleted, resolveAttachmentMount, notify]);
 
   const handleChangeTranslationMode = useCallback(
     async (nextMode: TranslationMode) => {
@@ -1232,12 +1408,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   );
 
   const sendPrompt = useCallback(
-    async (original: string, displayText?: string) => {
-      if (!profile || requestIdRef.current) return;
+    async (original: string, displayText?: string): Promise<boolean> => {
+      if (!profile || requestIdRef.current) return false;
       const mount = profile.project_mounts.find((m) => m.host_path === selectedDir);
       if (selectedDir && !mount) {
         notify("所选项目目录已取消授权，请重新选择目录", true);
-        return;
+        return false;
       }
       const resumed = resumeDirRef.current;
       const guestCwd =
@@ -1245,6 +1421,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           ? resumed.cwd
           : mount?.guest_path;
 
+      sessionLoadSeqRef.current += 1;
       const requestId = crypto.randomUUID();
       const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const willTranslate = translationMode !== "off" && translatorReady;
@@ -1264,6 +1441,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         },
       ]);
       setStreaming(true);
+      streamingTextRef.current = "";
       setStreamingText("");
       setStreamingThinking("");
 
@@ -1275,7 +1453,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             profileId,
             text: original,
           });
-          if (requestIdRef.current !== requestId) return;
+          if (requestIdRef.current !== requestId) return false;
           const cleanTranslated = translated.trim();
           if (cleanTranslated) {
             outboundPrompt = cleanTranslated;
@@ -1295,7 +1473,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             ),
           );
         } catch (err) {
-          if (requestIdRef.current !== requestId) return;
+          if (requestIdRef.current !== requestId) return false;
           setItems((prev) =>
             prev.map((item) =>
               item.id === userMsgId ? { ...item, translating: false } : item,
@@ -1305,7 +1483,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         }
       }
 
-      if (requestIdRef.current !== requestId) return;
+      if (requestIdRef.current !== requestId) return false;
       setStreamingLabel("正在思考与处理…");
 
       try {
@@ -1319,9 +1497,11 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           permissionMode,
           effort: effort === "auto" ? undefined : effort,
         });
+        return true;
       } catch (err) {
-        if (requestIdRef.current !== requestId) return;
+        if (requestIdRef.current !== requestId) return false;
         requestIdRef.current = null;
+        streamingTextRef.current = "";
         setStreaming(false);
         setStreamingLabel("");
         notify(`发送失败: ${String(err)}`, true);
@@ -1334,6 +1514,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             text: String(err),
           },
         ]);
+        return false;
       }
     },
     [
@@ -1354,26 +1535,31 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const abortChat = useCallback(async () => {
     requestIdRef.current = null;
     const partial = streamingTextRef.current.trim();
-    if (partial) {
-      setItems((prev) => [
-        ...prev,
+    streamingTextRef.current = "";
+    setItems((prev) => {
+      const cleared = prev.map((it) =>
+        it.translating ? { ...it, translating: false } : it,
+      );
+      if (!partial) return cleared;
+      return [
+        ...cleared,
         {
           id: `tx-abort-${Date.now()}`,
           role: "assistant",
           kind: "text",
           text: partial,
         },
-      ]);
-    }
+      ];
+    });
+    setStreamingText("");
+    setStreamingThinking("");
+    setStreaming(false);
+    setStreamingLabel("");
     try {
       await invoke("vm_agent_chat_abort", { profileId });
     } catch {
       // Ignore abort errors
     }
-    setStreamingText("");
-    setStreamingThinking("");
-    setStreaming(false);
-    setStreamingLabel("");
   }, [profileId]);
 
   const openVmTerminal = useCallback(async () => {
@@ -1624,6 +1810,35 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const vmRunning = runtime?.vm.state === "running";
   const agentReady = Boolean(vmRunning && agentStatus?.available);
   const loggedIn = Boolean(agentReady && agentStatus?.claude_installed && agentStatus?.logged_in);
+  const loggedInRef = useRef(loggedIn);
+  loggedInRef.current = loggedIn;
+
+  useEffect(() => {
+    if (profileDeleted) {
+      void stopActiveRunIfAny();
+      streamingTextRef.current = "";
+      setStreamingText("");
+      setStreamingThinking("");
+      setStreamingLabel("");
+      setStreaming(false);
+    }
+  }, [profileDeleted, stopActiveRunIfAny]);
+
+  useEffect(() => {
+    if (runtime && runtime.vm.state !== "running" && requestIdRef.current) {
+      requestIdRef.current = null;
+      streamingTextRef.current = "";
+      setStreamingText("");
+      setStreamingThinking("");
+      setStreamingLabel("");
+      setStreaming(false);
+      setItems((prev) =>
+        prev.some((it) => it.translating)
+          ? prev.map((it) => (it.translating ? { ...it, translating: false } : it))
+          : prev,
+      );
+    }
+  }, [runtime]);
   const accountHandle =
     agentStatus?.account_email?.split("@")[0] || agentStatus?.account_name || "未登录";
   const profileInitial = (accountHandle || profile?.name || "C").trim()[0]?.toUpperCase() ?? "C";
@@ -1647,10 +1862,38 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     [boot?.profiles, profileId, vmRunning],
   );
 
-  if (!boot || !profile) {
+  if (!boot) {
     return (
       <div className="h-full w-full flex items-center justify-center bg-[#FCFCFB] text-[#8A8A86] text-sm">
         正在加载独立工作区…
+      </div>
+    );
+  }
+
+  if (profileDeleted || !profile) {
+    return (
+      <div className="h-full w-full flex flex-col items-center justify-center gap-3 bg-[#FCFCFB] px-6 text-center text-[#1F1E1D]">
+        <Monitor className="w-8 h-8 text-[#C8C6C1]" />
+        <div className="text-[16px] font-semibold">该虚拟机配置已被删除</div>
+        <p className="text-[13px] text-[#8A8A86] max-w-[380px] leading-relaxed">
+          当前窗口对应的虚拟机（{profileId || "未知配置"}）已不存在，为避免误操作其他虚拟机，已停止同步。
+        </p>
+        <div className="flex items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => void focusMainWindow()}
+            className="rounded-lg border border-[#E8E8E6] bg-white hover:bg-[#F5F5F3] px-3.5 py-1.5 text-[12.5px] cursor-pointer"
+          >
+            返回主窗口
+          </button>
+          <button
+            type="button"
+            onClick={() => void getCurrentWebviewWindow().close()}
+            className="rounded-lg bg-[#1F1E1D] hover:bg-[#333230] text-white px-3.5 py-1.5 text-[12.5px] font-medium cursor-pointer"
+          >
+            关闭窗口
+          </button>
+        </div>
       </div>
     );
   }
@@ -2300,7 +2543,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           </div>
         </header>
 
-        {activeTab === "plugins" ? (
+        {activeTab === "plugins" && (
           <OfficialPluginsView
             profileId={profileId}
             vmRunning={vmRunning}
@@ -2308,8 +2551,9 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             guestMcpPreview={runtime?.guest_mcp_preview}
             onNotify={notify}
           />
-        ) : !loggedIn ? (
-          <div className="flex-1 grid place-content-center gap-3 text-center px-6 bg-white">
+        )}
+        {!loggedIn ? (
+          <div className={activeTab === "plugins" ? "hidden" : "flex-1 grid place-content-center gap-3 text-center px-6 bg-white"}>
             <Monitor className="w-8 h-8 text-[#C8C6C1] mx-auto" />
             <div className="text-[16px] font-semibold text-[#1F1E1D]">
               {displayVmName(profile.name)} · Claude Code
@@ -2349,54 +2593,60 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
             </div>
           </div>
         ) : (
-          <OfficialChatView
-            key={conversationKey}
-            items={items}
-            todos={displayTodos}
-            streamingText={streamingText}
-            streamingThinking={streamingThinking}
-            streaming={streaming}
-            streamingLabel={streamingLabel}
-            model={model}
-            availableModels={availableModels}
-            refreshingModels={refreshingModels}
-            permissionMode={permissionMode}
-            effort={effort}
-            translationMode={translationMode}
-            upstreamLang={profile.upstream_lang || "English"}
-            translationModel={profile.translation_model || ""}
-            translatorReady={translatorReady}
-            claudeVersion={agentStatus?.claude_version}
-            planBadge={planBadge}
-            vmLabel={displayVmName(profile.name)}
-            activeProfileId={profile.id}
-            vmEnvs={vmEnvs}
-            runtime={runtime}
-            accountUsage={accountUsage}
-            refreshingUsage={refreshingUsage}
-            projectMounts={profile.project_mounts}
-            selectedDir={selectedDir}
-            selectedDirName={selectedDirName}
-            sessionTitle={activeSessionTitle || "新建工作会话"}
-            onChangeModel={handleChangeModel}
-            onRefreshModels={() => refreshModels(false)}
-            onChangePermissionMode={handleChangePermissionMode}
-            onChangeEffort={handleChangeEffort}
-            onChangeTranslationMode={handleChangeTranslationMode}
-            onSelectDir={handleSelectDir}
-            onSwitchProfile={handleSwitchProfile}
-            onFocusMainWindow={focusMainWindow}
-            onOpenPlugins={() => setActiveTab("plugins")}
-            onRefreshStatus={refreshAgentStatus}
-            onRefreshAccountUsage={(force) => refreshAccountUsage(Boolean(force), true)}
-            onSendPrompt={sendPrompt}
-            onAbortChat={abortChat}
-            onNewSession={newSession}
-            onNotify={notify}
-            onPickDir={handlePickDir}
-            onPickAttachment={handlePickAttachment}
-            onStagePastedFile={handleStagePastedFile}
-          />
+          <div className={activeTab === "plugins" ? "hidden" : "flex-1 min-h-0 flex flex-col"}>
+            <OfficialChatView
+              key={conversationKey}
+              isActive={activeTab === "chat"}
+              hasOpenModal={hasAnyModalOpen}
+              droppedAttachments={droppedAttachments}
+              onConsumeDroppedAttachments={consumeDroppedAttachments}
+              items={items}
+              todos={displayTodos}
+              streamingText={streamingText}
+              streamingThinking={streamingThinking}
+              streaming={streaming}
+              streamingLabel={streamingLabel}
+              model={model}
+              availableModels={availableModels}
+              refreshingModels={refreshingModels}
+              permissionMode={permissionMode}
+              effort={effort}
+              translationMode={translationMode}
+              upstreamLang={profile.upstream_lang || "English"}
+              translationModel={profile.translation_model || ""}
+              translatorReady={translatorReady}
+              claudeVersion={agentStatus?.claude_version}
+              planBadge={planBadge}
+              vmLabel={displayVmName(profile.name)}
+              activeProfileId={profile.id}
+              vmEnvs={vmEnvs}
+              runtime={runtime}
+              accountUsage={accountUsage}
+              refreshingUsage={refreshingUsage}
+              projectMounts={profile.project_mounts}
+              selectedDir={selectedDir}
+              selectedDirName={selectedDirName}
+              sessionTitle={activeSessionTitle || "新建工作会话"}
+              onChangeModel={handleChangeModel}
+              onRefreshModels={() => refreshModels(false)}
+              onChangePermissionMode={handleChangePermissionMode}
+              onChangeEffort={handleChangeEffort}
+              onChangeTranslationMode={handleChangeTranslationMode}
+              onSelectDir={handleSelectDir}
+              onSwitchProfile={handleSwitchProfile}
+              onFocusMainWindow={focusMainWindow}
+              onOpenPlugins={() => setActiveTab("plugins")}
+              onRefreshStatus={refreshAgentStatus}
+              onRefreshAccountUsage={(force) => refreshAccountUsage(Boolean(force), true)}
+              onSendPrompt={sendPrompt}
+              onAbortChat={abortChat}
+              onNewSession={newSession}
+              onNotify={notify}
+              onPickDir={handlePickDir}
+              onPickAttachment={handlePickAttachment}
+              onStagePastedFile={handleStagePastedFile}
+            />
+          </div>
         )}
       </main>
 
@@ -2613,7 +2863,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
               } else if (e.key === "ArrowLeft" && !searchQuery) {
                 const idx = tabs.indexOf(searchTab);
                 setSearchTab(tabs[(idx - 1 + tabs.length) % tabs.length]);
-              } else if (e.key === "Enter" && searchResults[searchSelectedIdx]) {
+              } else if (e.key === "Enter" && !e.nativeEvent.isComposing && searchResults[searchSelectedIdx]) {
                 e.preventDefault();
                 searchResults[searchSelectedIdx].onSelect();
               }
@@ -2761,7 +3011,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
               value={renameDraft}
               onChange={(e) => setRenameDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && renameDraft.trim()) {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && renameDraft.trim()) {
                   const sid = pendingRenameSession.session_id;
                   const nextTitle = renameDraft.trim();
                   updateSessionMeta((prev) => ({

@@ -117,3 +117,64 @@ async fn proxy_check_returns_error_on_invalid_or_failed_egress_and_ok_on_valid_p
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cli_redacts_non_http_proxy_uris_validates_translator_url_and_clears_keychain_refs() {
+    // Non-standard / sing-box URI formats (vless, trojan, ss) must be redacted instead of printed raw
+    let vless = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality#node";
+    let redacted = redact_proxy_spec_for_display(vless);
+    assert!(!redacted.contains("11111111-2222-3333-4444-555555555555"));
+    assert!(redacted.contains("****"));
+
+    let tmp = TempDir::new().unwrap();
+    let store = ProfileStore::new(AppPaths::from_dir(tmp.path()));
+    let mut prof = store.create_profile("sync-test", None, Some(18111)).unwrap();
+    prof.static_proxy.spec_ref = Some("keychain:profile:sync-test:static_proxy_spec".into());
+    prof.translation.api_key_ref = Some("keychain:profile:sync-test:translator_api_key".into());
+    store.save_profile(&mut prof).unwrap();
+
+    // Invalid translator base URL must be rejected without modifying the profile
+    let bad = handle_profile(
+        store.clone(),
+        ProfileCommands::Translator {
+            id: "sync-test".into(),
+            api_key: None,
+            base_url: Some("ftp://evil.example.com".into()),
+            model: None,
+            target_lang: None,
+        },
+    )
+    .await;
+    assert!(bad.is_err());
+
+    // Valid set-proxy clears spec_ref so stale desktop Keychain entries cannot shadow CLI update
+    handle_profile(
+        store.clone(),
+        ProfileCommands::SetProxy {
+            id: "sync-test".into(),
+            spec: "http://127.0.0.1:8080".into(),
+            kill_switch: true,
+        },
+    )
+    .await
+    .unwrap();
+    let after_proxy = store.load_profile("sync-test").unwrap();
+    assert!(after_proxy.static_proxy.spec_ref.is_none());
+
+    // Updating translator api_key clears api_key_ref
+    handle_profile(
+        store.clone(),
+        ProfileCommands::Translator {
+            id: "sync-test".into(),
+            api_key: Some("sk-new-cli-key-12345".into()),
+            base_url: Some("https://api.example.com/v1".into()),
+            model: None,
+            target_lang: None,
+        },
+    )
+    .await
+    .unwrap();
+    let after_tr = store.load_profile("sync-test").unwrap();
+    assert!(after_tr.translation.api_key_ref.is_none());
+    assert_eq!(after_tr.translation.base_url, "https://api.example.com/v1");
+}

@@ -37,7 +37,7 @@ interface Props {
   streamingThinking: string;
   streaming: boolean;
   streamingLabel: string;
-  onSendPrompt: (prompt: string, original?: string) => Promise<void>;
+  onSendPrompt: (prompt: string, original?: string) => Promise<boolean>;
   onConfirmDirectNetwork: () => Promise<void>;
   onInstallClaude: (update?: boolean) => Promise<void>;
   onStartOAuthLogin: (method: "claudeai" | "console") => Promise<void>;

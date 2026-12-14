@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use super::fingerprint::is_utc_plus_eight_timezone;
 use super::mounts::sync_project_mount_aliases;
-use super::store_lock::{StoreLock, extract_port_from_corrupted_json, write_json_atomic};
+use super::store_lock::{
+    StoreLock, ensure_private_dir, extract_port_from_corrupted_json, is_vm_lock_held,
+    write_json_atomic,
+};
 use super::{
     DEFAULT_PROXY_START_PORT, GlobalConfig, ProfileConfig, TranslationMode, validate_profile_id,
 };
@@ -47,7 +50,8 @@ impl ProfileStore {
     }
 
     pub fn ensure_layout(&self) -> CoreResult<()> {
-        fs::create_dir_all(self.paths.profiles_dir())?;
+        ensure_private_dir(self.paths.data_dir())?;
+        ensure_private_dir(&self.paths.profiles_dir())?;
         Ok(())
     }
 
@@ -105,7 +109,7 @@ impl ProfileStore {
                     continue;
                 }
             };
-            match parse_and_normalize_profile(&raw) {
+            match parse_and_normalize_profile(&raw, &dir_id) {
                 Ok(profile) => profiles.push(profile),
                 Err(e) => {
                     corrupted.push(CorruptedProfile {
@@ -136,7 +140,7 @@ impl ProfileStore {
             return Err(CoreError::ProfileNotFound(profile_id.to_string()));
         }
         let raw = fs::read_to_string(path)?;
-        parse_and_normalize_profile(&raw)
+        parse_and_normalize_profile(&raw, profile_id)
     }
 
     pub fn next_available_port(&self) -> CoreResult<u16> {
@@ -152,6 +156,16 @@ impl ProfileStore {
     ) -> CoreResult<ProfileConfig> {
         validate_profile_id(id)?;
         let _lock = self.acquire_lock()?;
+        self.create_profile_unlocked(id, name, port)
+    }
+
+    fn create_profile_unlocked(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        port: Option<u16>,
+    ) -> CoreResult<ProfileConfig> {
+        validate_profile_id(id)?;
         self.ensure_layout()?;
 
         let cfg_path = self.paths.profile_config_path(id);
@@ -174,7 +188,8 @@ impl ProfileStore {
         let display_name = name.unwrap_or(id);
         let profile = ProfileConfig::new(id, display_name, assigned_port)?;
 
-        fs::create_dir_all(self.paths.profile_vm_dir(id))?;
+        ensure_private_dir(&self.paths.profile_dir(id))?;
+        ensure_private_dir(&self.paths.profile_vm_dir(id))?;
         write_json_atomic(&cfg_path, &profile)?;
 
         let mut global = self.load_global()?;
@@ -221,14 +236,20 @@ impl ProfileStore {
     }
 
     fn write_existing_profile_unlocked(&self, profile: &mut ProfileConfig) -> CoreResult<()> {
+        validate_profile_id(&profile.id)?;
+        let cfg_path = self.paths.profile_config_path(&profile.id);
+        if !cfg_path.exists() {
+            return Err(CoreError::ProfileNotFound(profile.id.clone()));
+        }
         if profile.proxy_port > 0 {
             let report = self.list_profiles_report()?;
             check_port_conflict(&report, &profile.id, profile.proxy_port)?;
         }
         normalize_profile_in_place(profile);
         profile.updated_at = Utc::now();
-        fs::create_dir_all(self.paths.profile_vm_dir(&profile.id))?;
-        write_json_atomic(&self.paths.profile_config_path(&profile.id), profile)
+        ensure_private_dir(&self.paths.profile_dir(&profile.id))?;
+        ensure_private_dir(&self.paths.profile_vm_dir(&profile.id))?;
+        write_json_atomic(&cfg_path, profile)
     }
 
     pub fn delete_profile(&self, profile_id: &str) -> CoreResult<()> {
@@ -237,6 +258,9 @@ impl ProfileStore {
         let dir = self.paths.profile_dir(profile_id);
         if !dir.exists() {
             return Err(CoreError::ProfileNotFound(profile_id.to_string()));
+        }
+        if is_vm_lock_held(&self.paths.profile_vm_lock_path(profile_id))? {
+            return Err(CoreError::VmRunning(profile_id.to_string()));
         }
         fs::remove_dir_all(dir)?;
 
@@ -262,13 +286,20 @@ impl ProfileStore {
         if let Some(first) = existing.into_iter().next() {
             return Ok(first);
         }
-        drop(_lock);
-        self.create_profile("default", Some("默认虚拟机"), None)
+        self.create_profile_unlocked("default", Some("默认虚拟机"), None)
     }
 }
 
-fn parse_and_normalize_profile(raw: &str) -> CoreResult<ProfileConfig> {
+fn parse_and_normalize_profile(raw: &str, expected_dir_id: &str) -> CoreResult<ProfileConfig> {
+    validate_profile_id(expected_dir_id)?;
     let mut profile: ProfileConfig = serde_json::from_str(raw)?;
+    validate_profile_id(&profile.id)?;
+    if profile.id != expected_dir_id {
+        return Err(CoreError::InvalidProfileId(format!(
+            "{} (does not match directory '{}')",
+            profile.id, expected_dir_id
+        )));
+    }
     normalize_profile_in_place(&mut profile);
     Ok(profile)
 }

@@ -58,7 +58,6 @@ export function useWorkspaceState() {
   const [oauthModalMode, setOauthModalMode] = useState(false);
 
   const streamingTextRef = useRef("");
-  streamingTextRef.current = streamingText;
   const autoClaudeInstallTriedRef = useRef<string | null>(null);
 
   // Modals & Popovers
@@ -86,20 +85,16 @@ export function useWorkspaceState() {
   const [probing, setProbing] = useState(false);
   const [showSubImporter, setShowSubImporter] = useState(false);
   const [subInput, setSubInput] = useState("");
-  const [subFetchProxy, setSubFetchProxy] = useState(() => {
-    try {
-      return localStorage.getItem("claudaddy.sub_fetch_proxy") || "";
-    } catch {
-      return "";
-    }
-  });
+  const [subFetchProxy, setSubFetchProxy] = useState("");
+  const [subHasSavedFetchProxy, setSubHasSavedFetchProxy] = useState(false);
+  const [subFetchProxyPreview, setSubFetchProxyPreview] = useState<string | null>(null);
   const [subNodes, setSubNodes] = useState<SubscriptionNodeItem[]>([]);
   const [subHasSavedUrl, setSubHasSavedUrl] = useState(false);
   const [subUrlPreview, setSubUrlPreview] = useState<string | null>(null);
   const [subUpdatedAtMs, setSubUpdatedAtMs] = useState<number | null>(null);
   const [subSearch, setSubSearch] = useState("");
   const [subLoading, setSubLoading] = useState(false);
-  const [applyingNodeUri, setApplyingNodeUri] = useState<string | null>(null);
+  const [applyingNodeId, setApplyingNodeId] = useState<string | null>(null);
 
   // Form state — Translation
   const [transProvider, setTransProvider] =
@@ -150,6 +145,7 @@ export function useWorkspaceState() {
   const [newProfileReuseTransFrom, setNewProfileReuseTransFrom] =
     useState<string>("__new__");
   const [newProfileProxy, setNewProfileProxy] = useState("");
+  const [newProfileSubNodeId, setNewProfileSubNodeId] = useState("");
   const [newProfileKey, setNewProfileKey] = useState("");
 
   // Toast feedback
@@ -177,10 +173,11 @@ export function useWorkspaceState() {
     agentStatusInFlightRef, startingVmIds, setStartingVmIds, proxyEnabled, setProxyEnabled, proxySpecInput,
     setProxySpecInput, killSwitch, setKillSwitch, directNetStep, setDirectNetStep, probeResult,
     setProbeResult, probing, setProbing, showSubImporter, setShowSubImporter, subInput, setSubInput,
-    subFetchProxy, setSubFetchProxy,
+    subFetchProxy, setSubFetchProxy, subHasSavedFetchProxy, setSubHasSavedFetchProxy,
+    subFetchProxyPreview, setSubFetchProxyPreview,
     subNodes, setSubNodes, subHasSavedUrl, setSubHasSavedUrl, subUrlPreview, setSubUrlPreview,
-    subUpdatedAtMs, setSubUpdatedAtMs, subSearch, setSubSearch, subLoading, setSubLoading, applyingNodeUri,
-    setApplyingNodeUri, transProvider, setTransProvider, transBaseUrl, setTransBaseUrl, transModel,
+    subUpdatedAtMs, setSubUpdatedAtMs, subSearch, setSubSearch, subLoading, setSubLoading, applyingNodeId,
+    setApplyingNodeId, transProvider, setTransProvider, transBaseUrl, setTransBaseUrl, transModel,
     setTransModel, upstreamLang, setUpstreamLang, transLang, setTransLang, transKeyInput, setTransKeyInput,
     syncingTransKeys, setSyncingTransKeys, vmCpus, setVmCpus, utcEightConfirmed, setUtcEightConfirmed,
     pendingUtc8, setPendingUtc8, tzStep, setTzStep, customTzMode, setCustomTzMode, vmMemoryMb,
@@ -191,7 +188,7 @@ export function useWorkspaceState() {
     downloadProgress, setDownloadProgress, downloadingImage, setDownloadingImage, bridgeTestOutput,
     setBridgeTestOutput, savingVmSettings, setSavingVmSettings, newProfileId, setNewProfileId,
     newProfileName, setNewProfileName, newProfileTimezone, setNewProfileTimezone, newProfileReuseTransFrom,
-    setNewProfileReuseTransFrom, newProfileProxy, setNewProfileProxy, newProfileKey, setNewProfileKey,
+    setNewProfileReuseTransFrom, newProfileProxy, setNewProfileProxy, newProfileSubNodeId, setNewProfileSubNodeId, newProfileKey, setNewProfileKey,
     toast, setToast, notify,
   };
 }

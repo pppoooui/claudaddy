@@ -20,12 +20,21 @@ pub(super) struct CdpLoopContext {
     pub app: AppHandle,
     pub profile_id: String,
     pub current_tab_id: String,
-    pub cmd_tx: mpsc::Sender<String>,
+    pub ack_tx: mpsc::UnboundedSender<String>,
+    pub ack_rx: mpsc::UnboundedReceiver<String>,
     pub cmd_rx: mpsc::Receiver<String>,
     pub next_id: Arc<AtomicU64>,
     pub pending_calls: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
     pub viewport_w: Arc<AtomicU32>,
     pub viewport_h: Arc<AtomicU32>,
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -126,7 +135,8 @@ pub(super) fn spawn_cdp_event_loop(
         app,
         profile_id: pid,
         current_tab_id,
-        cmd_tx: ack_tx,
+        ack_tx,
+        mut ack_rx,
         mut cmd_rx,
         next_id: ack_id_counter,
         pending_calls: pending_calls_bg,
@@ -135,13 +145,24 @@ pub(super) fn spawn_cdp_event_loop(
     } = ctx;
 
     tokio::spawn(async move {
-        let writer = tokio::spawn(async move {
-            while let Some(msg) = cmd_rx.recv().await {
+        let _writer_guard = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    ack = ack_rx.recv() => match ack {
+                        Some(m) => m,
+                        None => break,
+                    },
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
                 if ws_sink.send(Message::Text(msg.into())).await.is_err() {
                     break;
                 }
             }
-        });
+        }));
 
         let mut known_target_ids: HashSet<String> = HashSet::from([current_tab_id]);
         let mut discover_settled = false;
@@ -181,7 +202,8 @@ pub(super) fn spawn_cdp_event_loop(
             }
         }
 
-        writer.abort();
+        drop(_writer_guard);
+        known_target_ids.clear();
         pending_calls_bg.lock().await.clear();
         let _ = app.emit(
             "vm-browser-meta",
@@ -202,7 +224,7 @@ pub(super) fn spawn_cdp_event_loop(
 fn handle_cdp_event(
     app: &AppHandle,
     pid: &str,
-    ack_tx: &mpsc::Sender<String>,
+    ack_tx: &mpsc::UnboundedSender<String>,
     ack_id_counter: &Arc<AtomicU64>,
     vw_bg: &Arc<AtomicU32>,
     vh_bg: &Arc<AtomicU32>,
@@ -242,7 +264,7 @@ fn handle_cdp_event(
                     "method": "Page.screencastFrameAck",
                     "params": { "sessionId": session_id }
                 });
-                let _ = ack_tx.try_send(ack.to_string());
+                let _ = ack_tx.send(ack.to_string());
                 if !data.is_empty() {
                     let _ = app.emit(
                         "vm-browser-frame",
@@ -298,8 +320,14 @@ fn handle_cdp_event(
                 emit_meta(String::new(), None, true, new_popup);
             }
         }
-        "Target.targetInfoChanged" | "Target.targetDestroyed" => {
-            emit_meta(String::new(), None, true, None)
+        "Target.targetDestroyed" => {
+            if let Some(tid) = v.pointer("/params/targetId").and_then(Value::as_str) {
+                known_target_ids.remove(tid);
+            }
+            emit_meta(String::new(), None, true, None);
+        }
+        "Target.targetInfoChanged" => {
+            emit_meta(String::new(), None, true, None);
         }
         _ => {}
     }
@@ -339,11 +367,21 @@ pub(super) fn resolve_omnibox_url(raw: &str) -> String {
     format!("https://www.google.com/search?q={encoded}")
 }
 
-pub(super) fn rewrite_ws_url_to_host_port(ws_url: &str, host_port: u16) -> String {
-    if let Some(idx) = ws_url.find("/devtools/") {
-        return format!("ws://127.0.0.1:{host_port}{}", &ws_url[idx..]);
+pub(crate) fn rewrite_ws_url_to_host_port(ws_url: &str, host_port: u16) -> Result<String, String> {
+    let trimmed = ws_url.trim();
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("无效的 CDP WebSocket URL: {e}"))?;
+    if !matches!(parsed.scheme(), "ws" | "wss") {
+        return Err(format!("拒绝非 WebSocket 协议的 CDP 地址: {}", parsed.scheme()));
     }
-    ws_url.to_string()
+    let path = parsed.path();
+    if !path.starts_with("/devtools/")
+        || path.contains("..")
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("拒绝非法 CDP WebSocket 路径（必须位于 /devtools/ 下）".into());
+    }
+    Ok(format!("ws://127.0.0.1:{host_port}{path}"))
 }
 
 fn parse_accept_languages(accept_lang: &str, fallback_primary: &str) -> Vec<String> {

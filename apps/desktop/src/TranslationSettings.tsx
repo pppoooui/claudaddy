@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   KeyRound,
   RefreshCw,
@@ -126,6 +126,9 @@ export function TranslationSettings({ boot, runtime, settingsTab, transProvider,
   const [showMoreLanguages, setShowMoreLanguages] = useState(
     () => !isCommonUpstreamLanguage(upstreamLang),
   );
+  useEffect(() => {
+    setShowMoreLanguages(!isCommonUpstreamLanguage(activeProfile.upstream_lang));
+  }, [activeProfile.id]);
   const commonLanguageSelected = isCommonUpstreamLanguage(upstreamLang);
   const showExtendedLanguages = showMoreLanguages || !commonLanguageSelected;
   const customUpstreamLanguage =

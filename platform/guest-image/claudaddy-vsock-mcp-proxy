@@ -9,11 +9,13 @@ macOS host's whitelisted AppleHostBridge without opening any host network routes
 
 import argparse
 import os
-import select
 import socket
 import sys
+import threading
+import time
 
 VMADDR_CID_HOST = 2
+CONNECT_TIMEOUT_SECS = 10.0
 
 
 def parse_args() -> argparse.Namespace:
@@ -24,55 +26,117 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="Optional Unix socket path (for local host testing instead of AF_VSOCK)",
     )
+    parser.add_argument(
+        "--connect-timeout",
+        type=float,
+        default=CONNECT_TIMEOUT_SECS,
+        help="Bridge connect timeout in seconds (default: 10.0)",
+    )
     return parser.parse_args()
 
 
 def connect_bridge(args: argparse.Namespace) -> socket.socket:
+    timeout = max(0.5, float(args.connect_timeout))
     if args.unix_socket:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        sock.connect(args.unix_socket)
-        return sock
+        try:
+            sock.settimeout(timeout)
+            sock.connect(args.unix_socket)
+            sock.settimeout(None)
+            return sock
+        except Exception:
+            sock.close()
+            raise
     if not hasattr(socket, "AF_VSOCK"):
         raise RuntimeError("AF_VSOCK is not supported by this Python/OS runtime")
     sock = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
-    sock.connect((VMADDR_CID_HOST, args.port))
-    return sock
+    try:
+        sock.settimeout(timeout)
+        sock.connect((VMADDR_CID_HOST, args.port))
+        sock.settimeout(None)
+        return sock
+    except Exception:
+        sock.close()
+        raise
+
+
+def write_all_fd(fd: int, data: bytes) -> bool:
+    view = memoryview(data)
+    total = 0
+    while total < len(data):
+        try:
+            written = os.write(fd, view[total:])
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+        if written <= 0:
+            return False
+        total += written
+    return True
 
 
 def relay(sock: socket.socket) -> int:
     stdin_fd = sys.stdin.buffer.fileno()
     stdout_fd = sys.stdout.buffer.fileno()
-    sock_fd = sock.fileno()
-    stdin_open = True
+    write_error = threading.Event()
+    upload_done = threading.Event()
+    last_upload_at = [time.monotonic()]
 
-    while True:
-        read_list = [sock_fd]
-        if stdin_open:
-            read_list.append(stdin_fd)
-        readable, _, _ = select.select(read_list, [], [])
-
-        if stdin_fd in readable:
-            chunk = os.read(stdin_fd, 65536)
-            if not chunk:
-                stdin_open = False
+    def stdin_to_sock() -> None:
+        try:
+            while True:
                 try:
-                    sock.shutdown(socket.SHUT_WR)
+                    chunk = os.read(stdin_fd, 65536)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    try:
+                        sock.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    return
+                last_upload_at[0] = time.monotonic()
+                sock.sendall(chunk)
+                last_upload_at[0] = time.monotonic()
+        except OSError:
+            write_error.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        finally:
+            upload_done.set()
+
+    uploader = threading.Thread(target=stdin_to_sock, name="stdin-to-vsock", daemon=True)
+    uploader.start()
+
+    try:
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except InterruptedError:
+                continue
+            except OSError:
+                return 1 if write_error.is_set() else 0
+            if not chunk:
+                # Server closed its write side; allow any active stdin upload to drain cleanly
+                # without hanging indefinitely on an idle interactive stdin pipe.
+                while not upload_done.wait(0.1):
+                    if time.monotonic() - last_upload_at[0] > 0.25:
+                        break
+                return 1 if write_error.is_set() else 0
+            if not write_all_fd(stdout_fd, chunk):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-            else:
-                sock.sendall(chunk)
-
-        if sock_fd in readable:
-            chunk = sock.recv(65536)
-            if not chunk:
                 return 0
-            view = memoryview(chunk)
-            total = 0
-            while total < len(chunk):
-                written = os.write(stdout_fd, view[total:])
-                if written <= 0:
-                    return 0
-                total += written
+    finally:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 def main() -> int:

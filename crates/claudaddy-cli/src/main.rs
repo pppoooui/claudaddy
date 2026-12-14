@@ -179,6 +179,45 @@ async fn main() -> Result<()> {
     }
 }
 
+fn validate_http_url(label: &str, raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw)
+        .with_context(|| format!("invalid {label} '{raw}': malformed URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("invalid {label} '{raw}': must use http:// or https://");
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        bail!("invalid {label} '{raw}': missing host");
+    }
+    Ok(())
+}
+
+fn redact_proxy_spec_for_display(raw: &str) -> String {
+    match StaticProxySpec::parse(raw) {
+        Ok(parsed) => parsed.redacted_display(),
+        Err(_) => redact_secret(raw),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn delete_desktop_keychain_entry(profile_id: &str, field: &str) {
+    let account = format!("profile:{profile_id}:{field}");
+    let _ = std::process::Command::new("/usr/bin/security")
+        .args([
+            "delete-generic-password",
+            "-s",
+            "com.claudaddy.desktop",
+            "-a",
+            &account,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "macos"))]
+fn delete_desktop_keychain_entry(_profile_id: &str, _field: &str) {}
+
 async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<()> {
     match action {
         ProfileCommands::Create {
@@ -199,17 +238,11 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
             if let Some(spec) = proxy.as_deref() {
                 StaticProxySpec::parse(spec).context("invalid static proxy specification")?;
             }
-            if let Some(url) = upstream_base_url.as_deref()
-                && !url.starts_with("http://")
-                && !url.starts_with("https://")
-            {
-                bail!("invalid upstream_base_url '{url}': must start with http:// or https://");
+            if let Some(url) = upstream_base_url.as_deref() {
+                validate_http_url("upstream_base_url", url)?;
             }
-            if let Some(url) = translator_base_url.as_deref()
-                && !url.starts_with("http://")
-                && !url.starts_with("https://")
-            {
-                bail!("invalid translator_base_url '{url}': must start with http:// or https://");
+            if let Some(url) = translator_base_url.as_deref() {
+                validate_http_url("translator_base_url", url)?;
             }
 
             let created = store.create_profile(&id, name.as_deref(), port)?;
@@ -307,10 +340,8 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
             if let Some(k) = safe.translation.api_key.as_deref() {
                 safe.translation.api_key = Some(redact_secret(k));
             }
-            if let Some(raw) = safe.static_proxy.raw_spec.as_deref()
-                && let Ok(parsed) = StaticProxySpec::parse(raw)
-            {
-                safe.static_proxy.raw_spec = Some(parsed.redacted_display());
+            if let Some(raw) = safe.static_proxy.raw_spec.as_deref() {
+                safe.static_proxy.raw_spec = Some(redact_proxy_spec_for_display(raw));
             }
             println!("{}", serde_json::to_string_pretty(&safe)?);
         }
@@ -318,15 +349,22 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
         ProfileCommands::Mode { id, mode } => {
             let prof = store.update_translation_mode(&id, mode)?;
 
-            // Attempt live update on running proxy (best-effort)
+            // Attempt live update on running proxy (best-effort), sending Bearer token if present.
             let url = format!("{}/_claudaddy/mode", prof.local_base_url());
+            let token_path = store.paths().profile_dir(&id).join("proxy-control.token");
+            let control_token = std::fs::read_to_string(&token_path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(2))
                 .build()?;
-            let live_ok = client
-                .post(&url)
-                .json(&serde_json::json!({ "mode": mode }))
+            let mut req = client.post(&url).json(&serde_json::json!({ "mode": mode }));
+            if let Some(tok) = control_token {
+                req = req.bearer_auth(tok);
+            }
+            let live_ok = req
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
@@ -350,9 +388,19 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
             model,
             target_lang,
         } => {
+            if let Some(b) = base_url.as_deref() {
+                validate_http_url("translator base_url", b)?;
+            }
+            let updating_key = api_key.is_some();
             let prof = store.update_profile(&id, |prof| {
                 if let Some(k) = api_key {
-                    prof.translation.api_key = Some(k);
+                    let trimmed = k.trim().to_string();
+                    prof.translation.api_key = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    };
+                    prof.translation.api_key_ref = None;
                 }
                 if let Some(b) = base_url {
                     prof.translation.provider = TranslationProviderKind::OpenAiCompatible;
@@ -366,6 +414,9 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
                 }
                 Ok(())
             })?;
+            if updating_key {
+                delete_desktop_keychain_entry(&id, "translator_api_key");
+            }
             println!(
                 "Updated translator for '{}': {} ({}, key={})",
                 prof.id,
@@ -388,9 +439,11 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
                 store.update_profile(&id, |prof| {
                     prof.static_proxy.enabled = false;
                     prof.static_proxy.raw_spec = None;
+                    prof.static_proxy.spec_ref = None;
                     prof.static_proxy.kill_switch = kill_switch;
                     Ok(())
                 })?;
+                delete_desktop_keychain_entry(&id, "static_proxy_spec");
                 println!(
                     "Disabled static proxy for profile '{}' (kill_switch={})",
                     id, kill_switch
@@ -400,9 +453,11 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
                 store.update_profile(&id, |prof| {
                     prof.static_proxy.enabled = true;
                     prof.static_proxy.raw_spec = Some(spec.clone());
+                    prof.static_proxy.spec_ref = None;
                     prof.static_proxy.kill_switch = kill_switch;
                     Ok(())
                 })?;
+                delete_desktop_keychain_entry(&id, "static_proxy_spec");
                 println!(
                     "Configured static proxy for '{}': {} (kill_switch={})",
                     id,
@@ -414,6 +469,8 @@ async fn handle_profile(store: ProfileStore, action: ProfileCommands) -> Result<
 
         ProfileCommands::Delete { id } => {
             store.delete_profile(&id)?;
+            delete_desktop_keychain_entry(&id, "static_proxy_spec");
+            delete_desktop_keychain_entry(&id, "translator_api_key");
             println!("Deleted profile '{}'", id);
         }
     }

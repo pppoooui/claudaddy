@@ -382,11 +382,23 @@ pub fn format_bilingual_segment(original: &str, translated: &str) -> String {
         .take_while(|c| *c == ' ' || *c == '\t')
         .collect();
     let trans_clean = translated.trim();
+    let quoted_lines: Vec<String> = trans_clean
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_end_matches('\r');
+            if trimmed.is_empty() {
+                format!("{indent}>")
+            } else {
+                format!("{indent}> {trimmed}")
+            }
+        })
+        .collect();
+    let quoted = quoted_lines.join("\n");
 
     if trail_nl.is_empty() {
-        format!("{orig_no_nl}\n{indent}> {trans_clean}\n")
+        format!("{orig_no_nl}\n{quoted}\n")
     } else {
-        format!("{orig_no_nl}\n{indent}> {trans_clean}{trail_nl}")
+        format!("{orig_no_nl}\n{quoted}{trail_nl}")
     }
 }
 
@@ -466,6 +478,9 @@ mod tests {
     fn formats_bilingual_cleanly() {
         let out = format_bilingual_segment("  I fixed the bug.\n", "  我修复了这个错误。\n");
         assert_eq!(out, "  I fixed the bug.\n  > 我修复了这个错误。\n");
+
+        let multi = format_bilingual_segment("  Line one.\n", "第一行\n第二行");
+        assert_eq!(multi, "  Line one.\n  > 第一行\n  > 第二行\n");
     }
 
     struct EmptyMockTranslator(std::sync::atomic::AtomicUsize);

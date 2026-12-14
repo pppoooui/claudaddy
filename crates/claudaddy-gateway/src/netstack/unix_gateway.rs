@@ -5,10 +5,10 @@ use std::time::Duration;
 use claudaddy_core::StaticProxyConfig;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use tokio::sync::{RwLock, mpsc, watch};
 use tracing::{info, warn};
 
-use super::{GatewayStats, ZeroLeakGatewayConfig, ZeroLeakRouter};
+use super::{GatewayStats, ZeroLeakGatewayConfig, ZeroLeakRouter, wait_for_shutdown};
 
 struct HostForwardConnectCmd {
     guest_port: u16,
@@ -23,9 +23,19 @@ pub struct RunningUnixGateway {
     policy_epoch_tx: Arc<watch::Sender<u64>>,
     /// Maps `guest_port` (e.g. 9222) -> bound host loopback port (`127.0.0.1:<port>`).
     pub forwarded_ports: HashMap<u16, u16>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
     forward_handles: Vec<tokio::task::JoinHandle<()>>,
     join_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningUnixGateway {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        for h in self.forward_handles.drain(..) {
+            h.abort();
+        }
+        self.join_handle.abort();
+    }
 }
 
 impl RunningUnixGateway {
@@ -66,15 +76,34 @@ impl RunningUnixGateway {
         let stats = router.stats();
         let config = router.config_handle();
         let policy_epoch_tx = router.policy_epoch_handle();
+        let shutdown_tx = router.shutdown_handle();
         let mut policy_rx = policy_epoch_tx.subscribe();
 
         let (fwd_cmd_tx, mut fwd_cmd_rx) = mpsc::channel::<HostForwardConnectCmd>(64);
         let mut forwarded_ports = HashMap::new();
-        let mut forward_handles = Vec::new();
+        let mut forward_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         for spec in forwards_spec {
-            let listener = TcpListener::bind(("127.0.0.1", spec.host_port)).await?;
-            let bound_port = listener.local_addr()?.port();
+            let listener = match TcpListener::bind(("127.0.0.1", spec.host_port)).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = shutdown_tx.send(true);
+                    for h in forward_handles.drain(..) {
+                        h.abort();
+                    }
+                    return Err(e);
+                }
+            };
+            let bound_port = match listener.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(e) => {
+                    let _ = shutdown_tx.send(true);
+                    for h in forward_handles.drain(..) {
+                        h.abort();
+                    }
+                    return Err(e);
+                }
+            };
             forwarded_ports.insert(spec.guest_port, bound_port);
             info!(
                 profile = %profile_id,
@@ -85,8 +114,20 @@ impl RunningUnixGateway {
 
             let cmd_tx = fwd_cmd_tx.clone();
             let guest_port = spec.guest_port;
+            let fwd_shutdown_tx = Arc::clone(&shutdown_tx);
+            let mut accept_shutdown_rx = shutdown_tx.subscribe();
             let h = tokio::spawn(async move {
-                while let Ok((stream, _)) = listener.accept().await {
+                loop {
+                    let stream = tokio::select! {
+                        biased;
+                        _ = wait_for_shutdown(&mut accept_shutdown_rx) => break,
+                        res = listener.accept() => {
+                            match res {
+                                Ok((s, _)) => s,
+                                Err(_) => break,
+                            }
+                        }
+                    };
                     let _ = stream.set_nodelay(true);
                     let (to_host_tx, mut to_host_rx) = mpsc::channel::<Vec<u8>>(64);
                     let (from_host_tx, from_host_rx) = mpsc::channel::<Vec<u8>>(64);
@@ -103,32 +144,52 @@ impl RunningUnixGateway {
                         break;
                     }
 
+                    let mut rd_shutdown = fwd_shutdown_tx.subscribe();
+                    let mut wr_shutdown = fwd_shutdown_tx.subscribe();
                     tokio::spawn(async move {
                         let (mut rd, mut wr) = stream.into_split();
-                        let t1 = tokio::spawn(async move {
+                        let t1 = async move {
                             let mut buf = [0u8; 8192];
                             loop {
-                                match rd.read(&mut buf).await {
-                                    Ok(0) | Err(_) => {
-                                        let _ = from_host_tx.send(Vec::new()).await;
-                                        break;
-                                    }
-                                    Ok(n) => {
-                                        if from_host_tx.send(buf[..n].to_vec()).await.is_err() {
-                                            break;
+                                tokio::select! {
+                                    biased;
+                                    _ = from_host_tx.closed() => break,
+                                    _ = wait_for_shutdown(&mut rd_shutdown) => break,
+                                    res = rd.read(&mut buf) => {
+                                        match res {
+                                            Ok(0) | Err(_) => {
+                                                let _ = from_host_tx.send(Vec::new()).await;
+                                                break;
+                                            }
+                                            Ok(n) => {
+                                                if from_host_tx.send(buf[..n].to_vec()).await.is_err() {
+                                                    break;
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
-                        });
-                        let t2 = tokio::spawn(async move {
-                            while let Some(data) = to_host_rx.recv().await {
-                                if data.is_empty() || wr.write_all(&data).await.is_err() {
-                                    break;
+                        };
+                        let t2 = async move {
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    _ = wait_for_shutdown(&mut wr_shutdown) => break,
+                                    maybe_data = to_host_rx.recv() => {
+                                        match maybe_data {
+                                            Some(data) => {
+                                                if data.is_empty() || wr.write_all(&data).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            None => break,
+                                        }
+                                    }
                                 }
                             }
                             let _ = wr.shutdown().await;
-                        });
+                        };
                         let _ = tokio::join!(t1, t2);
                     });
                 }
@@ -136,7 +197,7 @@ impl RunningUnixGateway {
             forward_handles.push(h);
         }
 
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let mut shutdown_rx = shutdown_tx.subscribe();
         let join_handle = tokio::spawn(async move {
             info!(profile = %profile_id, "zero-leak L2/L3 gateway task started");
             let mut rx_buf = vec![0u8; 4096];
@@ -145,7 +206,8 @@ impl RunningUnixGateway {
 
             loop {
                 tokio::select! {
-                    _ = &mut shutdown_rx => {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => {
                         break;
                     }
                     Ok(()) = policy_rx.changed() => {
@@ -189,7 +251,7 @@ impl RunningUnixGateway {
             config,
             policy_epoch_tx,
             forwarded_ports,
-            shutdown_tx: Some(shutdown_tx),
+            shutdown_tx,
             forward_handles,
             join_handle,
         })
@@ -218,12 +280,10 @@ impl RunningUnixGateway {
     }
 
     pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
         for h in self.forward_handles.drain(..) {
             h.abort();
         }
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        let _ = self.join_handle.await;
+        let _ = (&mut self.join_handle).await;
     }
 }

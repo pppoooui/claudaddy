@@ -6,21 +6,26 @@ use bytes::Bytes;
 use claudaddy_core::TranslationMode;
 use futures_util::{Stream, StreamExt};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::engine::TranslationEngine;
 
 mod text_fence;
 pub use text_fence::{TextFenceStreamMachine, TextSegment};
 
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 /// Incremental line-oriented byte-to-frame SSE decoder per WHATWG EventSource spec.
 /// Handles `\r\n`, `\n`, `\r`, mixed line endings (`\n\r\n`, `\r\n\n`, `\r\r`), and arbitrary
-/// chunk/UTF-8 boundaries cleanly.
+/// chunk/UTF-8 boundaries cleanly while capping per-line and per-frame memory to prevent OOM.
 #[derive(Debug, Default)]
 pub struct SseFrameDecoder {
     line_buf: Vec<u8>,
     frame_lines: Vec<String>,
+    frame_bytes: usize,
     pending_cr: bool,
+    overflowed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,37 +62,138 @@ impl SseFrameDecoder {
                         frames.push(frame);
                     }
                 }
-                _ => self.line_buf.push(b),
+                _ => {
+                    if !self.overflowed {
+                        if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
+                            self.mark_overflow();
+                        } else {
+                            self.line_buf.push(b);
+                        }
+                    }
+                }
             }
         }
         frames
     }
 
+    /// Bounded push that returns an error if any SSE line exceeds 4 MiB or any frame exceeds 8 MiB.
+    pub fn try_push(&mut self, chunk: &[u8]) -> Result<Vec<RawSseFrame>, std::io::Error> {
+        let mut frames = Vec::new();
+        for &b in chunk {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if b == b'\n' {
+                    continue;
+                }
+            }
+            match b {
+                b'\r' => {
+                    self.pending_cr = true;
+                    if let Some(frame) = self.complete_line_checked()? {
+                        frames.push(frame);
+                    }
+                }
+                b'\n' => {
+                    if let Some(frame) = self.complete_line_checked()? {
+                        frames.push(frame);
+                    }
+                }
+                _ => {
+                    if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
+                        self.mark_overflow();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "SSE line exceeded maximum allowed size",
+                        ));
+                    }
+                    self.line_buf.push(b);
+                }
+            }
+        }
+        Ok(frames)
+    }
+
     pub fn finish(&mut self) -> Option<RawSseFrame> {
         self.pending_cr = false;
+        if self.overflowed {
+            self.reset_overflow();
+            return None;
+        }
         if !self.line_buf.is_empty() {
             let line = String::from_utf8_lossy(&self.line_buf).into_owned();
             self.line_buf.clear();
+            if self.frame_bytes.saturating_add(line.len()) > MAX_SSE_FRAME_BYTES {
+                self.reset_overflow();
+                return None;
+            }
+            self.frame_bytes += line.len();
             self.frame_lines.push(line);
         }
         self.dispatch_frame()
     }
 
+    fn mark_overflow(&mut self) {
+        self.overflowed = true;
+        self.line_buf.clear();
+        self.frame_lines.clear();
+        self.frame_bytes = 0;
+    }
+
+    fn reset_overflow(&mut self) {
+        self.overflowed = false;
+        self.line_buf.clear();
+        self.frame_lines.clear();
+        self.frame_bytes = 0;
+    }
+
     fn complete_line(&mut self) -> Option<RawSseFrame> {
+        if self.overflowed {
+            if self.line_buf.is_empty() {
+                self.reset_overflow();
+            } else {
+                self.line_buf.clear();
+            }
+            return None;
+        }
         if self.line_buf.is_empty() {
             return self.dispatch_frame();
         }
         let line = String::from_utf8_lossy(&self.line_buf).into_owned();
         self.line_buf.clear();
+        if self.frame_bytes.saturating_add(line.len()) > MAX_SSE_FRAME_BYTES {
+            self.mark_overflow();
+            return None;
+        }
+        self.frame_bytes += line.len();
         self.frame_lines.push(line);
         None
     }
 
+    fn complete_line_checked(&mut self) -> Result<Option<RawSseFrame>, std::io::Error> {
+        if self.line_buf.is_empty() {
+            return Ok(self.dispatch_frame());
+        }
+        let line = String::from_utf8_lossy(&self.line_buf).into_owned();
+        self.line_buf.clear();
+        if self.frame_bytes.saturating_add(line.len()) > MAX_SSE_FRAME_BYTES {
+            self.mark_overflow();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "SSE frame exceeded maximum allowed size",
+            ));
+        }
+        self.frame_bytes += line.len();
+        self.frame_lines.push(line);
+        Ok(None)
+    }
+
     fn dispatch_frame(&mut self) -> Option<RawSseFrame> {
         if self.frame_lines.is_empty() {
+            self.frame_bytes = 0;
             return None;
         }
         let lines = std::mem::take(&mut self.frame_lines);
+        self.frame_bytes = 0;
         let mut raw = lines.join("\n");
         raw.push_str("\n\n");
         Some(parse_raw_sse_lines(&lines, raw))
@@ -156,7 +262,8 @@ pub async fn transform_non_streaming_response(
             continue;
         }
         if let Some(Value::String(orig)) = block.get_mut("text") {
-            let mut machine = TextFenceStreamMachine::new();
+            let mut machine =
+                TextFenceStreamMachine::with_mid_line_flush(mode != TranslationMode::Bilingual);
             let mut segs = machine.feed(orig);
             segs.extend(machine.finish());
 
@@ -188,6 +295,18 @@ pub async fn transform_non_streaming_response(
 pub type ProxyByteStream =
     Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static>>;
 
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Wrap an upstream Anthropic SSE byte stream into a bidirectional translated SSE byte stream:
 /// - `tool_use` (`input_json_delta`), `thinking` (`thinking_delta` / `signature_delta`), and
 ///   fenced code blocks inside `text` blocks are emitted immediately at zero translation delay.
@@ -203,6 +322,22 @@ where
     S: Stream<Item = Result<Bytes, E>> + Send + 'static,
     E: std::fmt::Display + Send + 'static,
 {
+    let (_dummy_tx, dummy_rx) = watch::channel(false);
+    spawn_translating_sse_stream_with_shutdown(upstream, mode, engine, dummy_rx)
+}
+
+/// Same as `spawn_translating_sse_stream`, additionally aborting promptly when `shutdown_rx`
+/// transitions to `true` or when the downstream client disconnects (`tx.closed()`).
+pub fn spawn_translating_sse_stream_with_shutdown<S, E>(
+    upstream: S,
+    mode: TranslationMode,
+    engine: Arc<TranslationEngine>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> ProxyByteStream
+where
+    S: Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     tokio::spawn(async move {
@@ -210,7 +345,16 @@ where
         let mut decoder = SseFrameDecoder::new();
         let mut blocks: HashMap<usize, BlockTracker> = HashMap::new();
 
-        while let Some(chunk_res) = upstream.next().await {
+        loop {
+            let chunk_opt = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                next = upstream.next() => next,
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
             let chunk = match chunk_res {
                 Ok(b) => b,
                 Err(e) => {
@@ -220,30 +364,53 @@ where
             };
 
             if mode == TranslationMode::Off {
-                if tx.send(Ok(chunk)).await.is_err() {
+                if !send_cancellable(&tx, Ok(chunk), &mut shutdown_rx).await {
                     return;
                 }
                 continue;
             }
 
-            let frames = decoder.push(&chunk);
+            let frames = match decoder.try_push(&chunk) {
+                Ok(f) => f,
+                Err(err) => {
+                    let _ = tx.send(Err(err)).await;
+                    return;
+                }
+            };
             for frame in frames {
-                if !process_sse_frame(frame, mode, &engine, &mut blocks, &tx).await {
+                if !process_sse_frame(frame, mode, &engine, &mut blocks, &tx, &mut shutdown_rx)
+                    .await
+                {
                     return;
                 }
             }
         }
 
         if mode != TranslationMode::Off {
-            if let Some(frame) = decoder.finish() {
-                let _ = process_sse_frame(frame, mode, &engine, &mut blocks, &tx).await;
+            if let Some(frame) = decoder.finish()
+                && !process_sse_frame(frame, mode, &engine, &mut blocks, &tx, &mut shutdown_rx)
+                    .await
+            {
+                return;
             }
             // Defensive flush for any unclosed text blocks on abrupt stream EOF.
-            flush_all_open_blocks(&mut blocks, mode, &engine, &tx).await;
+            flush_all_open_blocks(&mut blocks, mode, &engine, &tx, &mut shutdown_rx).await;
         }
     });
 
     Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+async fn send_cancellable(
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    item: Result<Bytes, std::io::Error>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown_rx) => false,
+        res = tx.send(item) => res.is_ok(),
+    }
 }
 
 async fn process_sse_frame(
@@ -252,13 +419,14 @@ async fn process_sse_frame(
     engine: &TranslationEngine,
     blocks: &mut HashMap<usize, BlockTracker>,
     tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let Some(data_str) = &frame.data else {
-        return tx.send(Ok(Bytes::from(frame.raw))).await.is_ok();
+        return send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await;
     };
 
     let Ok(val) = serde_json::from_str::<Value>(data_str) else {
-        return tx.send(Ok(Bytes::from(frame.raw))).await.is_ok();
+        return send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await;
     };
 
     let event_type = val
@@ -285,7 +453,9 @@ async fn process_sse_frame(
 
             if block_type == "text" {
                 let mut active = ActiveTextBlock {
-                    machine: TextFenceStreamMachine::new(),
+                    machine: TextFenceStreamMachine::with_mid_line_flush(
+                        mode != TranslationMode::Bilingual,
+                    ),
                     original_full: String::new(),
                     emitted_full: String::new(),
                 };
@@ -298,16 +468,28 @@ async fn process_sse_frame(
                     {
                         cb.insert("text".to_string(), Value::String(String::new()));
                     }
-                    if tx
-                        .send(Ok(format_sse_event("content_block_start", &start_val)))
-                        .await
-                        .is_err()
+                    if !send_cancellable(
+                        tx,
+                        Ok(format_sse_event("content_block_start", &start_val)),
+                        shutdown_rx,
+                    )
+                    .await
                     {
                         return false;
                     }
                     active.original_full.push_str(&initial_text);
                     let segs = active.machine.feed(&initial_text);
-                    if !emit_segments(idx, segs, mode, engine, &mut active.emitted_full, tx).await {
+                    if !emit_segments(
+                        idx,
+                        segs,
+                        mode,
+                        engine,
+                        &mut active.emitted_full,
+                        tx,
+                        shutdown_rx,
+                    )
+                    .await
+                    {
                         return false;
                     }
                     blocks.insert(idx, BlockTracker::Text(active));
@@ -319,7 +501,7 @@ async fn process_sse_frame(
                 blocks.insert(idx, BlockTracker::Passthrough);
             }
 
-            tx.send(Ok(Bytes::from(frame.raw))).await.is_ok()
+            send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await
         }
 
         "content_block_delta" => {
@@ -332,11 +514,11 @@ async fn process_sse_frame(
 
             if delta_type != "text_delta" {
                 // input_json_delta, thinking_delta, signature_delta, citations_delta -> zero-latency passthrough!
-                return tx.send(Ok(Bytes::from(frame.raw))).await.is_ok();
+                return send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await;
             }
 
             let Some(BlockTracker::Text(active)) = blocks.get_mut(&idx) else {
-                return tx.send(Ok(Bytes::from(frame.raw))).await.is_ok();
+                return send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await;
             };
 
             let delta_text = val
@@ -351,29 +533,48 @@ async fn process_sse_frame(
 
             active.original_full.push_str(delta_text);
             let segs = active.machine.feed(delta_text);
-            emit_segments(idx, segs, mode, engine, &mut active.emitted_full, tx).await
+            emit_segments(
+                idx,
+                segs,
+                mode,
+                engine,
+                &mut active.emitted_full,
+                tx,
+                shutdown_rx,
+            )
+            .await
         }
 
         "content_block_stop" => {
             let idx = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
             if let Some(BlockTracker::Text(mut active)) = blocks.remove(&idx) {
                 let segs = active.machine.finish();
-                if !emit_segments(idx, segs, mode, engine, &mut active.emitted_full, tx).await {
+                if !emit_segments(
+                    idx,
+                    segs,
+                    mode,
+                    engine,
+                    &mut active.emitted_full,
+                    tx,
+                    shutdown_rx,
+                )
+                .await
+                {
                     return false;
                 }
                 engine.record_assistant_roundtrip(&active.emitted_full, &active.original_full);
             }
-            tx.send(Ok(Bytes::from(frame.raw))).await.is_ok()
+            send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await
         }
 
         "message_stop" => {
-            if !flush_all_open_blocks(blocks, mode, engine, tx).await {
+            if !flush_all_open_blocks(blocks, mode, engine, tx, shutdown_rx).await {
                 return false;
             }
-            tx.send(Ok(Bytes::from(frame.raw))).await.is_ok()
+            send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await
         }
 
-        _ => tx.send(Ok(Bytes::from(frame.raw))).await.is_ok(),
+        _ => send_cancellable(tx, Ok(Bytes::from(frame.raw)), shutdown_rx).await,
     }
 }
 
@@ -382,13 +583,24 @@ async fn flush_all_open_blocks(
     mode: TranslationMode,
     engine: &TranslationEngine,
     tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let mut keys: Vec<usize> = blocks.keys().copied().collect();
     keys.sort_unstable();
     for idx in keys {
         if let Some(BlockTracker::Text(mut active)) = blocks.remove(&idx) {
             let segs = active.machine.finish();
-            if !emit_segments(idx, segs, mode, engine, &mut active.emitted_full, tx).await {
+            if !emit_segments(
+                idx,
+                segs,
+                mode,
+                engine,
+                &mut active.emitted_full,
+                tx,
+                shutdown_rx,
+            )
+            .await
+            {
                 return false;
             }
             engine.record_assistant_roundtrip(&active.emitted_full, &active.original_full);
@@ -404,11 +616,19 @@ async fn emit_segments(
     engine: &TranslationEngine,
     emitted_full: &mut String,
     tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     for seg in segs {
         let out_text = match seg {
             TextSegment::Passthrough(s) => s,
-            TextSegment::Prose(s) => engine.render_prose_for_mode(&s, mode).await,
+            TextSegment::Prose(s) => {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return false,
+                    _ = wait_for_shutdown(shutdown_rx) => return false,
+                    rendered = engine.render_prose_for_mode(&s, mode) => rendered,
+                }
+            }
         };
         if out_text.is_empty() {
             continue;
@@ -422,10 +642,12 @@ async fn emit_segments(
                 "text": out_text
             }
         });
-        if tx
-            .send(Ok(format_sse_event("content_block_delta", &delta_event)))
-            .await
-            .is_err()
+        if !send_cancellable(
+            tx,
+            Ok(format_sse_event("content_block_delta", &delta_event)),
+            shutdown_rx,
+        )
+        .await
         {
             return false;
         }
@@ -539,5 +761,41 @@ mod tests {
             let datas: Vec<&str> = out.iter().filter_map(|f| f.data.as_deref()).collect();
             assert_eq!(datas, vec!["one", "two", "three", "four"]);
         }
+    }
+
+    #[test]
+    fn fence_machine_protects_four_space_list_indented_code_blocks_and_line_buffered_bilingual() {
+        let input = "- Step 1:\n    ```rust\n    fn ok() {}\n    ```\n- Done.\n";
+        let mut sm = TextFenceStreamMachine::with_mid_line_flush(false);
+        let mut all = Vec::new();
+        for ch in input.chars() {
+            all.extend(sm.feed(&ch.to_string()));
+        }
+        all.extend(sm.finish());
+        let passthrough: String = all
+            .iter()
+            .filter_map(|s| match s {
+                TextSegment::Passthrough(p) => Some(p.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(passthrough, "    ```rust\n    fn ok() {}\n    ```\n");
+
+        // Line-buffered mode does not split mid-sentence on `. `
+        let mut lb = TextFenceStreamMachine::with_mid_line_flush(false);
+        let segs = lb.feed("First long sentence here. Second sentence here.\n");
+        assert_eq!(
+            segs,
+            vec![TextSegment::Prose(
+                "First long sentence here. Second sentence here.\n".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn sse_decoder_caps_oversized_lines() {
+        let mut dec = SseFrameDecoder::new();
+        let huge = vec![b'a'; MAX_SSE_LINE_BYTES + 16];
+        assert!(dec.try_push(&huge).is_err());
     }
 }

@@ -17,7 +17,7 @@ type Props = Pick<WorkspaceState,
   | "setDownloadingImage" | "notify"
 > & {
   activeProfile: ProfileView | null;
-  refreshRuntime: (pid: string) => Promise<void>;
+  refreshRuntime: (pid: string, options?: { force?: boolean }) => Promise<void>;
   refreshAgentStatus: (pid: string) => Promise<void>;
   isVmRunning: boolean;
 };
@@ -29,7 +29,7 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
   setDownloadingImage, notify, activeProfile, refreshRuntime,
   refreshAgentStatus, isVmRunning, }: Props) {
   const handleStartVmFor = useCallback(
-    async (pid: string, silent = false) => {
+    async (pid: string, silent = false): Promise<boolean> => {
       const profile = boot?.profiles.find((p) => p.id === pid);
       if (profile && !profile.static_proxy_enabled && profile.kill_switch) {
         if (!silent) {
@@ -38,21 +38,22 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
             true,
           );
         }
-        return;
+        return false;
       }
       setStartingVmIds((prev) => ({ ...prev, [pid]: true }));
       try {
         await invoke("start_profile_vm", { profileId: pid });
-        await refreshRuntime(pid);
+        await refreshRuntime(pid, { force: true });
         // Re-poll quickly after boot so Chromium CDP (浏 ✓) lights up right away
         setTimeout(() => {
-          refreshRuntime(pid);
+          void refreshRuntime(pid, { force: true });
         }, 2500);
+        return true;
       } catch (err) {
         if (!silent) {
           notify(`启动虚拟机失败: ${String(err)}`, true);
         }
-        throw err;
+        return false;
       } finally {
         setStartingVmIds((prev) => {
           if (!prev[pid]) return prev;
@@ -68,16 +69,16 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
   const handleStopVmFor = async (pid: string) => {
     try {
       await invoke("stop_profile_vm", { profileId: pid });
-      refreshRuntime(pid);
+      void refreshRuntime(pid, { force: true });
       notify("隔离虚拟机已关闭");
     } catch (err) {
       notify(String(err), true);
     }
   };
 
-  const handleStartVm = async () => {
-    if (!activeProfile) return;
-    await handleStartVmFor(activeProfile.id);
+  const handleStartVm = async (): Promise<boolean> => {
+    if (!activeProfile) return false;
+    return handleStartVmFor(activeProfile.id);
   };
 
   const handleStopVm = async () => {
@@ -86,7 +87,7 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
   };
 
   const handleInstallBundledImage = useCallback(
-    async (force = false) => {
+    async (force = false): Promise<BaseImageStatus | null> => {
       setDownloadingImage(true);
       setDownloadProgress(null);
       try {
@@ -100,7 +101,7 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
         return status;
       } catch (err) {
         notify(`释放内置镜像失败: ${String(err)}`, true);
-        throw err;
+        return null;
       } finally {
         setDownloadingImage(false);
       }
@@ -117,11 +118,11 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
       !autoUnpackTriggeredRef.current
     ) {
       autoUnpackTriggeredRef.current = true;
-      handleInstallBundledImage(false).catch(() => { });
+      void handleInstallBundledImage(false);
     }
   }, [boot, handleInstallBundledImage]);
 
-  const handleDownloadBaseImage = async () => {
+  const handleDownloadBaseImage = async (): Promise<BaseImageStatus | null> => {
     setDownloadingImage(true);
     setDownloadProgress(null);
     try {
@@ -134,21 +135,20 @@ export function useVmActions({ currentProfile, boot, setBoot, agentStatus, setAg
       return status;
     } catch (err) {
       notify(`镜像拉取失败: ${String(err)}`, true);
-      throw err;
+      return null;
     } finally {
       setDownloadingImage(false);
     }
   };
 
-  const handleOneClickSetupAndStart = async () => {
+  const handleOneClickSetupAndStart = async (): Promise<boolean> => {
     if (!boot?.base_image.ready) {
-      if (boot?.base_image.bundled_available) {
-        await handleInstallBundledImage(false);
-      } else {
-        await handleDownloadBaseImage();
-      }
+      const status = boot?.base_image.bundled_available
+        ? await handleInstallBundledImage(false)
+        : await handleDownloadBaseImage();
+      if (!status?.ready) return false;
     }
-    await handleStartVm();
+    return handleStartVm();
   };
 
   const handleInstallClaude = useCallback(

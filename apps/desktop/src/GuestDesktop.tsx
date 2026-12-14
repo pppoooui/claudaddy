@@ -28,12 +28,12 @@ export function GuestDesktop({query}:{query:URLSearchParams}){
       display.current=client;
       client.scaleViewport=true;
       client.resizeSession=true;
-      client.addEventListener("connect",()=>{setReady(true);setStatus(folder)});
-      client.addEventListener("disconnect",()=>{setReady(false);setStatus("显示连接已断开，请关闭窗口后重开。")});
-      client.addEventListener("clipboard",e=>setCopied((e as CustomEvent).detail.text));
+      client.addEventListener("connect",()=>{if(closed)return;setReady(true);setStatus(folder)});
+      client.addEventListener("disconnect",()=>{if(closed)return;setReady(false);setStatus("显示连接已断开，请关闭窗口后重开。")});
+      client.addEventListener("clipboard",e=>{if(closed)return;setCopied((e as CustomEvent).detail.text)});
     }
-    connect().catch(e=>setStatus(String(e)));
-    return ()=>{closed=true;display.current?.disconnect()};
+    connect().catch(e=>{if(!closed)setStatus(String(e))});
+    return ()=>{closed=true;display.current?.disconnect();display.current=null};
   },[profileId,query]);
   async function translate(reply:boolean){
     setBusy(true);

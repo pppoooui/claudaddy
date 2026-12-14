@@ -1,38 +1,40 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use bytes::Bytes;
 use claudaddy_core::{CacheStats, ProfileCache, ProfileConfig, ProfileStore, TranslationMode};
-use claudaddy_gateway::{GatewayError, StaticProxySpec, build_upstream_http_client};
+use claudaddy_gateway::{build_upstream_http_client, resolve_egress_route};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::{RwLock, Semaphore, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::engine::{EngineMetricsSnapshot, TranslationEngine};
 use crate::error::{ProxyError, ProxyResult};
-use crate::sse::{spawn_translating_sse_stream, transform_non_streaming_response};
-use crate::translator::{OpenAiCompatibleTranslator, Translator};
+use crate::sse::{
+    ProxyByteStream, spawn_translating_sse_stream_with_shutdown, transform_non_streaming_response,
+};
+use crate::translator::{LockedTranslator, OpenAiCompatibleTranslator, Translator};
 use crate::upstream::transform_messages_request;
+
+const MAX_TRANSLATION_REQ_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_UPSTREAM_JSON_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONCURRENT_BUFFERED_REQUESTS: usize = 16;
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub ok: bool,
-    pub profile_id: String,
-    pub profile_name: String,
-    pub mode: TranslationMode,
-    pub upstream_base_url: String,
-    pub static_proxy_enabled: bool,
-    pub static_proxy_redacted: Option<String>,
-    pub kill_switch: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,78 @@ pub struct ProxyState {
     engine: Arc<TranslationEngine>,
     upstream_client: Result<reqwest::Client, String>,
     store: Option<ProfileStore>,
+    control_token: Arc<String>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+    body_buffer_semaphore: Arc<Semaphore>,
+}
+
+fn generate_control_token() -> String {
+    let mut bytes = [0u8; 32];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            filled = true;
+        }
+    }
+    if !filled {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let now_nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+        let mut x = now_nanos ^ (pid << 64) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for chunk in bytes.chunks_mut(8) {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            chunk.copy_from_slice(&(x as u64).to_le_bytes());
+        }
+    }
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_control_token_file(path: &std::path::Path, token: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(token.as_bytes())?;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, token)
+    }
 }
 
 impl ProxyState {
@@ -76,18 +150,54 @@ impl ProxyState {
         store: Option<ProfileStore>,
     ) -> Self {
         let target_lang = profile.translation.target_lang.clone();
-        let engine = Arc::new(TranslationEngine::new(translator, cache, target_lang, profile.translation.upstream_lang.clone()));
+        let engine = Arc::new(TranslationEngine::new(
+            translator,
+            cache,
+            target_lang,
+            profile.translation.upstream_lang.clone(),
+        ));
 
         let upstream_client =
             build_upstream_http_client(&profile.static_proxy, Duration::from_secs(30))
                 .map_err(|e| e.to_string());
+
+        let (shutdown_tx, _) = watch::channel(false);
 
         Self {
             profile: Arc::new(RwLock::new(profile)),
             engine,
             upstream_client,
             store,
+            control_token: Arc::new(generate_control_token()),
+            shutdown_tx: Arc::new(shutdown_tx),
+            body_buffer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_BUFFERED_REQUESTS)),
         }
+    }
+
+    pub fn control_token(&self) -> &str {
+        &self.control_token
+    }
+
+    pub fn verify_control_auth(&self, headers: &HeaderMap) -> bool {
+        let Some(auth) = headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        else {
+            return false;
+        };
+        if auth.len() < 7 || !auth[..7].eq_ignore_ascii_case("bearer ") {
+            return false;
+        }
+        let provided = auth[7..].trim();
+        constant_time_eq(provided.as_bytes(), self.control_token.as_bytes())
+    }
+
+    pub fn shutdown_rx(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub async fn mode(&self) -> TranslationMode {
@@ -112,8 +222,18 @@ pub struct RunningProxy {
     pub profile_id: String,
     pub listen_addr: SocketAddr,
     pub state: ProxyState,
+    control_token_path: Option<PathBuf>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RunningProxy {
+    fn drop(&mut self) {
+        self.state.trigger_shutdown();
+        if let Some(path) = self.control_token_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl RunningProxy {
@@ -121,15 +241,33 @@ impl RunningProxy {
         format!("http://{}", self.listen_addr)
     }
 
+    pub fn control_token(&self) -> &str {
+        self.state.control_token()
+    }
+
     pub async fn set_mode(&self, mode: TranslationMode) -> ProxyResult<()> {
         self.state.set_mode(mode).await
     }
 
     pub async fn shutdown(mut self) {
+        self.state.trigger_shutdown();
+        if let Some(path) = self.control_token_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.join_handle.await;
+        if tokio::time::timeout(SHUTDOWN_GRACE_PERIOD, &mut self.join_handle)
+            .await
+            .is_err()
+        {
+            warn!(
+                profile = %self.profile_id,
+                "profile proxy graceful shutdown timed out; aborting remaining connections"
+            );
+            self.join_handle.abort();
+            let _ = (&mut self.join_handle).await;
+        }
     }
 }
 
@@ -137,35 +275,34 @@ pub fn build_router(state: ProxyState) -> Router {
     Router::new()
         .route("/_claudaddy/health", get(handle_health))
         .route("/_claudaddy/status", get(handle_status))
-        .route("/_claudaddy/mode", post(handle_set_mode))
+        .route(
+            "/_claudaddy/mode",
+            post(handle_set_mode).layer(DefaultBodyLimit::max(4096)),
+        )
         .fallback(handle_proxy)
         .with_state(state)
 }
 
 /// Start a profile proxy using its configured DeepSeek/OpenAI-compatible translator.
+///
+/// Strictly enforces fail-closed Kill Switch policy: when the profile's egress route is locked
+/// (`!enabled && kill_switch`) or has a missing/invalid proxy spec, installs a `LockedTranslator`
+/// instead of falling back to host-direct or failing startup, so upstream requests receive
+/// `proxy_kill_switch` and translation calls never leak to the host network.
 pub async fn start_profile_proxy(
     profile: ProfileConfig,
     cache: ProfileCache,
     store: Option<ProfileStore>,
 ) -> ProxyResult<RunningProxy> {
-    // Route translation traffic through the static proxy only when a proxy
-    // spec is actually configured. A locked profile (enabled + kill switch but
-    // no address yet) must still start so requests can receive the typed
-    // `proxy_kill_switch` error instead of failing proxy startup.
-    let has_proxy_spec = profile
-        .static_proxy
-        .raw_spec
-        .as_deref()
-        .is_some_and(|spec| !spec.trim().is_empty());
-    let translator = if profile.static_proxy.enabled && has_proxy_spec {
-        Arc::new(OpenAiCompatibleTranslator::routed(
+    let translator: Arc<dyn Translator> = match resolve_egress_route(&profile.static_proxy) {
+        Ok(_) => match OpenAiCompatibleTranslator::routed(
             profile.translation.clone(),
             &profile.static_proxy,
-        )?)
-    } else {
-        Arc::new(OpenAiCompatibleTranslator::new(
-            profile.translation.clone(),
-        )?)
+        ) {
+            Ok(t) => Arc::new(t),
+            Err(e) => Arc::new(LockedTranslator::new(e.to_string())),
+        },
+        Err(e) => Arc::new(LockedTranslator::new(e.to_string())),
     };
     start_profile_proxy_with_translator(profile, cache, translator, store).await
 }
@@ -182,7 +319,17 @@ pub async fn start_profile_proxy_with_translator(
     let listen_addr = listener.local_addr()?;
     let profile_id = profile.id.clone();
 
+    let token_path = store
+        .as_ref()
+        .map(|s| s.paths().profile_dir(&profile_id).join("proxy-control.token"));
+
     let state = ProxyState::new(profile, cache, translator, store);
+    if let Some(ref path) = token_path
+        && let Err(e) = write_control_token_file(path, state.control_token())
+    {
+        warn!(profile = %profile_id, error = %e, "failed to write proxy control token file");
+    }
+
     let app = build_router(state.clone());
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -202,33 +349,25 @@ pub async fn start_profile_proxy_with_translator(
         profile_id,
         listen_addr,
         state,
+        control_token_path: token_path,
         shutdown_tx: Some(shutdown_tx),
         join_handle,
     })
 }
 
 async fn handle_health(State(state): State<ProxyState>) -> impl IntoResponse {
-    let prof = state.profile.read().await;
-    let mode = prof.translation.mode;
-    let redacted = prof
-        .static_proxy
-        .raw_spec
-        .as_deref()
-        .and_then(|s| StaticProxySpec::parse(s).ok())
-        .map(|p| p.redacted_display());
     axum::Json(HealthResponse {
         ok: state.upstream_client.is_ok(),
-        profile_id: prof.id.clone(),
-        profile_name: prof.name.clone(),
-        mode,
-        upstream_base_url: prof.upstream_base_url.clone(),
-        static_proxy_enabled: prof.static_proxy.enabled,
-        static_proxy_redacted: redacted,
-        kill_switch: prof.static_proxy.kill_switch,
     })
 }
 
-async fn handle_status(State(state): State<ProxyState>) -> impl IntoResponse {
+async fn handle_status(
+    State(state): State<ProxyState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !state.verify_control_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let prof = state.profile.read().await;
     let mode = prof.translation.mode;
     let cache_stats = state.engine.cache().stats().unwrap_or_default();
@@ -243,12 +382,23 @@ async fn handle_status(State(state): State<ProxyState>) -> impl IntoResponse {
         cache: cache_stats,
         metrics: state.engine.metrics().snapshot(),
     })
+    .into_response()
 }
 
 async fn handle_set_mode(
     State(state): State<ProxyState>,
-    axum::Json(req): axum::Json<SetModeRequest>,
+    headers: HeaderMap,
+    body: Bytes,
 ) -> impl IntoResponse {
+    if !state.verify_control_auth(&headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let req: SetModeRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(err) => {
+            return (StatusCode::BAD_REQUEST, format!("invalid JSON: {err}")).into_response();
+        }
+    };
     if let Err(err) = state.set_mode(req.mode).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
@@ -258,7 +408,8 @@ async fn handle_set_mode(
         ok: true,
         profile_id: prof_id,
         mode: req.mode,
-    }).into_response()
+    })
+    .into_response()
 }
 
 async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Response<Body> {
@@ -324,21 +475,65 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
         "proxying request to upstream"
     );
 
-    let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
-        Ok(b) => b,
+    let has_message_input =
+        is_messages_post || (method == Method::POST && path == "/v1/messages/count_tokens");
+    let has_roundtrip_entries = if has_message_input && mode == TranslationMode::Off {
+        state
+            .engine
+            .cache()
+            .stats()
+            .map(|s| s.roundtrip_entries > 0)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let should_buffer_and_transform =
+        has_message_input && (mode != TranslationMode::Off || has_roundtrip_entries);
+
+    let reqwest_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
         Err(e) => {
             return anthropic_error_response(
-                StatusCode::BAD_REQUEST,
+                StatusCode::METHOD_NOT_ALLOWED,
                 "invalid_request_error",
-                &format!("failed to read request body: {e}"),
+                &format!("unsupported HTTP method: {e}"),
             );
         }
     };
 
-    let has_message_input =
-        is_messages_post || (method == Method::POST && path == "/v1/messages/count_tokens");
-    let outbound_body = if has_message_input {
-        match transform_messages_request(&body_bytes, mode, &state.engine).await {
+    let mut upstream_req = client.request(reqwest_method, &target_url);
+
+    // Forward all client headers faithfully (including x-api-key, authorization Bearer OAuth,
+    // anthropic-version, anthropic-beta, x-stainless-*, user-agent, cookies, etc.)
+    // skipping hop-by-hop headers, content-length, and accept-encoding (managed by reqwest so
+    // gzip/br/deflate/zstd auto-decompression is always consistent with response headers).
+    for (name, value) in &req_headers {
+        if is_hop_by_hop_or_managed(name) {
+            continue;
+        }
+        upstream_req = upstream_req.header(name, value);
+    }
+
+    if should_buffer_and_transform {
+        let Ok(_permit) = state.body_buffer_semaphore.acquire().await else {
+            return anthropic_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy_shutting_down",
+                "Claudaddy proxy is shutting down",
+            );
+        };
+        let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_TRANSLATION_REQ_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return anthropic_error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    &format!("failed to read request body: {e}"),
+                );
+            }
+        };
+        let outbound_body = match transform_messages_request(&body_bytes, mode, &state.engine).await
+        {
             Ok(body) => Bytes::from(body),
             Err(err) => {
                 let user_msg = match err {
@@ -360,57 +555,41 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
                     &user_msg,
                 );
             }
+        };
+        if !outbound_body.is_empty() {
+            upstream_req = upstream_req.body(outbound_body);
         }
-    } else {
-        body_bytes
-    };
-
-    let reqwest_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
-        Ok(m) => m,
-        Err(e) => {
-            return anthropic_error_response(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "invalid_request_error",
-                &format!("unsupported HTTP method: {e}"),
-            );
-        }
-    };
-
-    let mut upstream_req = client.request(reqwest_method, &target_url);
-
-    // Forward all client headers faithfully (including x-api-key, authorization Bearer OAuth,
-    // anthropic-version, anthropic-beta, x-stainless-*, user-agent, cookies, etc.)
-    // skipping only hop-by-hop headers and content-length.
-    for (name, value) in &req_headers {
-        if is_hop_by_hop_or_managed(name) {
-            continue;
-        }
-        if is_messages_post && mode != TranslationMode::Off && name == http::header::ACCEPT_ENCODING
-        {
-            continue;
-        }
-        upstream_req = upstream_req.header(name, value);
+    } else if method != Method::GET && method != Method::HEAD {
+        let body_stream = req.into_body().into_data_stream();
+        upstream_req = upstream_req.body(reqwest::Body::wrap_stream(body_stream));
     }
 
-    if !outbound_body.is_empty() {
-        upstream_req = upstream_req.body(outbound_body);
-    }
-
-    let upstream_resp = match upstream_req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            let prof = state.profile.read().await;
-            let err_type = if prof.static_proxy.enabled && prof.static_proxy.kill_switch {
-                "proxy_kill_switch"
-            } else {
-                "upstream_connection_error"
-            };
-            warn!(error = %e, "upstream request failed");
+    let mut shutdown_rx = state.shutdown_rx();
+    let upstream_resp = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => {
             return anthropic_error_response(
-                StatusCode::BAD_GATEWAY,
-                err_type,
-                &format!("upstream request failed (never fell back to direct): {e}"),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy_shutting_down",
+                "Claudaddy proxy shut down while contacting upstream",
             );
+        }
+        res = upstream_req.send() => match res {
+            Ok(r) => r,
+            Err(e) => {
+                let prof = state.profile.read().await;
+                let err_type = if prof.static_proxy.enabled && prof.static_proxy.kill_switch {
+                    "proxy_kill_switch"
+                } else {
+                    "upstream_connection_error"
+                };
+                warn!(error = %e, "upstream request failed");
+                return anthropic_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    err_type,
+                    &format!("upstream request failed (never fell back to direct): {e}"),
+                );
+            }
         }
     };
 
@@ -436,10 +615,11 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
 
     // 1. Streaming SSE response on /v1/messages (2xx)
     if is_messages_post && status.is_success() && is_sse {
-        let stream = spawn_translating_sse_stream(
+        let stream = spawn_translating_sse_stream_with_shutdown(
             upstream_resp.bytes_stream(),
             mode,
             Arc::clone(&state.engine),
+            state.shutdown_rx(),
         );
         let mut builder = Response::builder().status(status);
         copy_response_headers(&resp_headers, builder.headers_mut().unwrap(), true);
@@ -452,9 +632,15 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
 
-    // 2. Non-streaming JSON response on /v1/messages (2xx)
+    // 2. Non-streaming JSON response on /v1/messages (2xx) — bounded streaming read (32 MiB cap)
     if is_messages_post && status.is_success() && is_json && mode != TranslationMode::Off {
-        let raw_bytes = match upstream_resp.bytes().await {
+        let raw_bytes = match read_bounded_upstream_body(
+            upstream_resp.bytes_stream(),
+            MAX_UPSTREAM_JSON_RESPONSE_BYTES,
+            state.shutdown_rx(),
+        )
+        .await
+        {
             Ok(b) => b,
             Err(e) => {
                 return anthropic_error_response(
@@ -473,14 +659,96 @@ async fn handle_proxy(State(state): State<ProxyState>, req: Request<Body>) -> Re
     }
 
     // 3. Transparent passthrough (non-2xx errors, OAuth endpoints, count_tokens, mode=off, etc.)
+    // Preserve any Content-Encoding/Content-Length that reqwest did not consume.
     let mut builder = Response::builder().status(status);
-    copy_response_headers(&resp_headers, builder.headers_mut().unwrap(), true);
-    let passthrough_stream = futures_util::StreamExt::map(upstream_resp.bytes_stream(), |res| {
-        res.map_err(|e| std::io::Error::other(e.to_string()))
-    });
+    copy_response_headers(&resp_headers, builder.headers_mut().unwrap(), false);
+    let passthrough_stream = spawn_cancellable_passthrough_stream(
+        upstream_resp.bytes_stream(),
+        state.shutdown_rx(),
+    );
     builder
         .body(Body::from_stream(passthrough_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+async fn read_bounded_upstream_body<S, E>(
+    stream: S,
+    max_bytes: usize,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<Vec<u8>, String>
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin,
+    E: std::fmt::Display,
+{
+    let mut stream = stream;
+    let mut buf = Vec::new();
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                return Err("proxy shut down while reading upstream response".into());
+            }
+            chunk = stream.next() => chunk,
+        };
+        let Some(chunk_res) = next else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!(
+                "upstream response exceeded maximum allowed size ({max_bytes} bytes)"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn spawn_cancellable_passthrough_stream<S, E>(
+    upstream: S,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> ProxyByteStream
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+    tokio::spawn(async move {
+        let mut upstream = Box::pin(upstream);
+        loop {
+            let chunk_opt = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                _ = wait_for_shutdown(&mut shutdown_rx) => return,
+                next = upstream.next() => next,
+            };
+            let Some(chunk_res) = chunk_opt else {
+                break;
+            };
+            let item = chunk_res.map_err(|e| std::io::Error::other(e.to_string()));
+            let sent = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => false,
+                res = tx.send(item) => res.is_ok(),
+            };
+            if !sent {
+                return;
+            }
+        }
+    });
+    Box::pin(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
 fn build_target_url(upstream_base: &str, uri: &Uri) -> String {
@@ -507,6 +775,7 @@ fn is_hop_by_hop_or_managed(name: &HeaderName) -> bool {
             | "transfer-encoding"
             | "upgrade"
             | "content-length"
+            | "accept-encoding"
     )
 }
 
@@ -550,22 +819,8 @@ fn anthropic_error_response(status: StatusCode, err_type: &str, message: &str) -
 }
 
 /// Helper to surface a typed Kill Switch error before even spawning a server if needed.
+/// Delegates directly to `resolve_egress_route` so validation always matches runtime routing.
 pub fn validate_profile_proxy_config(profile: &ProfileConfig) -> ProxyResult<()> {
-    if profile.static_proxy.enabled {
-        let raw = profile
-            .static_proxy
-            .raw_spec
-            .as_deref()
-            .unwrap_or("")
-            .trim();
-        if raw.is_empty() && profile.static_proxy.kill_switch {
-            return Err(ProxyError::Gateway(GatewayError::KillSwitchBlocked(
-                "static proxy enabled with kill_switch=true, but proxy spec is empty".into(),
-            )));
-        }
-        if !raw.is_empty() {
-            StaticProxySpec::parse(raw)?;
-        }
-    }
+    resolve_egress_route(&profile.static_proxy)?;
     Ok(())
 }

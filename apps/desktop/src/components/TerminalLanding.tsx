@@ -18,7 +18,7 @@ interface Props {
   installProgressText: string | null;
   fingerprintTimezone: string;
   staticProxyEnabled: boolean;
-  onOneClickSetupAndStart: () => Promise<void>;
+  onOneClickSetupAndStart: () => Promise<boolean>;
   onConfirmDirectNetwork: () => Promise<void>;
   onSelectDir: (dir: string) => void;
   onPickDir: () => Promise<void>;
@@ -179,9 +179,8 @@ export function TerminalLanding({ profileName, workingDir, sharedDirs, baseImage
                     setBootingVeil(true);
                     bootingClaudeRef.current = true;
                     bootTranscriptRef.current = "";
-                    try {
-                      await onOneClickSetupAndStart();
-                    } catch {
+                    const started = await onOneClickSetupAndStart();
+                    if (!started) {
                       setBootingVeil(false);
                       bootingClaudeRef.current = false;
                     }

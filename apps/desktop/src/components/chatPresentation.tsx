@@ -47,10 +47,10 @@ export interface ChatWorkspaceProps {
   permissionMode: string;
   onChangeModel: (model: string) => void;
   onChangePermissionMode: (mode: string) => void;
-  onSendPrompt: (prompt: string, original?: string) => Promise<void>;
+  onSendPrompt: (prompt: string, original?: string) => Promise<boolean>;
   onAbortChat: () => Promise<void>;
-  onStartVm: () => Promise<void>;
-  onOneClickSetupAndStart: () => Promise<void>;
+  onStartVm: () => Promise<boolean>;
+  onOneClickSetupAndStart: () => Promise<boolean>;
   onConfirmDirectNetwork: () => Promise<void>;
   onInstallClaude: (update?: boolean) => Promise<void>;
   onStartOAuthLogin: (method: "claudeai" | "console") => Promise<void>;

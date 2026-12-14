@@ -5,6 +5,22 @@ const path = require("path");
 
 const CLAUDE_PROJECTS_DIR = "/root/.claude/projects";
 
+// Cache keyed by fullPath -> { mtimeMs, size, summary }
+const sessionSummaryCache = new Map();
+let totalSessionParses = 0;
+
+function clearSessionSummaryCache() {
+  sessionSummaryCache.clear();
+  totalSessionParses = 0;
+}
+
+function getSessionCacheStats() {
+  return {
+    entries: sessionSummaryCache.size,
+    parses: totalSessionParses,
+  };
+}
+
 function extractTextFromContent(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -27,23 +43,68 @@ function summarizeTitle(text) {
   return cleaned.length > 56 ? `${cleaned.slice(0, 56)}…` : cleaned;
 }
 
-function listNativeSessions() {
-  const sessions = [];
-  if (!fs.existsSync(CLAUDE_PROJECTS_DIR)) return sessions;
+function parseSessionSummary(raw, sessionId, direntName, mtimeMs) {
+  totalSessionParses += 1;
+  let cwd = "";
+  let firstTitle = "";
+  let messageCount = 0;
 
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!cwd && typeof rec.cwd === "string" && rec.cwd) {
+      cwd = rec.cwd;
+    }
+    if (rec.type === "user" && !rec.isMeta && rec.message) {
+      const text = extractTextFromContent(rec.message.content);
+      if (text && !text.startsWith("[Request interrupted")) {
+        messageCount += 1;
+        if (!firstTitle) firstTitle = summarizeTitle(text);
+      }
+    } else if (rec.type === "assistant" && rec.message) {
+      messageCount += 1;
+    }
+  }
+
+  if (messageCount === 0) return null;
+
+  const projectName = cwd
+    ? path.basename(cwd) || cwd
+    : direntName.replace(/^-workspace-/, "") || "工作区";
+
+  return {
+    session_id: sessionId,
+    title: firstTitle || "工作会话",
+    cwd: cwd || "/workspace",
+    project_name: projectName,
+    updated_at_ms: Math.floor(mtimeMs),
+    message_count: messageCount,
+  };
+}
+
+async function listNativeSessions(projectsDir = CLAUDE_PROJECTS_DIR) {
+  const sessions = [];
   let projectDirs = [];
   try {
-    projectDirs = fs.readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true });
+    projectDirs = await fs.promises.readdir(projectsDir, { withFileTypes: true });
   } catch {
     return sessions;
   }
 
+  const dirPrefix = projectsDir.endsWith(path.sep) ? projectsDir : `${projectsDir}${path.sep}`;
+  const seenPaths = new Set();
+
   for (const dirent of projectDirs) {
     if (!dirent.isDirectory()) continue;
-    const pDir = path.join(CLAUDE_PROJECTS_DIR, dirent.name);
+    const pDir = path.join(projectsDir, dirent.name);
     let files = [];
     try {
-      files = fs.readdirSync(pDir);
+      files = await fs.promises.readdir(pDir);
     } catch {
       continue;
     }
@@ -53,58 +114,42 @@ function listNativeSessions() {
       const fullPath = path.join(pDir, file);
       let stat;
       try {
-        stat = fs.statSync(fullPath);
+        stat = await fs.promises.stat(fullPath);
       } catch {
         continue;
       }
       if (!stat.isFile() || stat.size < 20) continue;
 
-      const sessionId = file.slice(0, -6);
-      let cwd = "";
-      let firstTitle = "";
-      let messageCount = 0;
-
-      try {
-        const raw = fs.readFileSync(fullPath, "utf8");
-        for (const line of raw.split("\n")) {
-          if (!line.trim()) continue;
-          let rec;
-          try {
-            rec = JSON.parse(line);
-          } catch {
-            continue;
-          }
-          if (!cwd && typeof rec.cwd === "string" && rec.cwd) {
-            cwd = rec.cwd;
-          }
-          if (rec.type === "user" && !rec.isMeta && rec.message) {
-            const text = extractTextFromContent(rec.message.content);
-            if (text && !text.startsWith("[Request interrupted")) {
-              messageCount += 1;
-              if (!firstTitle) firstTitle = summarizeTitle(text);
-            }
-          } else if (rec.type === "assistant" && rec.message) {
-            messageCount += 1;
-          }
+      seenPaths.add(fullPath);
+      const cached = sessionSummaryCache.get(fullPath);
+      let summary;
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        summary = cached.summary;
+      } else {
+        const sessionId = file.slice(0, -6);
+        try {
+          const raw = await fs.promises.readFile(fullPath, "utf8");
+          summary = parseSessionSummary(raw, sessionId, dirent.name, stat.mtimeMs);
+          sessionSummaryCache.set(fullPath, {
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            summary,
+          });
+        } catch {
+          continue;
         }
-      } catch {
-        continue;
       }
 
-      if (messageCount === 0) continue;
+      if (summary) {
+        sessions.push(summary);
+      }
+    }
+  }
 
-      const projectName = cwd
-        ? path.basename(cwd) || cwd
-        : dirent.name.replace(/^-workspace-/, "") || "工作区";
-
-      sessions.push({
-        session_id: sessionId,
-        title: firstTitle || "工作会话",
-        cwd: cwd || "/workspace",
-        project_name: projectName,
-        updated_at_ms: Math.floor(stat.mtimeMs),
-        message_count: messageCount,
-      });
+  // Evict cache entries for deleted files under this projectsDir
+  for (const key of sessionSummaryCache.keys()) {
+    if (key.startsWith(dirPrefix) && !seenPaths.has(key)) {
+      sessionSummaryCache.delete(key);
     }
   }
 
@@ -320,6 +365,7 @@ function deleteSession(sessionId) {
   const file = findSessionFile(sessionId);
   if (!file) return { ok: false, notFound: true };
   fs.unlinkSync(file);
+  sessionSummaryCache.delete(file);
   return { ok: true, deleted: sessionId };
 }
 
@@ -329,4 +375,6 @@ module.exports = {
   loadSessionTranscript,
   deleteSession,
   normalizeToolSummary,
+  clearSessionSummaryCache,
+  getSessionCacheStats,
 };

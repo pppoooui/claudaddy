@@ -8,7 +8,7 @@ if ! test -f /var/lib/claudaddy-desktop-ready || ! command -v claude-desktop >/d
     apt-get -o Acquire::Retries=3 install -y --no-upgrade --no-install-recommends curl gnupg ca-certificates
     key=/usr/share/keyrings/claude-desktop-archive-keyring.asc
     curl -fsSL https://downloads.claude.ai/claude-desktop/key.asc -o /run/cd-signing.asc
-    fingerprint=$(gpg --show-keys --with-colons /run/cd-signing.asc | awk -F: '$1=="fpr"{print $10}')
+    fingerprint=$(gpg --show-keys --with-colons /run/cd-signing.asc | awk -F: '/^pub/{f=1} f && /^fpr/{print $10; exit}')
     test "$fingerprint" = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE || { echo 'Anthropic signing key mismatch' >&2; exit 1; }
     install -m644 /run/cd-signing.asc "$key"
     echo "deb [arch=arm64 signed-by=$key] https://downloads.claude.ai/claude-desktop/apt/stable stable main" >/etc/apt/sources.list.d/claude-desktop.list
@@ -16,7 +16,13 @@ if ! test -f /var/lib/claudaddy-desktop-ready || ! command -v claude-desktop >/d
     apt-get -o Acquire::Retries=3 install -y --no-upgrade --no-install-recommends claude-desktop tigervnc-standalone-server openbox xauth x11-utils dbus-x11 xdg-utils socat gnome-keyring fonts-noto-cjk
     touch /var/lib/claudaddy-desktop-ready
 fi
-id cdviewer >/dev/null 2>&1 || useradd -m -u "$3" -s /bin/bash cdviewer
+if ! id cdviewer >/dev/null 2>&1; then
+    if getent passwd "$3" >/dev/null 2>&1; then
+        useradd -m -s /bin/bash cdviewer
+    else
+        useradd -m -u "$3" -s /bin/bash cdviewer
+    fi
+fi
 install -d -m700 -o cdviewer -g cdviewer /run/cdviewer
 runuser -u cdviewer -- env -u ANTHROPIC_BASE_URL DISPLAY=:73 XDG_RUNTIME_DIR=/run/cdviewer bash -s -- "$1" "$2" <<'USER'
 set -eu

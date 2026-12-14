@@ -224,8 +224,10 @@ export function ChatWorkspace({
       queueCurrentInput();
       return;
     }
-    setInput("");
-    await onSendPrompt(text);
+    const sent = await onSendPrompt(text);
+    if (sent) {
+      setInput("");
+    }
   };
 
   const handleStop = async () => {
@@ -252,11 +254,10 @@ export function ChatWorkspace({
     }
     setStartingVm(true);
     try {
-      if (!baseImageReady) {
-        await onOneClickSetupAndStart();
-      } else {
-        await onStartVm();
-      }
+      const started = !baseImageReady
+        ? await onOneClickSetupAndStart()
+        : await onStartVm();
+      if (!started) return;
       // 启动后直接弹出独立的官方风格 Claude Code 工作区。
       void openWorkspaceWindow({
         profileId,

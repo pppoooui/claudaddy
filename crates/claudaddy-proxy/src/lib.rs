@@ -20,7 +20,8 @@ pub use server::{
 };
 pub use sse::{
     RawSseFrame, SseFrameDecoder, TextFenceStreamMachine, TextSegment, format_sse_event,
-    spawn_translating_sse_stream, transform_non_streaming_response,
+    spawn_translating_sse_stream, spawn_translating_sse_stream_with_shutdown,
+    transform_non_streaming_response,
 };
-pub use translator::{OpenAiCompatibleTranslator, TranslationRequest, Translator};
+pub use translator::{LockedTranslator, OpenAiCompatibleTranslator, TranslationRequest, Translator};
 pub use upstream::transform_messages_request;

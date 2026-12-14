@@ -31,10 +31,10 @@ type Props = Pick<WorkspaceState,
   boot: BootstrapState;
   activeProfile: ProfileView;
   handleSaveVmSettings: () => Promise<void>;
-  handleStartVm: () => Promise<void>;
+  handleStartVm: () => Promise<boolean>;
   handleStopVm: () => Promise<void>;
-  handleInstallBundledImage: (force?: boolean) => Promise<BaseImageStatus>;
-  handleDownloadBaseImage: () => Promise<BaseImageStatus>;
+  handleInstallBundledImage: (force?: boolean) => Promise<BaseImageStatus | null>;
+  handleDownloadBaseImage: () => Promise<BaseImageStatus | null>;
   handleTestAppleBridge: () => Promise<void>;
   handleOpenSystemTerminal: () => Promise<void>;
   handleSelectDirectory: (dir: string | null) => void;
@@ -87,8 +87,10 @@ export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, s
               <button
                 type="button"
                 onClick={async () => {
-                  await handleStartVm();
-                  setShowSettingsModal(false);
+                  const started = await handleStartVm();
+                  if (started) {
+                    setShowSettingsModal(false);
+                  }
                 }}
                 className="rounded-xl bg-[#D97757] hover:bg-[#C76545] text-white px-3.5 py-1.5 text-xs font-medium cursor-pointer"
               >

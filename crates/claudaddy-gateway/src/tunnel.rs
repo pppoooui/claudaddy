@@ -1,9 +1,9 @@
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -88,16 +88,213 @@ impl TunnelTarget {
     }
 }
 
+/// Returns `true` if `ip` is a loopback, private, link-local, multicast, broadcast, unspecified,
+/// CGNAT, FakeIP/benchmark, documentation, or reserved IPv4/IPv6 address that MUST be blocked from
+/// VM egress to protect the host network and LAN.
+pub fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || o[0] == 0 // 0.0.0.0/8 ("this network")
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments 192.0.0.0/24
+                || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1 192.0.2.0/24
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmark / FakeIP 198.18.0.0/15
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2 198.51.100.0/24
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3 203.0.113.0/24
+                || o[0] >= 240 // Reserved 240.0.0.0/4 (incl. broadcast)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(mapped));
+            }
+            let segs = v6.segments();
+            // Block ::, ::1, and deprecated IPv4-compatible ::a.b.c.d (::/96)
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                return true;
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segs[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (segs[0] & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (segs[0] & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
+                || (segs[0] == 0x2001 && segs[1] == 0x0db8) // Documentation 2001:db8::/32
+        }
+    }
+}
+
 /// Returns true if an IPv4 address is a private, loopback, link-local, or multicast host/LAN address
 /// that MUST be blocked from VM egress to protect the host network.
 pub fn is_blocked_private_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_unspecified()
-        || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64) // CGNAT 100.64.0.0/10
+    is_blocked_ip(IpAddr::V4(ip))
+}
+
+/// Strictly validate a public DNS hostname per RFC 1035/1123:
+/// - Total length 1..=253 bytes (after optional single trailing dot)
+/// - At least 2 labels, each 1..=63 bytes, ASCII `[a-zA-Z0-9_-]`, no leading/trailing `-`
+/// - Rejects control chars, CRLF, whitespace, `:`, `/`, `@`, `[`, `]`
+/// - Rejects IPv4/IPv6 literals (including numeric/hex/octal shorthands)
+/// - Rejects `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`, `*.localdomain`
+pub fn validate_public_hostname(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host
+        .bytes()
+        .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let h = host.strip_suffix('.').unwrap_or(host);
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    if h.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+
+    let lower = h.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".localdomain")
+    {
+        return false;
+    }
+
+    let mut label_count = 0usize;
+    let mut last_label = "";
+    for label in h.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+
+    if label_count < 2 {
+        return false;
+    }
+
+    // TLD must be purely alphabetic (len >= 2) or valid punycode (`xn--...`),
+    // rejecting numeric/octal/hex IPv4 shorthands like `127.1` or `0x7f.0.0.1`.
+    let last_lower = last_label.to_ascii_lowercase();
+    (last_lower.len() >= 2 && last_lower.bytes().all(|b| b.is_ascii_alphabetic()))
+        || (last_lower.starts_with("xn--") && last_lower.len() > 4)
+}
+
+fn configure_tcp_keepalive(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let enable: libc::c_int = 1;
+        let idle_secs: libc::c_int = 30;
+        let intvl_secs: libc::c_int = 10;
+        let probes: libc::c_int = 3;
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enable as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            #[cfg(target_os = "macos")]
+            {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPALIVE,
+                    (&idle_secs as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl_secs as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&probes as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPIDLE,
+                    (&idle_secs as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPINTVL,
+                    (&intvl_secs as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let _ = libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_KEEPCNT,
+                    (&probes as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+}
+
+fn validate_tunnel_target(target: &TunnelTarget) -> GatewayResult<()> {
+    match target {
+        TunnelTarget::Ipv4(ip, _) => {
+            if is_blocked_ip(IpAddr::V4(*ip)) {
+                return Err(GatewayError::KillSwitchBlocked(format!(
+                    "blocked direct VM access to private/host IP {ip}"
+                )));
+            }
+        }
+        TunnelTarget::Domain(host, _) => {
+            if !validate_public_hostname(host) {
+                return Err(GatewayError::KillSwitchBlocked(format!(
+                    "blocked VM access to invalid or private hostname '{host}'"
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn default_tls_client_config() -> Arc<ClientConfig> {
@@ -123,13 +320,7 @@ pub async fn dial_tunnel(
     target: &TunnelTarget,
     timeout: Duration,
 ) -> GatewayResult<TunnelStream> {
-    if let TunnelTarget::Ipv4(ip, _) = target
-        && is_blocked_private_ipv4(*ip)
-    {
-        return Err(GatewayError::KillSwitchBlocked(format!(
-            "blocked direct VM access to private/host IP {ip}"
-        )));
-    }
+    validate_tunnel_target(target)?;
 
     match resolve_egress_route(cfg)? {
         EgressRoute::StaticProxy(spec) => dial_via_proxy_spec(&spec, target, timeout, "static").await,
@@ -137,15 +328,73 @@ pub async fn dial_tunnel(
             dial_via_proxy_spec(&sys_proxy, target, timeout, "host system").await
         }
         EgressRoute::HostDirect => {
-            let addr = format!("{}:{}", target.host_string(), target.port());
-            let stream = tokio::time::timeout(timeout, TcpStream::connect(&addr))
-                .await
-                .map_err(|_| {
-                    GatewayError::KillSwitchBlocked(format!("connect timeout to {addr}"))
-                })?
-                .map_err(|e| GatewayError::KillSwitchBlocked(e.to_string()))?;
-            let _ = stream.set_nodelay(true);
-            Ok(TunnelStream::Plain(stream))
+            let deadline = Instant::now() + timeout;
+            let validated_addrs: Vec<SocketAddr> = match target {
+                TunnelTarget::Ipv4(ip, port) => vec![SocketAddr::new(IpAddr::V4(*ip), *port)],
+                TunnelTarget::Domain(host, port) => {
+                    let resolved: Vec<SocketAddr> = tokio::time::timeout(
+                        timeout,
+                        tokio::net::lookup_host((host.as_str(), *port)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        GatewayError::KillSwitchBlocked(format!(
+                            "DNS lookup timeout for {host}:{port}"
+                        ))
+                    })?
+                    .map_err(|e| GatewayError::KillSwitchBlocked(e.to_string()))?
+                    .collect();
+
+                    if resolved.is_empty() {
+                        return Err(GatewayError::KillSwitchBlocked(format!(
+                            "DNS lookup returned no addresses for {host}:{port}"
+                        )));
+                    }
+                    // Reject if ANY resolved address is private/loopback/reserved (anti-DNS-rebinding).
+                    for addr in &resolved {
+                        if is_blocked_ip(addr.ip()) {
+                            return Err(GatewayError::KillSwitchBlocked(format!(
+                                "blocked DNS resolution for '{host}' to private/host IP {}",
+                                addr.ip()
+                            )));
+                        }
+                    }
+                    resolved
+                }
+            };
+
+            let mut last_err = None;
+            for addr in validated_addrs {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(GatewayError::KillSwitchBlocked(format!(
+                        "connect timeout to {}:{}",
+                        target.host_string(),
+                        target.port()
+                    )));
+                }
+                match tokio::time::timeout(remaining, TcpStream::connect(addr)).await {
+                    Ok(Ok(stream)) => {
+                        configure_tcp_keepalive(&stream);
+                        return Ok(TunnelStream::Plain(stream));
+                    }
+                    Ok(Err(e)) => last_err = Some(e.to_string()),
+                    Err(_) => {
+                        return Err(GatewayError::KillSwitchBlocked(format!(
+                            "connect timeout to {addr}"
+                        )));
+                    }
+                }
+            }
+            Err(GatewayError::KillSwitchBlocked(last_err.unwrap_or_else(
+                || {
+                    format!(
+                        "failed to connect to {}:{}",
+                        target.host_string(),
+                        target.port()
+                    )
+                },
+            )))
         }
     }
 }
@@ -179,6 +428,7 @@ async fn dial_via_proxy_spec(
 }
 
 async fn dial_socks5(spec: &StaticProxySpec, target: &TunnelTarget) -> GatewayResult<TcpStream> {
+    validate_tunnel_target(target)?;
     let mut stream = TcpStream::connect((spec.host.as_str(), spec.port))
         .await
         .map_err(|e| {
@@ -187,7 +437,7 @@ async fn dial_socks5(spec: &StaticProxySpec, target: &TunnelTarget) -> GatewayRe
                 spec.redacted_display()
             ))
         })?;
-    let _ = stream.set_nodelay(true);
+    configure_tcp_keepalive(&stream);
 
     let has_auth = spec.username.is_some();
     if has_auth {
@@ -343,6 +593,7 @@ async fn perform_http_connect_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    validate_tunnel_target(target)?;
     let authority = format!("{}:{}", target.host_string(), target.port());
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(user) = &spec.username {
@@ -403,7 +654,7 @@ async fn dial_http_connect(
                 spec.redacted_display()
             ))
         })?;
-    let _ = stream.set_nodelay(true);
+    configure_tcp_keepalive(&stream);
     perform_http_connect_handshake(&mut stream, spec, target).await?;
     Ok(stream)
 }
@@ -413,6 +664,7 @@ async fn dial_https_connect_with_tls(
     target: &TunnelTarget,
     tls_config: Arc<ClientConfig>,
 ) -> GatewayResult<TunnelStream> {
+    validate_tunnel_target(target)?;
     let tcp = TcpStream::connect((spec.host.as_str(), spec.port))
         .await
         .map_err(|e| {
@@ -421,7 +673,7 @@ async fn dial_https_connect_with_tls(
                 spec.redacted_display()
             ))
         })?;
-    let _ = tcp.set_nodelay(true);
+    configure_tcp_keepalive(&tcp);
 
     let host_clean = spec
         .host
@@ -556,5 +808,88 @@ mod tests {
         let mut out2 = [0u8; 8];
         s2.read_exact(&mut out2).await.unwrap();
         assert_eq!(&out2, b"PING-TLS");
+    }
+
+    #[tokio::test]
+    async fn blocks_private_loopback_ipv6_fakeip_and_crlf_targets() {
+        for blocked_ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.5",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.9.9",
+            "198.19.255.1",
+            "240.0.0.1",
+            "0.0.0.0",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:198.18.0.2",
+        ] {
+            let ip: IpAddr = blocked_ip.parse().unwrap();
+            assert!(is_blocked_ip(ip), "expected {blocked_ip} to be blocked");
+        }
+        assert!(!is_blocked_ip("1.1.1.1".parse().unwrap()));
+        assert!(!is_blocked_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_blocked_ip("2606:4700:4700::1111".parse().unwrap()));
+        assert!(!is_blocked_ip("::ffff:1.1.1.1".parse().unwrap()));
+
+        assert!(validate_public_hostname("api.anthropic.com"));
+        assert!(validate_public_hostname("_srv.api.example.com"));
+        for bad_host in [
+            "127.0.0.1",
+            "localhost",
+            "foo.localhost",
+            "mac.local",
+            "db.internal",
+            "router.home.arpa",
+            "[::1]",
+            "::1",
+            "192.168.1.1",
+            "198.18.9.9",
+            "evil.com\r\nProxy-Authorization: leaked",
+            "evil.com:443",
+            "evil host.com",
+            "singlelabel",
+        ] {
+            assert!(
+                !validate_public_hostname(bad_host),
+                "expected '{bad_host}' to be rejected"
+            );
+        }
+
+        // dial_tunnel in HostDirect mode must reject all private/loopback/CRLF targets with KillSwitchBlocked
+        let direct_cfg = StaticProxyConfig {
+            enabled: false,
+            kill_switch: false,
+            ..Default::default()
+        };
+        for target in [
+            TunnelTarget::Ipv4(Ipv4Addr::new(127, 0, 0, 1), 80),
+            TunnelTarget::Ipv4(Ipv4Addr::new(192, 168, 1, 1), 80),
+            TunnelTarget::Ipv4(Ipv4Addr::new(198, 18, 9, 9), 443),
+            TunnelTarget::Domain("127.0.0.1".into(), 80),
+            TunnelTarget::Domain("localhost".into(), 80),
+            TunnelTarget::Domain("[::1]".into(), 80),
+            TunnelTarget::Domain("192.168.1.1".into(), 80),
+            TunnelTarget::Domain("198.18.9.9".into(), 443),
+            TunnelTarget::Domain("evil.com\r\nX-Test: 1".into(), 443),
+        ] {
+            let res = dial_tunnel(&direct_cfg, &target, Duration::from_secs(1)).await;
+            assert!(
+                matches!(res, Err(GatewayError::KillSwitchBlocked(_))),
+                "expected KillSwitchBlocked for {target:?}"
+            );
+        }
     }
 }

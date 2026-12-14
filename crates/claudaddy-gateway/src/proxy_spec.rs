@@ -78,6 +78,71 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Strip outer `[` `]` around an IPv6 literal so `StaticProxySpec.host` is always stored
+/// in canonical unbracketed form (suitable for `TcpStream::connect((host, port))`).
+pub(crate) fn strip_host_brackets(host: &str) -> String {
+    let trimmed = host.trim();
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Bracket an IPv6 literal when formatting URLs or `host:port` authorities.
+pub(crate) fn format_host_for_url(host: &str) -> String {
+    let clean = strip_host_brackets(host);
+    if clean.contains(':') {
+        format!("[{clean}]")
+    } else {
+        clean
+    }
+}
+
+/// Redact any embedded credentials before placing a raw proxy spec inside an error message/log.
+pub(crate) fn redact_raw_proxy_spec(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if let Some((_, host_part)) = rest.rsplit_once('@') {
+            return format!("{scheme}://<redacted>@{host_part}");
+        }
+        // Single-credential schemes (vmess://b64, ss://b64, etc.)
+        let lower = scheme.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "vless" | "vmess" | "trojan" | "ss" | "hysteria2" | "hy2" | "anytls" | "tuic" | "singbox"
+        ) {
+            return format!("{scheme}://<redacted>");
+        }
+        return trimmed.to_string();
+    }
+    if let Some((_, host_part)) = trimmed.rsplit_once('@') {
+        return format!("<redacted>@{host_part}");
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[')
+        && let Some((ipv6_host, tail)) = after_bracket.split_once(']')
+    {
+        if let Some(after_colon) = tail.strip_prefix(':') {
+            let parts: Vec<&str> = after_colon.split(':').collect();
+            if parts.len() >= 3 {
+                return format!("[{ipv6_host}]:{}:<redacted>", parts[0]);
+            }
+        }
+        return trimmed.to_string();
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() == 4 {
+        return format!("{}:{}:<redacted>", parts[0], parts[1]);
+    }
+    if parts.len() > 2 {
+        return "<redacted-proxy-spec>".to_string();
+    }
+    trimmed.to_string()
+}
+
 /// Parsed static residential proxy endpoint supporting:
 /// - `socks5://user:pass@host:port` / `socks5h://user:pass@host:port`
 /// - `http://user:pass@host:port` / `https://user:pass@host:port` (including default ports 80/443)
@@ -96,9 +161,10 @@ pub struct StaticProxySpec {
 impl StaticProxySpec {
     pub fn parse(raw: &str) -> GatewayResult<Self> {
         let trimmed = raw.trim();
+        let redacted = redact_raw_proxy_spec(trimmed);
         if trimmed.is_empty() {
             return Err(GatewayError::InvalidProxySpec(
-                raw.to_string(),
+                redacted,
                 "empty proxy string".to_string(),
             ));
         }
@@ -107,64 +173,122 @@ impl StaticProxySpec {
             return Self::parse_url(trimmed);
         }
 
-        // Shorthand: user:pass@host:port
+        // Shorthand: user:pass@host:port (including user:pass@[ipv6]:port)
         if trimmed.contains('@') {
             return Self::parse_url(&format!("socks5://{trimmed}"));
+        }
+
+        // Shorthand with bracketed IPv6: `[ipv6]:port` or `[ipv6]:port:user:pass`
+        if let Some(after_bracket) = trimmed.strip_prefix('[')
+            && let Some((ipv6_host, tail)) = after_bracket.split_once(']')
+        {
+            let host = ipv6_host.trim();
+            let rest = tail.strip_prefix(':').ok_or_else(|| {
+                GatewayError::InvalidProxySpec(redacted.clone(), "missing port after IPv6 host".to_string())
+            })?;
+            let tail_parts: Vec<&str> = rest.split(':').collect();
+            match tail_parts.len() {
+                1 => {
+                    let port: u16 = tail_parts[0].trim().parse().map_err(|_| {
+                        GatewayError::InvalidProxySpec(redacted.clone(), "invalid port".to_string())
+                    })?;
+                    if host.is_empty() || port == 0 {
+                        return Err(GatewayError::InvalidProxySpec(
+                            redacted,
+                            "host or port invalid".to_string(),
+                        ));
+                    }
+                    return Ok(Self {
+                        scheme: ProxyScheme::Socks5,
+                        host: host.to_string(),
+                        port,
+                        username: None,
+                        password: None,
+                    });
+                }
+                3 => {
+                    let port: u16 = tail_parts[0].trim().parse().map_err(|_| {
+                        GatewayError::InvalidProxySpec(redacted.clone(), "invalid port".to_string())
+                    })?;
+                    let user = tail_parts[1].trim();
+                    let pass = tail_parts[2].trim();
+                    if host.is_empty() || port == 0 {
+                        return Err(GatewayError::InvalidProxySpec(
+                            redacted,
+                            "host or port invalid".to_string(),
+                        ));
+                    }
+                    return Ok(Self {
+                        scheme: ProxyScheme::Socks5,
+                        host: host.to_string(),
+                        port,
+                        username: (!user.is_empty()).then(|| user.to_string()),
+                        password: (!pass.is_empty()).then(|| pass.to_string()),
+                    });
+                }
+                _ => {
+                    return Err(GatewayError::InvalidProxySpec(
+                        redacted,
+                        "expected [ipv6]:port or [ipv6]:port:user:pass".to_string(),
+                    ));
+                }
+            }
         }
 
         // Shorthand: host:port or host:port:user:pass
         let parts: Vec<&str> = trimmed.split(':').collect();
         match parts.len() {
             2 => {
-                let host = parts[0].trim();
+                let host = strip_host_brackets(parts[0]);
                 let port: u16 = parts[1].trim().parse().map_err(|_| {
-                    GatewayError::InvalidProxySpec(raw.to_string(), "invalid port".to_string())
+                    GatewayError::InvalidProxySpec(redacted.clone(), "invalid port".to_string())
                 })?;
                 if host.is_empty() || port == 0 {
                     return Err(GatewayError::InvalidProxySpec(
-                        raw.to_string(),
+                        redacted,
                         "host or port invalid".to_string(),
                     ));
                 }
                 Ok(Self {
                     scheme: ProxyScheme::Socks5,
-                    host: host.to_string(),
+                    host,
                     port,
                     username: None,
                     password: None,
                 })
             }
             4 => {
-                let host = parts[0].trim();
+                let host = strip_host_brackets(parts[0]);
                 let port: u16 = parts[1].trim().parse().map_err(|_| {
-                    GatewayError::InvalidProxySpec(raw.to_string(), "invalid port".to_string())
+                    GatewayError::InvalidProxySpec(redacted.clone(), "invalid port".to_string())
                 })?;
                 let user = parts[2].trim();
                 let pass = parts[3].trim();
                 if host.is_empty() || port == 0 {
                     return Err(GatewayError::InvalidProxySpec(
-                        raw.to_string(),
+                        redacted,
                         "host or port invalid".to_string(),
                     ));
                 }
                 Ok(Self {
                     scheme: ProxyScheme::Socks5,
-                    host: host.to_string(),
+                    host,
                     port,
                     username: (!user.is_empty()).then(|| user.to_string()),
                     password: (!pass.is_empty()).then(|| pass.to_string()),
                 })
             }
             _ => Err(GatewayError::InvalidProxySpec(
-                raw.to_string(),
+                redacted,
                 "expected socks5://..., http://..., host:port, or host:port:user:pass".to_string(),
             )),
         }
     }
 
     fn parse_url(raw: &str) -> GatewayResult<Self> {
+        let redacted = redact_raw_proxy_spec(raw);
         let parsed = Url::parse(raw)
-            .map_err(|e| GatewayError::InvalidProxySpec(raw.to_string(), e.to_string()))?;
+            .map_err(|e| GatewayError::InvalidProxySpec(redacted.clone(), e.to_string()))?;
 
         let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
             "socks5" | "socks5h" => ProxyScheme::Socks5,
@@ -172,16 +296,20 @@ impl StaticProxySpec {
             "https" => ProxyScheme::Https,
             other => {
                 return Err(GatewayError::InvalidProxySpec(
-                    raw.to_string(),
+                    redacted,
                     format!("unsupported proxy scheme '{other}'"),
                 ));
             }
         };
 
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| GatewayError::InvalidProxySpec(raw.to_string(), "missing host".into()))?
-            .to_string();
+        let host = strip_host_brackets(
+            parsed
+                .host_str()
+                .ok_or_else(|| GatewayError::InvalidProxySpec(redacted.clone(), "missing host".into()))?,
+        );
+        if host.is_empty() {
+            return Err(GatewayError::InvalidProxySpec(redacted, "missing host".into()));
+        }
 
         // `url::Url` normalizes default HTTP:80 and HTTPS:443 ports to `port() == None`.
         // Use `port_or_known_default()` for HTTP/HTTPS while keeping explicit ports required for SOCKS5.
@@ -190,12 +318,12 @@ impl StaticProxySpec {
             ProxyScheme::Socks5 => parsed.port(),
         }
         .ok_or_else(|| {
-            GatewayError::InvalidProxySpec(raw.to_string(), "missing explicit port".into())
+            GatewayError::InvalidProxySpec(redacted.clone(), "missing explicit port".into())
         })?;
 
         if port == 0 {
             return Err(GatewayError::InvalidProxySpec(
-                raw.to_string(),
+                redacted,
                 "invalid port 0".into(),
             ));
         }
@@ -224,7 +352,8 @@ impl StaticProxySpec {
             ProxyScheme::Http => "http",
             ProxyScheme::Https => "https",
         };
-        let base = format!("{scheme}://{}:{}", self.host, self.port);
+        let url_host = format_host_for_url(&self.host);
+        let base = format!("{scheme}://{url_host}:{}", self.port);
         let mut proxy = reqwest::Proxy::all(&base)?;
         if let Some(user) = &self.username {
             proxy = proxy.basic_auth(user, self.password.as_deref().unwrap_or(""));
@@ -233,17 +362,18 @@ impl StaticProxySpec {
     }
 
     pub fn redacted_display(&self) -> String {
+        let url_host = format_host_for_url(&self.host);
         match (&self.username, &self.password) {
             (Some(u), Some(p)) => format!(
                 "{}://{}:{}@{}:{}",
                 self.scheme,
                 u,
                 redact_secret(p),
-                self.host,
+                url_host,
                 self.port
             ),
-            (Some(u), None) => format!("{}://{}@{}:{}", self.scheme, u, self.host, self.port),
-            _ => format!("{}://{}:{}", self.scheme, self.host, self.port),
+            (Some(u), None) => format!("{}://{}@{}:{}", self.scheme, u, url_host, self.port),
+            _ => format!("{}://{}:{}", self.scheme, url_host, self.port),
         }
     }
 }
@@ -255,17 +385,14 @@ pub fn detect_host_system_proxy() -> Option<StaticProxySpec> {
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
-    static CACHE: OnceLock<Mutex<(Instant, Option<StaticProxySpec>)>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new((
-            Instant::now() - Duration::from_secs(60),
-            None,
-        ))
-    });
+    type SystemProxyCache = Option<(Instant, Option<StaticProxySpec>)>;
+    static CACHE: OnceLock<Mutex<SystemProxyCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
-        && guard.0.elapsed() < Duration::from_secs(3)
+        && let Some((cached_at, ref cached_spec)) = *guard
+        && cached_at.elapsed() < Duration::from_secs(3)
     {
-        return guard.1.clone();
+        return cached_spec.clone();
     }
 
     let mut detected = None;
@@ -296,7 +423,7 @@ pub fn detect_host_system_proxy() -> Option<StaticProxySpec> {
     }
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = (Instant::now(), detected.clone());
+        *guard = Some((Instant::now(), detected.clone()));
     }
     detected
 }
@@ -314,7 +441,7 @@ pub fn parse_scutil_proxy_output(text: &str) -> Option<StaticProxySpec> {
         if kv.get(enable_key).map(String::as_str) != Some("1") {
             return None;
         }
-        let host = kv.get(host_key)?.trim().to_string();
+        let host = strip_host_brackets(kv.get(host_key)?);
         let port: u16 = kv.get(port_key)?.trim().parse().ok()?;
         if host.is_empty() || port == 0 {
             return None;
@@ -398,6 +525,7 @@ pub fn build_upstream_http_client(
 ) -> GatewayResult<reqwest::Client> {
     let route = resolve_egress_route(cfg)?;
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .pool_idle_timeout(Duration::from_secs(60))
         .tcp_keepalive(Duration::from_secs(30));
@@ -425,6 +553,7 @@ pub fn build_upstream_http_client(
 pub fn build_direct_translator_client(timeout: Duration) -> GatewayResult<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .pool_idle_timeout(Duration::from_secs(60))
@@ -549,5 +678,35 @@ mod tests {
         let s = parse_scutil_proxy_output(clash_socks).unwrap();
         assert_eq!(s.scheme, ProxyScheme::Socks5);
         assert_eq!(s.port, 7891);
+    }
+
+    #[test]
+    fn ipv6_proxy_spec_roundtrips_and_invalid_proxy_spec_redacts_credentials() {
+        let p = StaticProxySpec::parse("socks5://alice:supersecret@[2001:db8::1]:1080").unwrap();
+        assert_eq!(p.host, "2001:db8::1");
+        assert_eq!(p.port, 1080);
+        assert!(p.to_reqwest_proxy().is_ok());
+        assert_eq!(
+            p.redacted_display(),
+            "socks5://alice:supe****cret@[2001:db8::1]:1080"
+        );
+
+        let shorthand = StaticProxySpec::parse("[::1]:1080:bob:topsecret").unwrap();
+        assert_eq!(shorthand.host, "::1");
+        assert_eq!(shorthand.port, 1080);
+        assert_eq!(shorthand.username.as_deref(), Some("bob"));
+        assert_eq!(shorthand.password.as_deref(), Some("topsecret"));
+        assert!(shorthand.to_reqwest_proxy().is_ok());
+
+        // Error messages MUST redact credentials
+        let err1 = StaticProxySpec::parse("ftp://alice:MySuperSecret99@proxy.example.com:21")
+            .unwrap_err()
+            .to_string();
+        assert!(!err1.contains("MySuperSecret99"), "leaked password: {err1}");
+
+        let err2 = StaticProxySpec::parse("proxy.example.com:badport:alice:MySuperSecret99")
+            .unwrap_err()
+            .to_string();
+        assert!(!err2.contains("MySuperSecret99"), "leaked password: {err2}");
     }
 }

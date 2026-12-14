@@ -28,6 +28,9 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
 
+      - name: Run Guest Agent Node tests
+        run: node --test platform/guest-image/agent-cwd.test.cjs
+
       - name: Run Rust workspace strict Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

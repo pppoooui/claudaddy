@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use claudaddy_core::{TranslationConfig, TranslationDirection};
-use claudaddy_gateway::build_direct_translator_client;
+use claudaddy_gateway::{GatewayError, build_direct_translator_client};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tracing::debug;
@@ -100,11 +100,17 @@ impl OpenAiCompatibleTranslator {
         })
     }
 
-    pub fn routed(config: TranslationConfig, route: &claudaddy_core::StaticProxyConfig) -> ProxyResult<Self> {
-        if !route.enabled { return Self::new(config); }
+    pub fn routed(
+        config: TranslationConfig,
+        route: &claudaddy_core::StaticProxyConfig,
+    ) -> ProxyResult<Self> {
         let client = claudaddy_gateway::build_upstream_http_client(route, Duration::from_secs(10))?;
         let limiter = Arc::new(Semaphore::new(config.max_concurrency.max(1)));
-        Ok(Self { client, config, limiter })
+        Ok(Self {
+            client,
+            config,
+            limiter,
+        })
     }
 
     fn endpoint_url(&self) -> String {
@@ -289,5 +295,64 @@ impl Translator for OpenAiCompatibleTranslator {
 
     fn cache_namespace(&self) -> String {
         self.config.cache_namespace()
+    }
+}
+
+/// Fail-closed translator installed whenever a profile's egress route is locked or invalid
+/// (e.g. `!enabled && kill_switch`, or `enabled && kill_switch` with missing/invalid proxy spec).
+/// Guarantees translation calls NEVER fall back to the host network.
+pub struct LockedTranslator {
+    reason: String,
+}
+
+impl LockedTranslator {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl Translator for LockedTranslator {
+    async fn translate(&self, _req: &TranslationRequest) -> ProxyResult<String> {
+        Err(ProxyError::Gateway(GatewayError::KillSwitchBlocked(
+            self.reason.clone(),
+        )))
+    }
+
+    fn cache_namespace(&self) -> String {
+        "locked".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claudaddy_core::StaticProxyConfig;
+
+    #[test]
+    fn routed_translator_blocks_default_locked_profile() {
+        let locked = StaticProxyConfig::default();
+        assert!(!locked.enabled && locked.kill_switch);
+        let res = OpenAiCompatibleTranslator::routed(TranslationConfig::default(), &locked);
+        assert!(matches!(
+            res,
+            Err(ProxyError::Gateway(GatewayError::KillSwitchBlocked(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn locked_translator_always_fails_closed() {
+        let t = LockedTranslator::new("network locked");
+        let req = TranslationRequest {
+            text: "hello".into(),
+            direction: TranslationDirection::EnglishToTarget,
+            target_lang: "zh-CN".into(),
+        };
+        assert!(matches!(
+            t.translate(&req).await,
+            Err(ProxyError::Gateway(GatewayError::KillSwitchBlocked(_)))
+        ));
     }
 }

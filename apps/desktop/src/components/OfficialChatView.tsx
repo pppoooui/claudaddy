@@ -112,13 +112,17 @@ interface Props {
   onOpenPlugins: () => void;
   onRefreshStatus: () => Promise<void>;
   onRefreshAccountUsage: (force?: boolean) => Promise<void>;
-  onSendPrompt: (prompt: string, displayText?: string) => Promise<void>;
+  onSendPrompt: (prompt: string, displayText?: string) => Promise<boolean>;
   onAbortChat: () => Promise<void>;
   onNewSession: () => void;
   onNotify: (message: string, isError?: boolean) => void;
   onPickDir: () => Promise<void>;
   onPickAttachment: () => Promise<StagedAttachment | null>;
   onStagePastedFile: (file: File) => Promise<StagedAttachment | null>;
+  isActive?: boolean;
+  hasOpenModal?: boolean;
+  droppedAttachments?: StagedAttachment[];
+  onConsumeDroppedAttachments?: () => void;
 }
 
 interface SlashCommandItem {
@@ -331,6 +335,10 @@ export function OfficialChatView({
   onPickDir,
   onPickAttachment,
   onStagePastedFile,
+  isActive = true,
+  hasOpenModal = false,
+  droppedAttachments,
+  onConsumeDroppedAttachments,
 }: Props) {
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<StagedAttachment[]>([]);
@@ -345,6 +353,13 @@ export function OfficialChatView({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const sendingRef = useRef(false);
+
+  useEffect(() => {
+    if (!droppedAttachments || droppedAttachments.length === 0) return;
+    setAttachments((prev) => [...prev, ...droppedAttachments]);
+    onConsumeDroppedAttachments?.();
+  }, [droppedAttachments, onConsumeDroppedAttachments]);
 
   const slashQuery = useMemo(() => {
     if (!input.startsWith("/") || input.includes("\n") || input.includes(" ")) return null;
@@ -381,15 +396,27 @@ export function OfficialChatView({
     return availableModels.filter((m) => !primaryIds.has(m.id));
   }, [availableModels, primaryModels]);
 
-  // Global ⌘U / Ctrl+U shortcut to attach file (matching 115310.png)
+  // Global ⌘U / Ctrl+U shortcut to attach file (matching 115310.png) and menu number shortcuts
   useEffect(() => {
+    if (!isActive || hasOpenModal) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "u") {
+      if (event.isComposing) return;
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "u") {
         event.preventDefault();
         void onPickAttachment().then((picked) => {
           if (picked) setAttachments((prev) => [...prev, picked]);
         });
+        return;
       }
+      const target = event.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.tagName === "SELECT" ||
+            target.isContentEditable),
+      );
+      if (isEditable || event.metaKey || event.ctrlKey || event.altKey) return;
       if (openMenu === "permission" && ["1", "2", "3"].includes(event.key)) {
         const opt = PERMISSION_OPTIONS[Number(event.key) - 1];
         if (opt) {
@@ -409,11 +436,11 @@ export function OfficialChatView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openMenu, modelSubmenu, primaryModels, onPickAttachment, onChangePermissionMode, onChangeModel]);
+  }, [isActive, hasOpenModal, openMenu, modelSubmenu, primaryModels, onPickAttachment, onChangePermissionMode, onChangeModel]);
 
   const runSlashCommand = async (item: SlashCommandItem) => {
-    setInput("");
     if (item.kind === "local") {
+      setInput("");
       if (item.cmd === "/clear") {
         onNewSession();
         onNotify("已新建空白会话");
@@ -440,6 +467,7 @@ export function OfficialChatView({
     }
     const prompt = item.prompt ?? item.cmd;
     if (streaming) {
+      setInput("");
       setQueued((prev) => [
         ...prev,
         {
@@ -451,7 +479,19 @@ export function OfficialChatView({
       onNotify(`已将 ${item.cmd} 加入队列`);
       return;
     }
-    await onSendPrompt(prompt, item.cmd === "/compact" ? "/compact" : `${item.cmd} · ${item.desc}`);
+    if (sendingRef.current) return;
+    sendingRef.current = true;
+    try {
+      const sent = await onSendPrompt(
+        prompt,
+        item.cmd === "/compact" ? "/compact" : `${item.cmd} · ${item.desc}`,
+      );
+      if (sent) {
+        setInput("");
+      }
+    } finally {
+      sendingRef.current = false;
+    }
   };
 
   const copyText = (text: string) => {
@@ -579,13 +619,21 @@ export function OfficialChatView({
   const submit = async () => {
     const composed = compose();
     if (!composed) return;
+    if (sendingRef.current) return;
     if (streaming) {
       queueInput();
       return;
     }
-    setInput("");
-    setAttachments([]);
-    await onSendPrompt(composed.payload, composed.display);
+    sendingRef.current = true;
+    try {
+      const sent = await onSendPrompt(composed.payload, composed.display);
+      if (sent) {
+        setInput("");
+        setAttachments([]);
+      }
+    } finally {
+      sendingRef.current = false;
+    }
   };
 
   const handleStop = async () => {

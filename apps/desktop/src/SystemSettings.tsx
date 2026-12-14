@@ -36,6 +36,18 @@ function formatBytes(bytes: number | null | undefined): string {
   return `${bytes} B`;
 }
 
+function isSafeGithubReleaseUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return (
+      parsed.protocol === "https:" &&
+      (parsed.hostname === "github.com" || parsed.hostname.endsWith(".github.com"))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function SystemSettings({
   active,
   appVersion,
@@ -131,13 +143,17 @@ export function SystemSettings({
   }, [active]);
 
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<UpdateDownloadProgress>("update-download-progress", (ev) => {
+      if (disposed) return;
       setDownloadProg(ev.payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, []);
@@ -237,15 +253,24 @@ export function SystemSettings({
                   立即重启生效
                 </button>
               )}
-              <a
-                href={updateInfo.release_url}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#3D3A36] px-3 py-1.5 text-[11.5px] font-medium transition"
-              >
-                <ExternalLink className="w-3 h-3" />
-                查看 GitHub Releases
-              </a>
+              {isSafeGithubReleaseUrl(updateInfo.release_url) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isSafeGithubReleaseUrl(updateInfo.release_url)) {
+                      notify("更新链接地址无效，已拦截打开", true);
+                      return;
+                    }
+                    void invoke("open_external_url", { url: updateInfo.release_url }).catch(
+                      (err) => notify(`打开链接失败: ${String(err)}`, true),
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 rounded-xl border border-[#DFDDD6] bg-white hover:bg-[#F5F4F0] text-[#3D3A36] px-3 py-1.5 text-[11.5px] font-medium transition cursor-pointer"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  查看 GitHub Releases
+                </button>
+              )}
             </div>
           </div>
         )}

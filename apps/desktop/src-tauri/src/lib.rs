@@ -7,8 +7,10 @@ mod updater;
 mod vm_agent;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use claudaddy_bridge::{AppleHostBridge, BridgeExecOutput, BridgePolicy};
@@ -19,8 +21,9 @@ use claudaddy_core::{
 };
 use claudaddy_gateway::{
     ProxyProbeResult, SubscriptionNodeItem, detect_host_system_proxy,
-    extract_clash_proxy_provider_urls, parse_subscription_nodes_with_warnings,
-    probe_static_proxy, validate_any_proxy_spec,
+    extract_clash_proxy_provider_urls, is_blocked_ip, is_singbox_node_spec,
+    parse_subscription_nodes_with_warnings, probe_static_proxy, validate_any_proxy_spec,
+    validate_public_hostname,
 };
 use claudaddy_proxy::{
     EngineMetricsSnapshot, OpenAiCompatibleTranslator, RunningProxy, TranslationEngine,
@@ -144,9 +147,28 @@ pub struct StaticProxySettingsInput {
     pub profile_id: String,
     pub enabled: bool,
     pub raw_spec: Option<String>,
+    #[serde(default)]
+    pub subscription_node_id: Option<String>,
     pub kill_switch: bool,
     #[serde(default)]
     pub direct_confirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyTranslationAllResult {
+    pub updated_count: usize,
+    pub saved_count: usize,
+    pub hot_applied_count: usize,
+    pub pending_start_count: usize,
+    pub failed_profiles: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowserAction {
+    Zoom { zoom_pct: u32 },
+    CopySelection,
+    InspectPoint { x: f64, y: f64 },
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,9 +197,12 @@ pub struct AppState {
     store: ProfileStore,
     proxies: Mutex<HashMap<String, RunningProxy>>,
     proxy_operations: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
+    vm_operations: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pty: PtyManager,
     vm_backend: Arc<MacVzBackend>,
     vm_console_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    vm_agent_streams: vm_agent::VmAgentStreamManager,
+    guest_display_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     cdp_browser: CdpBrowserManager,
     singbox: SingBoxManager,
     base_image_lock: Mutex<()>,
@@ -196,9 +221,12 @@ impl AppState {
             store,
             proxies: Mutex::new(HashMap::new()),
             proxy_operations: Mutex::new(HashMap::new()),
+            vm_operations: Mutex::new(HashMap::new()),
             pty: PtyManager::new(),
             vm_backend,
             vm_console_tasks: Mutex::new(HashMap::new()),
+            vm_agent_streams: vm_agent::VmAgentStreamManager::new(),
+            guest_display_tasks: Mutex::new(HashMap::new()),
             cdp_browser: CdpBrowserManager::new(),
             singbox: SingBoxManager::new(),
             base_image_lock: Mutex::new(()),
@@ -206,10 +234,28 @@ impl AppState {
     }
 
     fn hydrate_profile_secrets(&self, mut profile: ProfileConfig) -> ProfileConfig {
-        if let Some(kc_key) = keychain::get_secret(&profile.id, "translator_api_key") {
+        // Honor explicit profile.json values (e.g. written by CLI) over Keychain.
+        let has_inline_api_key = profile
+            .translation
+            .api_key
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_inline_api_key
+            && profile.translation.api_key_ref.is_some()
+            && let Some(kc_key) = keychain::get_secret(&profile.id, "translator_api_key")
+        {
             profile.translation.api_key = Some(kc_key);
         }
-        if let Some(kc_proxy) = keychain::get_secret(&profile.id, "static_proxy_spec") {
+
+        let has_inline_proxy = profile
+            .static_proxy
+            .raw_spec
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_inline_proxy
+            && (profile.static_proxy.spec_ref.is_some() || profile.static_proxy.enabled)
+            && let Some(kc_proxy) = keychain::get_secret(&profile.id, "static_proxy_spec")
+        {
             profile.static_proxy.raw_spec = Some(kc_proxy);
         }
         profile
@@ -290,6 +336,21 @@ impl AppState {
         lock.lock_owned().await
     }
 
+    async fn lock_vm(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.vm_operations.lock().await;
+            locks.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                locks.insert(id.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     async fn ensure_proxy_started(&self, profile_id: &str) -> Result<String, String> {
         let _operation = self.lock_proxy(profile_id).await;
         self.start_proxy_locked(profile_id).await
@@ -349,15 +410,26 @@ impl AppState {
     /// timezone, locale, UA, CPU/RAM) if the VM is currently running so users never have to
     /// manually stop/restart the VM after saving.
     async fn apply_vm_changes_immediately(&self, profile_id: &str) -> Result<bool, String> {
+        let _vm_guard = self.lock_vm(profile_id).await;
         let st = self.vm_backend.status(profile_id).await.map_err(|e| e.to_string())?;
         if st.state != VmState::Running {
             return Ok(false);
         }
         self.cdp_browser.disconnect(profile_id).await;
+        self.vm_agent_streams.abort_profile(profile_id).await;
         if let Some(t) = self.vm_console_tasks.lock().await.remove(profile_id) {
             t.abort();
         }
+        if let Some(t) = self.guest_display_tasks.lock().await.remove(profile_id) {
+            t.abort();
+        }
         self.vm_backend.stop(profile_id).await.map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_file(
+            self.store
+                .paths()
+                .profile_vm_dir(profile_id)
+                .join("official-display"),
+        );
         let _ = self.ensure_proxy_started(profile_id).await?;
         let raw = self.store.load_profile(profile_id).map_err(|e| e.to_string())?;
         let hydrated = self.resolve_runtime_profile(raw).await?;
@@ -367,6 +439,24 @@ impl AppState {
             .await
             .map_err(|e| format!("配置已保存，但自动应用到运行中虚拟机失败：{e}"))?;
         Ok(true)
+    }
+}
+
+fn require_main_or_workspace(window: &tauri::Window) -> Result<(), String> {
+    let label = window.label();
+    if label == "main" || label.starts_with("workspace-") {
+        Ok(())
+    } else {
+        Err(format!("当前窗口 ({label}) 无权调用此操作"))
+    }
+}
+
+fn require_not_guest_display(window: &tauri::Window) -> Result<(), String> {
+    let label = window.label();
+    if label.starts_with("desktop-") {
+        Err("访客桌面窗口无权调用宿主机终端/控制台接口".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -405,29 +495,133 @@ fn detect_local_claude_version() -> Option<String> {
     None
 }
 
-/// Copy a user-picked host file into the selected project directory so the
-/// guest Claude Code can read it, and return the staged host path. The caller
-/// maps that path to the corresponding guest path and references it in the
-/// prompt. Files are capped to keep chat requests reasonable.
-#[tauri::command]
-fn stage_attachment(host_dir: String, source_path: String) -> Result<String, String> {
-    let source = PathBuf::from(&source_path);
-    if !source.is_file() {
-        return Err("附件不存在或不是文件".into());
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+#[cfg(unix)]
+fn unix_o_nofollow_flag() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
     }
-    let metadata = std::fs::metadata(&source).map_err(|e| format!("读取附件失败: {e}"))?;
-    if metadata.len() > 25 * 1024 * 1024 {
-        return Err("附件不能超过 25MB".into());
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        0o100000
     }
-    let directory = PathBuf::from(&host_dir);
+    #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+    {
+        0o400000
+    }
+}
+
+fn is_sensitive_source_path(canon_source: &Path, data_dir: &Path) -> bool {
+    let data_canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    if canon_source == data_canon || canon_source.starts_with(&data_canon) {
+        return true;
+    }
+    for sys in [
+        Path::new("/etc"),
+        Path::new("/private/etc"),
+        Path::new("/System"),
+        Path::new("/var/root"),
+        Path::new("/private/var/root"),
+    ] {
+        if canon_source == sys || canon_source.starts_with(sys) {
+            return true;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
+        for rel in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            "Library/Keychains",
+        ] {
+            let blocked = home_canon.join(rel);
+            if canon_source == blocked || canon_source.starts_with(&blocked) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_authorized_attachment_dir(
+    state: &AppState,
+    profile_id: &str,
+    host_dir: &str,
+) -> Result<PathBuf, String> {
+    let profile = state
+        .store
+        .load_profile(profile_id)
+        .map_err(|e| e.to_string())?;
+    let directory = PathBuf::from(host_dir);
     if !directory.is_dir() {
         return Err("项目目录不存在".into());
     }
-    let raw_name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("attachment");
-    let safe_name: String = raw_name
+    let canon_dir =
+        std::fs::canonicalize(&directory).map_err(|e| format!("无法规范化项目目录: {e}"))?;
+
+    let authorized = profile.vm.shared_dirs.iter().any(|shared| {
+        std::fs::canonicalize(shared)
+            .map(|c| c == canon_dir)
+            .unwrap_or(false)
+    });
+    if !authorized {
+        return Err("目标目录不属于当前虚拟机的已授权共享目录".into());
+    }
+
+    let folder = canon_dir.join(".claudaddy-attachments");
+    match std::fs::symlink_metadata(&folder) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("安全拦截：附件目录 .claudaddy-attachments 是符号链接，已拒绝写入".into());
+            }
+            if !meta.is_dir() {
+                return Err("附件目录路径不是有效文件夹".into());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&folder).map_err(|e| format!("创建附件目录失败: {e}"))?;
+        }
+        Err(err) => return Err(format!("检查附件目录失败: {err}")),
+    }
+
+    let canon_folder =
+        std::fs::canonicalize(&folder).map_err(|e| format!("无法规范化附件目录: {e}"))?;
+    if !canon_folder.starts_with(&canon_dir) || canon_folder == canon_dir {
+        return Err("安全拦截：附件目录超出项目目录边界".into());
+    }
+    Ok(canon_folder)
+}
+
+fn open_exclusive_attachment_file(
+    folder: &Path,
+    safe_name: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    let nonce = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let destination = folder.join(format!("{stamp}-{nonce}-{safe_name}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        opts.custom_flags(unix_o_nofollow_flag());
+    }
+    let file = opts
+        .open(&destination)
+        .map_err(|e| format!("创建附件文件失败: {e}"))?;
+    Ok((destination, file))
+}
+
+fn sanitize_attachment_name(raw_name: &str, fallback: &str) -> String {
+    let clean: String = raw_name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -437,57 +631,125 @@ fn stage_attachment(host_dir: String, source_path: String) -> Result<String, Str
             }
         })
         .collect();
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let folder = directory.join(".claudaddy-attachments");
-    std::fs::create_dir_all(&folder).map_err(|e| format!("创建附件目录失败: {e}"))?;
-    let destination = folder.join(format!("{stamp}-{safe_name}"));
-    std::fs::copy(&source, &destination).map_err(|e| format!("复制附件失败: {e}"))?;
+    let trimmed = clean.trim_matches('.');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        clean
+    }
+}
+
+fn stage_attachment_impl(
+    state: &AppState,
+    profile_id: &str,
+    host_dir: &str,
+    source_path: &str,
+) -> Result<String, String> {
+    let source = PathBuf::from(source_path);
+    let src_lmeta = std::fs::symlink_metadata(&source).map_err(|_| "附件不存在或无法读取".to_string())?;
+    if src_lmeta.file_type().is_symlink() {
+        return Err("安全拦截：不允许通过符号链接添加附件".into());
+    }
+    if !src_lmeta.is_file() {
+        return Err("附件不存在或不是常规文件".into());
+    }
+    let canon_source =
+        std::fs::canonicalize(&source).map_err(|e| format!("读取附件路径失败: {e}"))?;
+    if is_sensitive_source_path(&canon_source, state.store.paths().data_dir()) {
+        return Err("安全拦截：禁止从系统敏感目录或凭据目录读取附件".into());
+    }
+
+    let mut read_opts = std::fs::OpenOptions::new();
+    read_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        read_opts.custom_flags(unix_o_nofollow_flag());
+    }
+    let src_file = read_opts
+        .open(&canon_source)
+        .map_err(|e| format!("打开附件失败: {e}"))?;
+    let meta = src_file
+        .metadata()
+        .map_err(|e| format!("读取附件元信息失败: {e}"))?;
+    if !meta.is_file() {
+        return Err("附件不是常规文件".into());
+    }
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err("附件不能超过 25MB".into());
+    }
+
+    let folder = resolve_authorized_attachment_dir(state, profile_id, host_dir)?;
+    let raw_name = canon_source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("attachment");
+    let safe_name = sanitize_attachment_name(raw_name, "attachment");
+    let (destination, mut dst_file) = open_exclusive_attachment_file(&folder, &safe_name)?;
+
+    let mut limited = src_file.take(MAX_ATTACHMENT_BYTES + 1);
+    let copied = std::io::copy(&mut limited, &mut dst_file).map_err(|e| {
+        let _ = std::fs::remove_file(&destination);
+        format!("复制附件失败: {e}")
+    })?;
+    if copied > MAX_ATTACHMENT_BYTES {
+        drop(dst_file);
+        let _ = std::fs::remove_file(&destination);
+        return Err("附件不能超过 25MB".into());
+    }
+    dst_file.flush().map_err(|e| format!("写入附件失败: {e}"))?;
     Ok(destination.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-fn stage_attachment_bytes(
-    host_dir: String,
-    file_name: String,
-    bytes: Vec<u8>,
+fn stage_attachment_bytes_impl(
+    state: &AppState,
+    profile_id: &str,
+    host_dir: &str,
+    file_name: &str,
+    bytes: &[u8],
 ) -> Result<String, String> {
     if bytes.is_empty() {
         return Err("附件内容为空".into());
     }
-    if bytes.len() > 25 * 1024 * 1024 {
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
         return Err("附件不能超过 25MB".into());
     }
-    let directory = PathBuf::from(&host_dir);
-    if !directory.is_dir() {
-        return Err("项目目录不存在".into());
-    }
-    let safe_name: String = file_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let final_name = if safe_name.trim_matches('.').is_empty() {
-        "pasted-image.png".to_string()
-    } else {
-        safe_name
-    };
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let folder = directory.join(".claudaddy-attachments");
-    std::fs::create_dir_all(&folder).map_err(|e| format!("创建附件目录失败: {e}"))?;
-    let destination = folder.join(format!("{stamp}-{final_name}"));
-    std::fs::write(&destination, &bytes).map_err(|e| format!("保存附件失败: {e}"))?;
+    let folder = resolve_authorized_attachment_dir(state, profile_id, host_dir)?;
+    let final_name = sanitize_attachment_name(file_name, "pasted-image.png");
+    let (destination, mut dst_file) = open_exclusive_attachment_file(&folder, &final_name)?;
+    dst_file.write_all(bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&destination);
+        format!("保存附件失败: {e}")
+    })?;
+    dst_file.flush().map_err(|e| format!("刷新附件失败: {e}"))?;
     Ok(destination.to_string_lossy().to_string())
+}
+
+/// Copy a user-picked host file into the selected authorized project directory so the
+/// guest Claude Code can read it, and return the staged host path.
+#[tauri::command]
+fn stage_attachment(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+    host_dir: String,
+    source_path: String,
+) -> Result<String, String> {
+    require_main_or_workspace(&window)?;
+    stage_attachment_impl(&state, &profile_id, &host_dir, &source_path)
+}
+
+#[tauri::command]
+fn stage_attachment_bytes(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+    host_dir: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    require_main_or_workspace(&window)?;
+    stage_attachment_bytes_impl(&state, &profile_id, &host_dir, &file_name, &bytes)
 }
 
 /// Translate short, display-only strings (TodoWrite labels, etc.) into the
@@ -518,13 +780,21 @@ async fn translate_ui_texts(
             .map(|proxy| Arc::clone(proxy.state.engine()))
     };
 
+    let mut _ephemeral_sb = None;
     let engine = match running_engine {
         Some(engine) => engine,
         None => {
-            let profile = state.resolve_runtime_profile(raw).await?;
+            let mut profile = state.hydrate_profile_secrets(raw);
             if profile.translation.effective_api_key().is_none() {
                 return Ok(texts);
             }
+            let vm_dir = state.store.paths().profile_vm_dir(&profile.id);
+            let (eff_proxy, guard) = state
+                .singbox
+                .resolve_ephemeral_proxy(&profile.id, &vm_dir, &profile.static_proxy)
+                .await?;
+            profile.static_proxy = eff_proxy;
+            _ephemeral_sb = guard;
             let cache = ProfileCache::open(
                 &profile.id,
                 &state.store.paths().profile_cache_path(&profile.id),
@@ -573,13 +843,21 @@ async fn translate_prompt(
             .get(&profile_id)
             .map(|proxy| Arc::clone(proxy.state.engine()))
     };
+    let mut _ephemeral_sb = None;
     let engine = match running_engine {
         Some(engine) => engine,
         None => {
-            let profile = state.resolve_runtime_profile(raw).await?;
+            let mut profile = state.hydrate_profile_secrets(raw);
             if profile.translation.effective_api_key().is_none() {
                 return Err("尚未配置翻译 API Key".into());
             }
+            let vm_dir = state.store.paths().profile_vm_dir(&profile.id);
+            let (eff_proxy, guard) = state
+                .singbox
+                .resolve_ephemeral_proxy(&profile.id, &vm_dir, &profile.static_proxy)
+                .await?;
+            profile.static_proxy = eff_proxy;
+            _ephemeral_sb = guard;
             let cache = ProfileCache::open(
                 &profile.id,
                 &state.store.paths().profile_cache_path(&profile.id),
@@ -691,12 +969,14 @@ pub fn run() {
             apply_translation_to_all_profiles,
             get_saved_subscription,
             clear_saved_subscription,
+            clear_subscription_fetch_proxy,
             parse_proxy_subscription,
             save_static_proxy_settings,
             probe_profile_proxy,
             check_for_updates,
             install_signed_update,
             relaunch_app,
+            open_external_url,
             record_frontend_crash,
             get_diagnostics_overview,
             export_diagnostics_bundle,
@@ -751,7 +1031,7 @@ pub fn run() {
             vm_browser_language,
             vm_browser_stop,
             vm_browser_resize,
-            vm_browser_eval,
+            vm_browser_action,
             vm_browser_history,
             vm_browser_mouse,
             vm_browser_key,
@@ -769,6 +1049,19 @@ pub fn run() {
                 let _ = window.emit_to("main", "terminal-window-closed", id);
             }
             if let tauri::WindowEvent::Destroyed = event
+                && let Some(id) = window.label().strip_prefix("desktop-")
+            {
+                let pid = id.to_string();
+                let app_h = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Some(st) = app_h.try_state::<AppState>()
+                        && let Some(handle) = st.guest_display_tasks.lock().await.remove(&pid)
+                    {
+                        handle.abort();
+                    }
+                });
+            }
+            if let tauri::WindowEvent::Destroyed = event
                 && window.label() == "main"
             {
                 cleanup_all_runtime(window.app_handle());
@@ -783,9 +1076,17 @@ pub fn run() {
         });
 }
 
+static CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+
 fn cleanup_all_runtime(app: &AppHandle) {
+    if CLEANUP_DONE.swap(true, Ordering::SeqCst) {
+        return;
+    }
     for (label, child) in app.webview_windows() {
-        if label.starts_with("terminal-") || label.starts_with("workspace-") {
+        if label.starts_with("terminal-")
+            || label.starts_with("workspace-")
+            || label.starts_with("desktop-")
+        {
             let _ = child.close();
         }
     }
@@ -794,9 +1095,43 @@ fn cleanup_all_runtime(app: &AppHandle) {
         let cdp = state.cdp_browser.clone();
         let singbox = state.singbox.clone();
         let vm_backend = Arc::clone(&state.vm_backend);
-        tauri::async_runtime::block_on(async move {
+        let agent_streams = state.vm_agent_streams.clone();
+        tauri::async_runtime::block_on(async {
+            for (_, handle) in state.vm_console_tasks.lock().await.drain() {
+                handle.abort();
+            }
+            for (_, handle) in state.guest_display_tasks.lock().await.drain() {
+                handle.abort();
+            }
+            agent_streams.abort_all().await;
             cdp.disconnect_all().await;
+
+            let running_proxies: Vec<RunningProxy> = state
+                .proxies
+                .lock()
+                .await
+                .drain()
+                .map(|(_, p)| p)
+                .collect();
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                for proxy in running_proxies {
+                    proxy.shutdown().await;
+                }
+            })
+            .await;
+
             vm_backend.stop_all().await;
+            if let Ok(profiles) = state.store.list_profiles() {
+                for p in profiles {
+                    let _ = std::fs::remove_file(
+                        state
+                            .store
+                            .paths()
+                            .profile_vm_dir(&p.id)
+                            .join("official-display"),
+                    );
+                }
+            }
             singbox.stop_all().await;
         });
     }

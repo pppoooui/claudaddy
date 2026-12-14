@@ -13,9 +13,15 @@ const SHARED_CLAUDE_BIN_DIR = "/opt/claudaddy-claude/bin";
 const SHARED_CLAUDE_BIN = "/opt/claudaddy-claude/bin/claude";
 const SHARED_CLAUDE_LOCK = "/opt/claudaddy-claude/.install.lock";
 const LOCAL_CLAUDE_PKG = "/usr/local/lib/node_modules/@anthropic-ai/claude-code";
+const LOCAL_CLAUDE_BIN = "/usr/local/bin/claude";
+const LOCAL_CLAUDE_STORE = "/usr/local/lib/claudaddy-claude";
+const LOCAL_CLAUDE_CURRENT = "/usr/local/lib/claudaddy-claude/current";
 
 const STALE_LOCK_MS = 6 * 60 * 1000;
 const STALE_ARTIFACT_MS = 10 * 60 * 1000;
+
+// Strict POSIX relative path allowlist: no absolute paths, no shell metacharacters, no whitespace.
+const SAFE_REL_ENTRY_RE = /^[A-Za-z0-9._/-]+$/;
 
 let seedingClaude = false;
 let sharedClaudeMounted = false;
@@ -27,6 +33,10 @@ function setOnWrapperUpdated(fn) {
 
 function isSeedingClaude() {
   return seedingClaude;
+}
+
+function shSingleQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 function makeOwnerToken() {
@@ -60,6 +70,41 @@ function ensureSharedClaudeMounted() {
     return true;
   } catch {
     return false;
+  }
+}
+
+function isSharedClaudeWritable(dir = SHARED_CLAUDE_DIR) {
+  if (dir === SHARED_CLAUDE_DIR && !ensureSharedClaudeMounted()) {
+    return false;
+  }
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+  } catch {
+    return false;
+  }
+  const probe = path.join(
+    dir,
+    `.claudaddy-write-probe-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
+  );
+  let fd = null;
+  try {
+    fd = fs.openSync(probe, "wx", 0o600);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore
+      }
+    }
+    try {
+      fs.unlinkSync(probe);
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -104,7 +149,7 @@ function isSharedInstallLocked(lockPath = SHARED_CLAUDE_LOCK, staleMs = STALE_LO
         else fs.rmdirSync(lockPath);
       }
     } catch {
-      // Ignore
+      // Ignore (e.g. EROFS on read-only mount)
     }
     return Boolean(readLockInfo(lockPath));
   }
@@ -128,7 +173,7 @@ function renewSharedLock(ownerToken, lockPath = SHARED_CLAUDE_LOCK) {
 }
 
 function tryAcquireSharedLock(ownerToken, lockPath = SHARED_CLAUDE_LOCK, skipMount = false) {
-  if (!skipMount && !ensureSharedClaudeMounted()) return false;
+  if (!skipMount && !isSharedClaudeWritable()) return false;
   if (isSharedInstallLocked(lockPath)) return false;
   const candidate = `${lockPath}.${ownerToken}`;
   try {
@@ -140,7 +185,11 @@ function tryAcquireSharedLock(ownerToken, lockPath = SHARED_CLAUDE_LOCK, skipMou
   } catch {
     return false;
   } finally {
-    fs.rmSync(candidate, { recursive: true, force: true });
+    try {
+      fs.rmSync(candidate, { recursive: true, force: true });
+    } catch {
+      // Ignore (e.g. EROFS)
+    }
   }
 }
 
@@ -166,18 +215,50 @@ function releaseSharedLock(ownerToken, lockPath = SHARED_CLAUDE_LOCK) {
   }
 }
 
+function validateClaudeEntryRelative(pkgDir, rawRel) {
+  if (typeof rawRel !== "string") return null;
+  let rel = rawRel.trim();
+  if (!rel) return null;
+  while (rel.startsWith("./")) {
+    rel = rel.slice(2);
+  }
+  if (!rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+    return null;
+  }
+  if (!SAFE_REL_ENTRY_RE.test(rel)) {
+    return null;
+  }
+  const parts = rel.split("/");
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) {
+    return null;
+  }
+  const base = path.posix.resolve(pkgDir);
+  const resolved = path.posix.resolve(base, rel);
+  if (!resolved.startsWith(`${base}/`)) {
+    return null;
+  }
+  return rel;
+}
+
 function resolveClaudeEntryRelative(pkgDir) {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
+    const candidates = [];
     if (typeof pkg.bin === "string" && pkg.bin.trim()) {
-      return pkg.bin.trim().replace(/^\.\//, "");
-    }
-    if (pkg.bin && typeof pkg.bin === "object") {
+      candidates.push(pkg.bin);
+    } else if (pkg.bin && typeof pkg.bin === "object" && !Array.isArray(pkg.bin)) {
       if (typeof pkg.bin.claude === "string" && pkg.bin.claude.trim()) {
-        return pkg.bin.claude.trim().replace(/^\.\//, "");
+        candidates.push(pkg.bin.claude);
       }
-      const first = Object.values(pkg.bin).find((v) => typeof v === "string" && v.trim());
-      if (first) return first.trim().replace(/^\.\//, "");
+      for (const val of Object.values(pkg.bin)) {
+        if (typeof val === "string" && val.trim()) {
+          candidates.push(val);
+        }
+      }
+    }
+    for (const candidate of candidates) {
+      const validated = validateClaudeEntryRelative(pkgDir, candidate);
+      if (validated) return validated;
     }
   } catch {
     // Fall back to default cli.js
@@ -203,40 +284,63 @@ function isDirectExecutable(filePath) {
   return !/\.(?:c?m?js)$/i.test(filePath);
 }
 
-function writeSharedClaudeWrapper(pkgDir, ownerToken = null) {
+function writeClaudeWrapper({ pkgDir, targetPkgDir, binPath, ownerToken = null }) {
+  const effectiveTargetDir = targetPkgDir || pkgDir;
   const relEntry = resolveClaudeEntryRelative(pkgDir);
-  const absEntry = path.posix.join(SHARED_CLAUDE_PKG, relEntry);
-  fs.mkdirSync(SHARED_CLAUDE_BIN_DIR, { recursive: true });
-  try {
-    fs.chmodSync(absEntry, 0o755);
-  } catch {
-    // Non-fatal
+  const validated = validateClaudeEntryRelative(effectiveTargetDir, relEntry);
+  if (!validated) {
+    throw new Error(`Refusing unsafe Claude CLI entrypoint: ${relEntry}`);
   }
-  const direct = isDirectExecutable(absEntry);
+  const absEntry = path.posix.resolve(effectiveTargetDir, validated);
+  const probeEntry = path.posix.resolve(pkgDir, validated);
+  fs.mkdirSync(path.posix.dirname(binPath), { recursive: true });
+  try {
+    fs.chmodSync(probeEntry, 0o755);
+  } catch {
+    // Non-fatal (e.g. read-only mount)
+  }
+  const direct = isDirectExecutable(probeEntry);
+  const quotedEntry = shSingleQuote(absEntry);
   const script = direct
-    ? `#!/usr/bin/env sh\nexec "${absEntry}" "$@"\n`
-    : `#!/usr/bin/env sh\nexec node "${absEntry}" "$@"\n`;
+    ? `#!/usr/bin/env sh\nexec ${quotedEntry} "$@"\n`
+    : `#!/usr/bin/env sh\nexec node ${quotedEntry} "$@"\n`;
   const suffix = ownerToken || makeOwnerToken();
-  const tmpBin = `${SHARED_CLAUDE_BIN}.tmp.${suffix}`;
+  const tmpBin = `${binPath}.tmp.${suffix}`;
   fs.writeFileSync(tmpBin, script, { mode: 0o755 });
-  fs.renameSync(tmpBin, SHARED_CLAUDE_BIN);
+  fs.renameSync(tmpBin, binPath);
   onWrapperUpdated();
+  return script;
+}
+
+function writeSharedClaudeWrapper(pkgDir, ownerToken = null) {
+  return writeClaudeWrapper({
+    pkgDir,
+    targetPkgDir: SHARED_CLAUDE_PKG,
+    binPath: SHARED_CLAUDE_BIN,
+    ownerToken,
+  });
+}
+
+function isSymlinkTo(linkPath, expectedTarget) {
+  try {
+    return fs.readlinkSync(linkPath) === expectedTarget;
+  } catch {
+    return false;
+  }
 }
 
 function syncGuestClaudeLinks() {
+  // Never prepend /opt/claudaddy-claude/bin ahead of /usr/local/bin:/usr/bin:/bin.
+  // Remove any legacy profile.d snippet from older images.
   try {
-    fs.mkdirSync("/etc/profile.d", { recursive: true });
-    fs.writeFileSync(
-      "/etc/profile.d/claudaddy-shared-claude.sh",
-      'export PATH="/opt/claudaddy-claude/bin:$PATH"\n',
-      { mode: 0o644 },
-    );
+    fs.rmSync("/etc/profile.d/claudaddy-shared-claude.sh", { force: true });
   } catch {
     // Non-fatal
   }
 
+  // Only attempt to heal the shared wrapper if /opt/claudaddy-claude is actually writable (legacy).
   try {
-    if (fs.existsSync(path.join(SHARED_CLAUDE_PKG, "package.json"))) {
+    if (fs.existsSync(path.join(SHARED_CLAUDE_PKG, "package.json")) && isSharedClaudeWritable()) {
       let needsHeal = !fs.existsSync(SHARED_CLAUDE_BIN);
       if (!needsHeal) {
         const cur = fs.readFileSync(SHARED_CLAUDE_BIN, "utf8");
@@ -249,49 +353,72 @@ function syncGuestClaudeLinks() {
       }
     }
   } catch {
-    // Non-fatal
+    // Non-fatal (e.g. EROFS on read-only mount)
   }
 
-  if (!fs.existsSync(SHARED_CLAUDE_BIN)) return;
+  // Prefer the VM's isolated local install at /usr/local/bin/claude.
+  // Never delete LOCAL_CLAUDE_PKG.
+  const hasLocalPkg = fs.existsSync(path.join(LOCAL_CLAUDE_PKG, "package.json"));
+  const localBinPointsToShared = isSymlinkTo(LOCAL_CLAUDE_BIN, SHARED_CLAUDE_BIN);
+  const localBinValid = fs.existsSync(LOCAL_CLAUDE_BIN);
 
-  try {
-    let needsLink = true;
+  if (hasLocalPkg && (!localBinValid || localBinPointsToShared)) {
     try {
-      const target = fs.readlinkSync("/usr/local/bin/claude");
-      if (target === SHARED_CLAUDE_BIN) needsLink = false;
+      writeClaudeWrapper({
+        pkgDir: LOCAL_CLAUDE_PKG,
+        targetPkgDir: LOCAL_CLAUDE_PKG,
+        binPath: LOCAL_CLAUDE_BIN,
+      });
     } catch {
-      needsLink = true;
+      // Non-fatal
     }
-    if (needsLink) {
+  } else if (!localBinValid && !hasLocalPkg && fs.existsSync(SHARED_CLAUDE_BIN)) {
+    // Only link /usr/local/bin/claude -> /opt/claudaddy-claude/bin/claude when no local install exists.
+    try {
+      fs.mkdirSync(path.posix.dirname(LOCAL_CLAUDE_BIN), { recursive: true });
       try {
-        fs.unlinkSync("/usr/local/bin/claude");
+        fs.unlinkSync(LOCAL_CLAUDE_BIN);
       } catch {
         // Ignore
       }
-      fs.symlinkSync(SHARED_CLAUDE_BIN, "/usr/local/bin/claude");
+      fs.symlinkSync(SHARED_CLAUDE_BIN, LOCAL_CLAUDE_BIN);
+    } catch {
+      // Non-fatal
     }
-  } catch {
-    // Non-fatal
-  }
-
-  try {
-    if (fs.existsSync(LOCAL_CLAUDE_PKG)) {
-      fs.rmSync(LOCAL_CLAUDE_PKG, { recursive: true, force: true });
-    }
-  } catch {
-    // Non-fatal
   }
 
   try {
     const helperBody = `#!/usr/bin/env bash
-export PATH="/opt/claudaddy-claude/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 if command -v claude >/dev/null 2>&1; then
   exec claude "$@"
 fi
-printf '\\n\\033[1;33m[Claudaddy]\\033[0m 请先在图形界面点击「一键安装」完成一次共享官方 Claude Code 安装。\\n\\n'
+printf '\\n\\033[1;33m[Claudaddy]\\033[0m 请先在图形界面点击「一键安装」完成官方 Claude Code 安装。\\n\\n'
 exit 1
 `;
     fs.writeFileSync("/usr/local/bin/claudaddy-claude", helperBody, { mode: 0o755 });
+  } catch {
+    // Non-fatal
+  }
+}
+
+function cleanupOldReleases(releasesDir, activeReleaseName, currentOwnerToken = null) {
+  try {
+    if (!fs.existsSync(releasesDir)) return;
+    const now = Date.now();
+    for (const name of fs.readdirSync(releasesDir)) {
+      if (activeReleaseName && name === activeReleaseName) continue;
+      if (currentOwnerToken && name.endsWith(currentOwnerToken)) continue;
+      const full = path.join(releasesDir, name);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs >= STALE_ARTIFACT_MS) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // Ignore
+      }
+    }
   } catch {
     // Non-fatal
   }
@@ -301,9 +428,23 @@ function cleanupOldSharedArtifacts(currentOwnerToken = null) {
   try {
     const sharedLibRoot = path.join(SHARED_CLAUDE_DIR, "lib");
     const now = Date.now();
+    let activeReleaseName = null;
+    try {
+      const target = fs.readlinkSync(SHARED_CLAUDE_LIB);
+      if (target.startsWith("releases/")) {
+        activeReleaseName = path.posix.basename(target);
+      }
+    } catch {
+      // Ignore
+    }
+    cleanupOldReleases(path.join(sharedLibRoot, "releases"), activeReleaseName, currentOwnerToken);
     if (fs.existsSync(sharedLibRoot)) {
       for (const name of fs.readdirSync(sharedLibRoot)) {
-        if (!name.startsWith(".node_modules.old.") && !name.startsWith(".node_modules.tmp.")) {
+        if (
+          !name.startsWith(".node_modules.old.") &&
+          !name.startsWith(".node_modules.tmp.") &&
+          !name.startsWith(".node_modules.link.")
+        ) {
           continue;
         }
         if (currentOwnerToken && name.endsWith(`.${currentOwnerToken}`)) {
@@ -311,7 +452,7 @@ function cleanupOldSharedArtifacts(currentOwnerToken = null) {
         }
         const full = path.join(sharedLibRoot, name);
         try {
-          const st = fs.statSync(full);
+          const st = fs.lstatSync(full);
           if (now - st.mtimeMs >= STALE_ARTIFACT_MS) {
             fs.rmSync(full, { recursive: true, force: true });
           }
@@ -332,7 +473,7 @@ function cleanupOldSharedArtifacts(currentOwnerToken = null) {
 
 function seedSharedClaudeFromLocalAsync() {
   if (seedingClaude) return;
-  if (!ensureSharedClaudeMounted()) return;
+  if (!isSharedClaudeWritable()) return;
   if (fs.existsSync(SHARED_CLAUDE_BIN)) {
     syncGuestClaudeLinks();
     return;
@@ -386,6 +527,40 @@ function seedSharedClaudeFromLocalAsync() {
   });
 }
 
+function atomicSymlinkSwap(linkPath, target, suffix) {
+  const parent = path.dirname(linkPath);
+  const base = path.basename(linkPath);
+  fs.mkdirSync(parent, { recursive: true });
+
+  let existingStat = null;
+  try {
+    existingStat = fs.lstatSync(linkPath);
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+
+  // If an older non-symlink directory exists at linkPath, migrate it aside once.
+  let legacyDir = null;
+  if (existingStat && existingStat.isDirectory() && !existingStat.isSymbolicLink()) {
+    legacyDir = path.join(parent, `.${base}.old.${suffix}`);
+    fs.rmSync(legacyDir, { recursive: true, force: true });
+    fs.renameSync(linkPath, legacyDir);
+  }
+
+  const tmpLink = path.join(parent, `.${base}.link.${suffix}`);
+  fs.rmSync(tmpLink, { force: true });
+  fs.symlinkSync(target, tmpLink);
+  fs.renameSync(tmpLink, linkPath);
+
+  if (legacyDir) {
+    try {
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+    } catch {
+      // Non-fatal
+    }
+  }
+}
+
 async function publishStagedToShared(stageDir, ownerToken) {
   if (!isLockOwnedBy(ownerToken)) {
     throw new Error("共享安装锁已失效或被其他虚拟机接管，已取消发布以防止破坏共享目录");
@@ -396,24 +571,63 @@ async function publishStagedToShared(stageDir, ownerToken) {
     throw new Error("未在安装产物中找到 @anthropic-ai/claude-code");
   }
   const sharedLibRoot = path.join(SHARED_CLAUDE_DIR, "lib");
-  fs.mkdirSync(sharedLibRoot, { recursive: true });
-  const tmpLib = path.join(sharedLibRoot, `.node_modules.tmp.${ownerToken}`);
-  const oldLib = path.join(sharedLibRoot, `.node_modules.old.${ownerToken}`);
-  fs.rmSync(tmpLib, { recursive: true, force: true });
-  fs.rmSync(oldLib, { recursive: true, force: true });
-  await fs.promises.cp(stagedModules, tmpLib, { recursive: true, verbatimSymlinks: true });
+  const releasesDir = path.join(sharedLibRoot, "releases");
+  const releaseName = `rel-${ownerToken}`;
+  const releasePath = path.join(releasesDir, releaseName);
+  fs.mkdirSync(releasesDir, { recursive: true });
+  fs.rmSync(releasePath, { recursive: true, force: true });
+  await fs.promises.cp(stagedModules, releasePath, { recursive: true, verbatimSymlinks: true });
   if (!isLockOwnedBy(ownerToken)) {
-    fs.rmSync(tmpLib, { recursive: true, force: true });
+    fs.rmSync(releasePath, { recursive: true, force: true });
     throw new Error("发布前共享安装锁已失效，已安全中止");
   }
-  if (fs.existsSync(SHARED_CLAUDE_LIB)) {
-    fs.renameSync(SHARED_CLAUDE_LIB, oldLib);
-  }
-  fs.renameSync(tmpLib, SHARED_CLAUDE_LIB);
-  fs.rmSync(oldLib, { recursive: true, force: true });
+  // Single atomic symlink swap (zero window where SHARED_CLAUDE_LIB is missing)
+  atomicSymlinkSwap(SHARED_CLAUDE_LIB, path.posix.join("releases", releaseName), ownerToken);
   writeSharedClaudeWrapper(SHARED_CLAUDE_PKG, ownerToken);
   syncGuestClaudeLinks();
   cleanupOldSharedArtifacts(ownerToken);
+}
+
+async function publishStagedToLocal(stageDir, ownerToken) {
+  const stagedModules = path.join(stageDir, "lib", "node_modules");
+  const stagedPkg = path.join(stagedModules, "@anthropic-ai", "claude-code");
+  if (!fs.existsSync(path.join(stagedPkg, "package.json"))) {
+    throw new Error("未在安装产物中找到 @anthropic-ai/claude-code");
+  }
+  const releasesDir = path.join(LOCAL_CLAUDE_STORE, "releases");
+  const releaseName = `rel-${ownerToken}`;
+  const releaseDir = path.join(releasesDir, releaseName);
+  const releaseModules = path.join(releaseDir, "node_modules");
+  fs.mkdirSync(releasesDir, { recursive: true });
+  fs.rmSync(releaseDir, { recursive: true, force: true });
+  await fs.promises.cp(stagedModules, releaseModules, { recursive: true, verbatimSymlinks: true });
+
+  // Atomically flip /usr/local/lib/claudaddy-claude/current -> releases/rel-<token>
+  atomicSymlinkSwap(LOCAL_CLAUDE_CURRENT, path.posix.join("releases", releaseName), ownerToken);
+
+  // Link /usr/local/lib/node_modules/@anthropic-ai/claude-code -> current package
+  const currentPkg = path.posix.join(
+    LOCAL_CLAUDE_CURRENT,
+    "node_modules",
+    "@anthropic-ai",
+    "claude-code",
+  );
+  atomicSymlinkSwap(LOCAL_CLAUDE_PKG, currentPkg, ownerToken);
+
+  // Atomically replace /usr/local/bin/claude wrapper pointing to the local VM install
+  writeClaudeWrapper({
+    pkgDir: path.join(releaseModules, "@anthropic-ai", "claude-code"),
+    targetPkgDir: LOCAL_CLAUDE_PKG,
+    binPath: LOCAL_CLAUDE_BIN,
+    ownerToken,
+  });
+  syncGuestClaudeLinks();
+  cleanupOldReleases(releasesDir, releaseName, ownerToken);
+  try {
+    fs.rmSync("/root/.npm/_cacache", { recursive: true, force: true });
+  } catch {
+    // Non-fatal
+  }
 }
 
 module.exports = {
@@ -424,10 +638,15 @@ module.exports = {
   SHARED_CLAUDE_BIN,
   SHARED_CLAUDE_LOCK,
   LOCAL_CLAUDE_PKG,
+  LOCAL_CLAUDE_BIN,
+  LOCAL_CLAUDE_STORE,
+  LOCAL_CLAUDE_CURRENT,
   setOnWrapperUpdated,
   isSeedingClaude,
+  shSingleQuote,
   makeOwnerToken,
   ensureSharedClaudeMounted,
+  isSharedClaudeWritable,
   readLockInfo,
   isSharedInstallLocked,
   isLockOwnedBy,
@@ -435,7 +654,12 @@ module.exports = {
   tryAcquireSharedLock,
   startLockHeartbeat,
   releaseSharedLock,
+  validateClaudeEntryRelative,
+  resolveClaudeEntryRelative,
+  writeClaudeWrapper,
+  writeSharedClaudeWrapper,
   syncGuestClaudeLinks,
   seedSharedClaudeFromLocalAsync,
   publishStagedToShared,
+  publishStagedToLocal,
 };

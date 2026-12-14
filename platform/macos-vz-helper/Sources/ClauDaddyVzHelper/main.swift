@@ -159,22 +159,34 @@ func connectUnixStream(path: String) -> Int32? {
     return fd
 }
 
-func pumpAllBytes(from srcFd: Int32, to dstFd: Int32) {
+func pumpAllBytes(from srcFd: Int32, to dstFd: Int32) -> Bool {
     var buf = [UInt8](repeating: 0, count: 16384)
     while true {
         let n = buf.withUnsafeMutableBytes { raw in
             read(srcFd, raw.baseAddress, raw.count)
         }
-        if n <= 0 {
-            break
+        if n == 0 {
+            return true
+        }
+        if n < 0 {
+            if errno == EINTR {
+                continue
+            }
+            return false
         }
         var written = 0
         while written < n {
             let w = buf.withUnsafeBytes { raw in
                 write(dstFd, raw.baseAddress!.advanced(by: written), n - written)
             }
-            if w <= 0 {
-                return
+            if w < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return false
+            }
+            if w == 0 {
+                return false
             }
             written += w
         }
@@ -182,6 +194,7 @@ func pumpAllBytes(from srcFd: Int32, to dstFd: Int32) {
 }
 
 final class GuestVsockDelegate: NSObject, VZVirtioSocketListenerDelegate, @unchecked Sendable {
+    private static let maxConcurrentConnections = 16
     let bridgeSocketPath: String?
     private let lock = NSLock()
     private var activeConnections: [UUID: VZVirtioSocketConnection] = [:]
@@ -199,15 +212,24 @@ final class GuestVsockDelegate: NSObject, VZVirtioSocketListenerDelegate, @unche
             fputs("[claudaddy-vz-helper] Rejected vsock port \(connection.destinationPort): Apple Host Bridge disabled\n", stderr)
             return false
         }
-        guard let hostFd = connectUnixStream(path: sockPath) else {
-            fputs("[claudaddy-vz-helper] Failed to connect host Apple bridge socket \(sockPath)\n", stderr)
-            return false
-        }
 
         let connId = UUID()
         lock.lock()
+        if activeConnections.count >= Self.maxConcurrentConnections {
+            lock.unlock()
+            fputs("[claudaddy-vz-helper] Rejected vsock port \(connection.destinationPort): max concurrent connections (\(Self.maxConcurrentConnections)) reached\n", stderr)
+            return false
+        }
         activeConnections[connId] = connection
         lock.unlock()
+
+        guard let hostFd = connectUnixStream(path: sockPath) else {
+            lock.lock()
+            activeConnections.removeValue(forKey: connId)
+            lock.unlock()
+            fputs("[claudaddy-vz-helper] Failed to connect host Apple bridge socket \(sockPath)\n", stderr)
+            return false
+        }
 
         let vsockFd = connection.fileDescriptor
         fputs("[claudaddy-vz-helper] Bridging guest vsock port \(connection.destinationPort) <-> \(sockPath)\n", stderr)
@@ -215,15 +237,23 @@ final class GuestVsockDelegate: NSObject, VZVirtioSocketListenerDelegate, @unche
         let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            pumpAllBytes(from: vsockFd, to: hostFd)
-            shutdown(hostFd, SHUT_WR)
+            let cleanEof = pumpAllBytes(from: vsockFd, to: hostFd)
+            if cleanEof {
+                shutdown(hostFd, SHUT_WR)
+            } else {
+                shutdown(hostFd, SHUT_RDWR)
+                shutdown(vsockFd, SHUT_RDWR)
+            }
             group.leave()
         }
 
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            pumpAllBytes(from: hostFd, to: vsockFd)
-            shutdown(vsockFd, SHUT_WR)
+            _ = pumpAllBytes(from: hostFd, to: vsockFd)
+            // Once the host bridge stops writing (connection closed/errored), tear down both
+            // directions so the reverse read thread unblocks immediately and never leaks.
+            shutdown(vsockFd, SHUT_RDWR)
+            shutdown(hostFd, SHUT_RDWR)
             group.leave()
         }
 
@@ -354,7 +384,8 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
         VZVirtualMachineConfiguration.minimumAllowedCPUCount,
         min(cfg.cpus, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
     )
-    let requestedMem = cfg.memoryMb * 1024 * 1024
+    let safeMemoryMb = min(max(cfg.memoryMb, 512), 65536)
+    let requestedMem = safeMemoryMb * 1024 * 1024
     let clampedMem = max(
         VZVirtualMachineConfiguration.minimumAllowedMemorySize,
         min(requestedMem, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
@@ -420,7 +451,7 @@ func buildVmConfiguration(from cfg: VmLaunchConfig) throws -> VZVirtualMachineCo
     }
     if let sharedClaudeDir = cfg.sharedClaudeDir, !sharedClaudeDir.isEmpty {
         let share = VZSingleDirectoryShare(
-            directory: VZSharedDirectory(url: URL(fileURLWithPath: sharedClaudeDir), readOnly: false)
+            directory: VZSharedDirectory(url: URL(fileURLWithPath: sharedClaudeDir), readOnly: true)
         )
         let claudeFs = VZVirtioFileSystemDeviceConfiguration(tag: "claudaddy-claude")
         claudeFs.share = share
@@ -480,12 +511,52 @@ do {
     exit(65)
 }
 
+// Acquire cross-process advisory flock on <vm_dir>/vm.lock (or explicit --vm-lock <path>)
+// and hold the file descriptor open for the entire lifetime of this helper process.
+func acquireVmLock(at path: String) -> Int32 {
+    let lockUrl = URL(fileURLWithPath: path)
+    let parentUrl = lockUrl.deletingLastPathComponent()
+    try? FileManager.default.createDirectory(at: parentUrl, withIntermediateDirectories: true)
+
+    let fd = open(path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+    if fd < 0 {
+        fputs("[claudaddy-vz-helper] Failed to open VM lock file \(path): errno=\(errno)\n", stderr)
+        exit(73)
+    }
+    let flags = fcntl(fd, F_GETFD)
+    if flags >= 0 {
+        _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+    }
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        let err = errno
+        close(fd)
+        fputs("[claudaddy-vz-helper] VM lock '\(path)' is already held by another running VM process (errno=\(err)). Refusing to double-boot disk.\n", stderr)
+        exit(73)
+    }
+    return fd
+}
+
+let explicitVmLockPath: String? = {
+    if let idx = args.firstIndex(of: "--vm-lock"), idx + 1 < args.count {
+        return args[idx + 1]
+    }
+    return nil
+}()
+let resolvedVmLockPath: String = explicitVmLockPath
+    ?? URL(fileURLWithPath: launchConfig.diskPath)
+        .deletingLastPathComponent()
+        .appendingPathComponent("vm.lock")
+        .path
+let vmLockFd: Int32 = acquireVmLock(at: resolvedVmLockPath)
+_ = vmLockFd // Keep lock FD open until process exits so OS kernel releases flock on exit/crash.
+
 guard VZVirtualMachine.isSupported else {
     fputs("[claudaddy-vz-helper] Virtualization.framework is not supported on this Mac.\n", stderr)
     exit(2)
 }
 
 signal(SIGPIPE, SIG_IGN)
+let initialParentPid = getppid()
 let vmQueue = DispatchQueue(label: "com.claudaddy.vz.\(launchConfig.profileId)")
 let delegate = VmDelegate(profileId: launchConfig.profileId, statusFilePath: launchConfig.statusFilePath)
 let vsockDelegate = GuestVsockDelegate(bridgeSocketPath: launchConfig.appleBridgeSocketPath)
@@ -511,28 +582,70 @@ let powerObserver = HostPowerObserver(
 )
 powerObserver.start()
 
+nonisolated(unsafe) var isShuttingDown = false
+func requestGracefulStopAndExit(reason: String) {
+    if isShuttingDown {
+        return
+    }
+    isShuttingDown = true
+    fputs("[claudaddy-vz-helper] Stopping VM '\(launchConfig.profileId)': \(reason)\n", stderr)
+
+    let forceStop: @Sendable () -> Void = {
+        vmQueue.asyncAfter(deadline: .now() + .seconds(2)) {
+            exit(0)
+        }
+        if vm.canStop {
+            vm.stop { _ in exit(0) }
+        } else {
+            exit(0)
+        }
+    }
+
+    if vm.canRequestStop {
+        do {
+            try vm.requestStop()
+            vmQueue.asyncAfter(deadline: .now() + .seconds(5)) {
+                forceStop()
+            }
+        } catch {
+            fputs("[claudaddy-vz-helper] requestStop failed (\(error.localizedDescription)); falling back to vm.stop\n", stderr)
+            forceStop()
+        }
+    } else {
+        forceStop()
+    }
+}
+
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)
 
 let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: vmQueue)
 termSource.setEventHandler {
-    if vm.canRequestStop {
-        try? vm.requestStop()
-    } else {
-        vm.stop { _ in exit(0) }
-    }
+    requestGracefulStopAndExit(reason: "received SIGTERM")
 }
 termSource.resume()
 
 let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: vmQueue)
 intSource.setEventHandler {
-    if vm.canRequestStop {
-        try? vm.requestStop()
-    } else {
-        vm.stop { _ in exit(0) }
-    }
+    requestGracefulStopAndExit(reason: "received SIGINT")
 }
 intSource.resume()
+
+let parentExitSource = DispatchSource.makeProcessSource(
+    identifier: initialParentPid,
+    eventMask: .exit,
+    queue: vmQueue
+)
+parentExitSource.setEventHandler {
+    requestGracefulStopAndExit(reason: "parent process \(initialParentPid) exited")
+}
+parentExitSource.resume()
+
+// Handle race where parent already exited before DispatchSource was armed.
+if getppid() == 1 || getppid() != initialParentPid {
+    fputs("[claudaddy-vz-helper] Parent process already exited before VM start; exiting.\n", stderr)
+    exit(0)
+}
 
 vmQueue.async {
     if let sockDev = vm.socketDevices.first as? VZVirtioSocketDevice {

@@ -17,7 +17,7 @@ export interface VmBrowserModalProps {
   onSubmitAuthCode?: (code: string) => Promise<void>;
   vmRunning: boolean;
   onClose: () => void;
-  onStartVm: () => Promise<void>;
+  onStartVm: () => Promise<boolean>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 

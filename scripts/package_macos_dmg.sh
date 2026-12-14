@@ -12,7 +12,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
-VERSION="1.1.7"
+VERSION="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "${ROOT_DIR}/apps/desktop/src-tauri/tauri.conf.json")"
+if [ -z "${VERSION}" ]; then
+  echo "ERROR: Failed to read version from apps/desktop/src-tauri/tauri.conf.json" >&2
+  exit 1
+fi
 APP_NAME="Claudaddy"
 BUILD_NUM="${VERSION}.$(date +%Y%m%d%H%M)"
 BUNDLE_VM_IMAGE="${CLAUDADDY_BUNDLE_VM_IMAGE:-1}"
@@ -23,8 +27,13 @@ if [ -z "${SIGN_ID}" ]; then
   AUTO_DEV_ID="$(security find-identity -v -p codesigning 2>/dev/null | awk -F\" '/Developer ID Application:/ {print $2; exit}')"
   if [ -n "${AUTO_DEV_ID}" ]; then
     SIGN_ID="${AUTO_DEV_ID}"
-  else
+  elif [ "${ALLOW_ADHOC_SIGN:-0}" = "1" ]; then
+    echo "WARNING: No Developer ID certificate found; using ad-hoc signing because ALLOW_ADHOC_SIGN=1." >&2
     SIGN_ID="-"
+  else
+    echo "ERROR: No 'Developer ID Application' signing identity found." >&2
+    echo "       Set APPLE_SIGNING_IDENTITY or pass ALLOW_ADHOC_SIGN=1 for local unsigned builds." >&2
+    exit 1
   fi
 fi
 NOTARY_PROFILE="${APPLE_NOTARY_PROFILE:-}"
@@ -106,7 +115,9 @@ if [ "${BUNDLE_VM_IMAGE}" = "1" ]; then
     VMLINUZ_SHA=$(shasum -a 256 "${GOLDEN_IMG_DIR}/vmlinuz" | awk '{print $1}')
     INITRD_SHA=$(shasum -a 256 "${GOLDEN_IMG_DIR}/initrd.img" | awk '{print $1}')
     RAW_SHA=$(shasum -a 256 "${GOLDEN_IMG_DIR}/debian-arm64-base.raw" | awk '{print $1}')
-    EXPECTED_KEY="version=${VERSION} vmlinuz=${VMLINUZ_SHA} initrd=${INITRD_SHA} raw=${RAW_SHA}"
+    IMAGE_HASH_SHORT="$(printf 'vmlinuz=%s\ninitrd=%s\nraw=%s\n' "${VMLINUZ_SHA}" "${INITRD_SHA}" "${RAW_SHA}" | shasum -a 256 | awk '{print substr($1, 1, 16)}')"
+    IMAGE_VERSION="debian12-arm64-${IMAGE_HASH_SHORT}"
+    EXPECTED_KEY="image=${IMAGE_VERSION} vmlinuz=${VMLINUZ_SHA} initrd=${INITRD_SHA} raw=${RAW_SHA}"
     CURRENT_KEY="$(cat "${VM_IMAGE_CACHE}/.cache-key.sha256" 2>/dev/null || true)"
     if [ "${CURRENT_KEY}" != "${EXPECTED_KEY}" ] \
        || [ ! -f "${VM_IMAGE_CACHE}/debian-arm64-base.raw.zst" ] \
@@ -115,7 +126,7 @@ if [ "${BUNDLE_VM_IMAGE}" = "1" ]; then
        || [ ! -f "${VM_IMAGE_CACHE}/initrd.img" ]; then
       REBUILD_CACHE=1
     else
-      echo "    Reusing verified VM image cache (matches golden SHA-256 + version ${VERSION})."
+      echo "    Reusing verified VM image cache (matches content hash ${IMAGE_VERSION})."
     fi
   fi
 
@@ -132,7 +143,7 @@ if [ "${BUNDLE_VM_IMAGE}" = "1" ]; then
     cp -c "${GOLDEN_IMG_DIR}/initrd.img" "${VM_IMAGE_CACHE}/initrd.img" 2>/dev/null || cp "${GOLDEN_IMG_DIR}/initrd.img" "${VM_IMAGE_CACHE}/initrd.img"
     cat > "${VM_IMAGE_CACHE}/manifest.json" <<MANIFESTEOF
 {
-  "version": "${VERSION}-debian12-arm64-aio",
+  "version": "${IMAGE_VERSION}",
   "arch": "aarch64",
   "files": [
     {

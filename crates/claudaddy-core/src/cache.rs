@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -68,9 +69,38 @@ impl ProfileCache {
     pub fn open(profile_id: impl Into<String>, db_path: &Path) -> CoreResult<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            if !db_path.exists() {
+                let _ = std::fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(db_path);
+            }
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
         }
         let conn = Connection::open(db_path)?;
-        Self::init_connection(conn, profile_id.into())
+        let cache = Self::init_connection(conn, profile_id.into())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600));
+            for suffix in ["-wal", "-shm"] {
+                let side = std::path::PathBuf::from(format!("{}{suffix}", db_path.display()));
+                if side.exists() {
+                    let _ = std::fs::set_permissions(&side, std::fs::Permissions::from_mode(0o600));
+                }
+            }
+        }
+        Ok(cache)
     }
 
     pub fn open_in_memory(profile_id: impl Into<String>) -> CoreResult<Self> {
@@ -79,11 +109,11 @@ impl ProfileCache {
     }
 
     fn init_connection(conn: Connection, profile_id: String) -> CoreResult<Self> {
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             r#"
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
-            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS translation_cache (
                 cache_key TEXT PRIMARY KEY,
@@ -251,10 +281,12 @@ impl ProfileCache {
         let exact_key = self.compute_roundtrip_exact_key(emitted_text);
         let trimmed_key = self.compute_roundtrip_key(emitted_text);
         let now = Utc::now().timestamp();
-        let conn = self.conn.lock().expect("cache mutex poisoned");
+        let mut conn = self.conn.lock().expect("cache mutex poisoned");
+        let tx = conn.transaction()?;
 
-        Self::upsert_roundtrip_key(&conn, &exact_key, original_english, now)?;
-        Self::upsert_roundtrip_key(&conn, &trimmed_key, original_english, now)?;
+        Self::upsert_roundtrip_key(&tx, &exact_key, original_english, now)?;
+        Self::upsert_roundtrip_key(&tx, &trimmed_key, original_english, now)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -356,9 +388,9 @@ impl ProfileCache {
             WHERE id = 1
             "#,
             params![
-                prompt_tokens as i64,
-                completion_tokens as i64,
-                effective_total as i64,
+                prompt_tokens.min(i64::MAX as u64) as i64,
+                completion_tokens.min(i64::MAX as u64) as i64,
+                effective_total.min(i64::MAX as u64) as i64,
                 now
             ],
         )?;
@@ -378,29 +410,30 @@ impl ProfileCache {
                 updated_at = ?2
             WHERE id = 1
             "#,
-            params![saved_tokens as i64, now],
+            params![saved_tokens.min(i64::MAX as u64) as i64, now],
         )?;
         Ok(())
     }
 
     pub fn stats(&self) -> CoreResult<CacheStats> {
-        let conn = self.conn.lock().expect("cache mutex poisoned");
+        let mut conn = self.conn.lock().expect("cache mutex poisoned");
+        let tx = conn.transaction()?;
         let translation_entries: i64 =
-            conn.query_row("SELECT COUNT(*) FROM translation_cache", [], |r| r.get(0))?;
+            tx.query_row("SELECT COUNT(*) FROM translation_cache", [], |r| r.get(0))?;
         let roundtrip_entries: i64 =
-            conn.query_row("SELECT COUNT(*) FROM assistant_roundtrip", [], |r| r.get(0))?;
-        let total_hits: i64 = conn.query_row(
+            tx.query_row("SELECT COUNT(*) FROM assistant_roundtrip", [], |r| r.get(0))?;
+        let total_hits: i64 = tx.query_row(
             "SELECT COALESCE(SUM(hit_count), 0) FROM translation_cache",
             [],
             |r| r.get(0),
         )?;
-        let oldest_created_at: Option<i64> = conn
+        let oldest_created_at: Option<i64> = tx
             .query_row("SELECT MIN(created_at) FROM translation_cache", [], |r| {
                 r.get(0)
             })
             .optional()?
             .flatten();
-        let last_hit_at: Option<i64> = conn
+        let last_hit_at: Option<i64> = tx
             .query_row(
                 "SELECT MAX(last_used_at) FROM translation_cache WHERE hit_count > 0",
                 [],
@@ -408,7 +441,7 @@ impl ProfileCache {
             )
             .optional()?
             .flatten();
-        let (lifetime_prompt_tokens, lifetime_completion_tokens, lifetime_total_tokens, lifetime_saved_tokens): (i64, i64, i64, i64) = conn
+        let (lifetime_prompt_tokens, lifetime_completion_tokens, lifetime_total_tokens, lifetime_saved_tokens): (i64, i64, i64, i64) = tx
             .query_row(
                 "SELECT prompt_tokens, completion_tokens, total_tokens, saved_tokens FROM translation_usage_totals WHERE id = 1",
                 [],
@@ -416,10 +449,11 @@ impl ProfileCache {
             )
             .optional()?
             .unwrap_or((0, 0, 0, 0));
+        tx.commit()?;
         Ok(CacheStats {
-            translation_entries: translation_entries as u64,
-            roundtrip_entries: roundtrip_entries as u64,
-            total_hits: total_hits as u64,
+            translation_entries: translation_entries.max(0) as u64,
+            roundtrip_entries: roundtrip_entries.max(0) as u64,
+            total_hits: total_hits.max(0) as u64,
             oldest_created_at,
             last_hit_at,
             lifetime_prompt_tokens: lifetime_prompt_tokens.max(0) as u64,

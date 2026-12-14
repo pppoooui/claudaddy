@@ -250,3 +250,106 @@ fn duplicate_project_basenames_get_stable_unique_guest_mounts() {
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].guest_name, second_name);
 }
+
+#[test]
+fn delete_profile_refuses_while_vm_lock_is_held_and_succeeds_after_release() {
+    let tmp = TempDir::new().unwrap();
+    let store = ProfileStore::new(AppPaths::from_dir(tmp.path()));
+    store.create_profile("active-vm", None, None).unwrap();
+
+    let lock_path = store.paths().profile_vm_lock_path("active-vm");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let err = store.delete_profile("active-vm").unwrap_err();
+    assert!(
+        matches!(err, CoreError::VmRunning(_)),
+        "expected VmRunning error, got {err:?}"
+    );
+    assert!(store.paths().profile_dir("active-vm").exists());
+
+    drop(lock_file);
+
+    store.delete_profile("active-vm").unwrap();
+    assert!(!store.paths().profile_dir("active-vm").exists());
+}
+
+#[test]
+fn save_profile_refuses_to_resurrect_deleted_profile() {
+    let tmp = TempDir::new().unwrap();
+    let store = ProfileStore::new(AppPaths::from_dir(tmp.path()));
+    let mut prof = store.create_profile("ephemeral", None, None).unwrap();
+    store.delete_profile("ephemeral").unwrap();
+
+    prof.name = "Resurrected".into();
+    let err = store.save_profile(&mut prof).unwrap_err();
+    assert!(matches!(err, CoreError::ProfileNotFound(_)));
+    assert!(!store.paths().profile_dir("ephemeral").exists());
+}
+
+#[test]
+fn load_profile_rejects_mismatched_or_traversal_id_in_json() {
+    let tmp = TempDir::new().unwrap();
+    let store = ProfileStore::new(AppPaths::from_dir(tmp.path()));
+    let dir = store.paths().profile_dir("legit");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("profile.json"),
+        r#"{
+            "id": "../../evil",
+            "name": "Bad",
+            "proxy_port": 18085,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        store.load_profile("legit"),
+        Err(CoreError::InvalidProfileId(_))
+    ));
+    let report = store.list_profiles_report().unwrap();
+    assert!(report.profiles.is_empty());
+    assert_eq!(report.corrupted.len(), 1);
+}
+
+#[test]
+fn fingerprint_rejects_malicious_timezone_and_normalizes_machine_id() {
+    assert!(validate_timezone("America/New_York"));
+    assert!(validate_timezone("America/Argentina/Buenos_Aires"));
+    assert!(!validate_timezone("America/New_York init=/bin/sh"));
+    assert!(!validate_timezone("../../etc/shadow"));
+    assert!(!validate_timezone("Asia/Tokyo\nexport X=1"));
+
+    let mut fp = DeviceFingerprintConfig::default();
+    fp.apply_region_preset(Some("JP"), Some("America/New_York init=/bin/sh"));
+    assert_eq!(fp.timezone, "Asia/Tokyo");
+
+    fp.apply_region_preset(None, Some("../../etc/shadow"));
+    assert_eq!(fp.timezone, "America/New_York");
+
+    fp.timezone = "America/New_York init=/bin/sh".into();
+    fp.locale = "en_US.UTF-8; id".into();
+    fp.hostname = "BAD HOST!".into();
+    fp.machine_id = "ABCDEF0123456789ABCDEF0123456789".into();
+    fp.ensure_populated("p1", false);
+    assert_eq!(fp.timezone, "America/New_York");
+    assert_eq!(fp.locale, "en_US.UTF-8");
+    assert!(validate_hostname(&fp.hostname));
+    assert_eq!(fp.machine_id, "abcdef0123456789abcdef0123456789");
+    assert!(validate_machine_id(&fp.machine_id));
+
+    // Random entropy on fresh migration produces distinct hardware IDs across two calls
+    let mut fp_a = DeviceFingerprintConfig::empty_for_deserialize();
+    let mut fp_b = DeviceFingerprintConfig::empty_for_deserialize();
+    fp_a.ensure_populated("default", false);
+    fp_b.ensure_populated("default", false);
+    assert_ne!(fp_a.machine_id, fp_b.machine_id);
+}

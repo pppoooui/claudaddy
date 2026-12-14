@@ -16,6 +16,7 @@ type Props = Pick<WorkspaceState,
   | "setRuntimeMap" | "runtime" | "setAgentStatus" | "setSessions"
   | "setActiveSessionId" | "setActiveSessionTitle" | "setChatItems" | "setChatTodos"
   | "setStreamingText" | "setStreamingThinking" | "setChatStreaming" | "setStreamingLabel"
+  | "streamingTextRef"
   | "setLoginInProgress" | "setLoginStatusText" | "setOauthUrl" | "setOauthModalMode"
   | "autoClaudeInstallTriedRef" | "showProfileMenu" | "setShowProfileMenu" | "profileMenuRef"
   | "agentStatusInFlightRef" | "setManifestUrl" | "toast" | "setToast"
@@ -24,11 +25,12 @@ type Props = Pick<WorkspaceState,
 
 export function useProfilePolling({ setInstallClaudeLog, setInstallingClaude, chatRequest, currentProfile, boot, setBoot, activeId, setActiveId, setRuntimeMap, runtime, setAgentStatus, setSessions,
   setActiveSessionId, setActiveSessionTitle, setChatItems, setChatTodos, setStreamingText,
-  setStreamingThinking, setChatStreaming, setStreamingLabel, setLoginInProgress, setLoginStatusText,
+  setStreamingThinking, setChatStreaming, setStreamingLabel, streamingTextRef, setLoginInProgress, setLoginStatusText,
   setOauthUrl, setOauthModalMode, autoClaudeInstallTriedRef, showProfileMenu, setShowProfileMenu,
   profileMenuRef, agentStatusInFlightRef, setManifestUrl, toast, setToast, notify, }: Props) {
   const sessionSequence = useRef(0);
   const runtimeSequence = useRef(new Map<string, number>());
+  const runtimeInFlight = useRef(new Set<string>());
   const bootstrapSequence = useRef(0);
   useEffect(() => {
     if (!toast) return;
@@ -77,11 +79,13 @@ export function useProfilePolling({ setInstallClaudeLog, setInstallingClaude, ch
     }
   }, [notify]);
 
-  const refreshRuntime = useCallback(async (pid: string) => {
+  const refreshRuntime = useCallback(async (pid: string, options?: { force?: boolean }) => {
     if (!pid) return;
+    if (!options?.force && runtimeInFlight.current.has(pid)) return;
+    runtimeInFlight.current.add(pid);
+    const sequence = (runtimeSequence.current.get(pid) ?? 0) + 1;
+    runtimeSequence.current.set(pid, sequence);
     try {
-      const sequence = (runtimeSequence.current.get(pid) ?? 0) + 1;
-      runtimeSequence.current.set(pid, sequence);
       const st = await invoke<ProfileRuntimeStatus>(
         "get_profile_runtime_status",
         { profileId: pid },
@@ -90,18 +94,26 @@ export function useProfilePolling({ setInstallClaudeLog, setInstallingClaude, ch
       setRuntimeMap((prev) => ({ ...prev, [pid]: st }));
     } catch {
       // Ignore transient refresh errors
+    } finally {
+      if (runtimeSequence.current.get(pid) === sequence) {
+        runtimeInFlight.current.delete(pid);
+      }
     }
   }, []);
 
   // Keep main window profile metadata synced when another window probes or updates a profile
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen<string>("profile-updated", () => {
+      if (disposed) return;
       void loadBootstrap();
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [loadBootstrap]);
@@ -165,6 +177,12 @@ export function useProfilePolling({ setInstallClaudeLog, setInstallingClaude, ch
   useEffect(() => {
     if (!activeId || !isVmRunning) {
       setAgentStatus(null);
+      chatRequest.current = null;
+      streamingTextRef.current = "";
+      setStreamingText("");
+      setStreamingThinking("");
+      setStreamingLabel("");
+      setChatStreaming(false);
       return;
     }
     refreshAgentStatus(activeId);
@@ -175,6 +193,7 @@ export function useProfilePolling({ setInstallClaudeLog, setInstallingClaude, ch
   // Reset per-VM graphical chat view when switching active VM
   useEffect(() => {
     chatRequest.current = null;
+    streamingTextRef.current = "";
     setAgentStatus(null);
     setInstallingClaude(false);
     setInstallClaudeLog(null);

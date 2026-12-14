@@ -1,6 +1,37 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::DEFAULT_CHROMIUM_USER_AGENT;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+static ENTROPY_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate 128 bits of OS random entropy (`/dev/urandom` on Unix, hashed fallback elsewhere).
+pub(crate) fn random_entropy_u128() -> u128 {
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut bytes = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+            && f.read_exact(&mut bytes).is_ok()
+        {
+            return u128::from_le_bytes(bytes);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let seq = ENTROPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    u128::from_le_bytes(out)
+}
 
 /// Per-profile persistent VM & Chromium device fingerprint configuration.
 ///
@@ -136,23 +167,28 @@ impl DeviceFingerprintConfig {
 
     /// Ensure missing/invalid hardware identity fields are populated (for legacy profile upgrades).
     pub fn ensure_populated(&mut self, profile_id: &str, legacy_utc_plus_eight: bool) {
-        if self.timezone.trim().is_empty() {
+        if self.timezone == "Etc/GMT-8" {
+            // Migrate non-standard Etc/GMT-8 to a realistic IANA UTC+8 timezone
+            self.timezone = "Asia/Singapore".to_string();
+        } else if !validate_timezone(&self.timezone) {
             self.timezone = if legacy_utc_plus_eight {
                 "Asia/Singapore".to_string()
             } else {
                 default_fp_timezone()
             };
-        } else if self.timezone == "Etc/GMT-8" {
-            // Migrate non-standard Etc/GMT-8 to a realistic IANA UTC+8 timezone
-            self.timezone = "Asia/Singapore".to_string();
         }
-        if self.locale.trim().is_empty() {
+        if !validate_locale(&self.locale) {
             self.locale = timezone_to_locale_and_accept(&self.timezone).0.to_string();
         }
-        if self.accept_language.trim().is_empty() {
+        if self.accept_language.trim().is_empty()
+            || self.accept_language.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             self.accept_language = timezone_to_locale_and_accept(&self.timezone).1.to_string();
         }
-        if self.user_agent.trim().is_empty() || self.user_agent.contains("HeadlessChrome") {
+        if self.user_agent.trim().is_empty()
+            || self.user_agent.contains("HeadlessChrome")
+            || self.user_agent.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
             self.user_agent = default_fp_user_agent();
         }
         if self.viewport_width < 800 || self.viewport_height < 600 {
@@ -163,22 +199,26 @@ impl DeviceFingerprintConfig {
             self.device_scale_factor = default_fp_dpr();
         }
 
-        if self.mac_address.trim().is_empty()
-            || !validate_mac_address(&self.mac_address)
-            || self.machine_id.len() != 32
-            || !self.machine_id.bytes().all(|b| b.is_ascii_hexdigit())
-            || self.hostname.trim().is_empty()
-        {
-            let fallback = Self::generate_for_profile(profile_id, 0);
-            if self.mac_address.trim().is_empty() || !validate_mac_address(&self.mac_address) {
+        // Normalize valid uppercase hex machine_id / MAC to lowercase before validating.
+        if self.machine_id.len() == 32 && self.machine_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.machine_id = self.machine_id.to_ascii_lowercase();
+        }
+        if validate_mac_address(&self.mac_address) {
+            self.mac_address = self.mac_address.trim().to_ascii_lowercase();
+        }
+
+        let need_mac = !validate_mac_address(&self.mac_address);
+        let need_mid = !validate_machine_id(&self.machine_id);
+        let need_host = !validate_hostname(&self.hostname);
+        if need_mac || need_mid || need_host {
+            let fallback = Self::generate_for_profile(profile_id, random_entropy_u128());
+            if need_mac {
                 self.mac_address = fallback.mac_address;
             }
-            if self.machine_id.len() != 32
-                || !self.machine_id.bytes().all(|b| b.is_ascii_hexdigit())
-            {
+            if need_mid {
                 self.machine_id = fallback.machine_id;
             }
-            if self.hostname.trim().is_empty() {
+            if need_host {
                 self.hostname = fallback.hostname;
             }
         }
@@ -192,7 +232,7 @@ impl DeviceFingerprintConfig {
             .unwrap_or_default();
         let tz = tz_hint
             .map(str::trim)
-            .filter(|t| !t.is_empty() && t.contains('/'))
+            .filter(|t| validate_timezone(t))
             .map(str::to_string)
             .unwrap_or_else(|| match cc.as_str() {
                 "JP" => "Asia/Tokyo".to_string(),
@@ -317,5 +357,63 @@ pub fn validate_mac_address(mac: &str) -> bool {
     (octets[0] & 0x01) == 0
         && octets != [0, 0, 0, 0, 0, 0]
         && octets != [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+}
+
+/// Strictly validate an IANA timezone (`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+){1,2}$`, max 64 chars, no `..`).
+pub fn validate_timezone(tz: &str) -> bool {
+    if tz.is_empty() || tz.len() > 64 || tz.contains("..") {
+        return false;
+    }
+    let parts: Vec<&str> = tz.split('/').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+    })
+}
+
+/// Strictly validate a POSIX locale (`^[a-z]{2,3}(_[A-Z]{2})?(\.UTF-8)?$`).
+pub fn validate_locale(locale: &str) -> bool {
+    let base = locale.strip_suffix(".UTF-8").unwrap_or(locale);
+    let mut parts = base.split('_');
+    let Some(lang) = parts.next() else {
+        return false;
+    };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_lowercase()) {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(region) => {
+            parts.next().is_none()
+                && region.len() == 2
+                && region.bytes().all(|b| b.is_ascii_uppercase())
+        }
+    }
+}
+
+/// Strictly validate an RFC 1123 lowercase hostname (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`).
+pub fn validate_hostname(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+}
+
+/// Strictly validate a 32-character lowercase hexadecimal `/etc/machine-id`.
+pub fn validate_machine_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 

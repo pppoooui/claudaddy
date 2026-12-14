@@ -7,26 +7,98 @@
  * Zero-dependency Node.js local control bridge inside the isolated Debian arm64 VM.
  */
 
+const crypto = require("crypto");
 const http = require("http");
 const fs = require("fs");
+const path = require("path");
 const { spawn } = require("child_process");
 const { StringDecoder } = require("string_decoder");
 
 const shared = require("./agent/shared-claude");
 const statusMod = require("./agent/status");
 const sessionsMod = require("./agent/sessions");
-const { stripAnsi, writeNdjson, createAuthInstallHandlers } = require("./agent/auth-install");
+const {
+  stripAnsi,
+  writeNdjson,
+  signalProcessGroup,
+  createAuthInstallHandlers,
+} = require("./agent/auth-install");
 
 const BIND_HOST = process.env.CLAUDADDY_AGENT_HOST || "10.200.0.2";
 const BIND_PORT = Number(process.env.CLAUDADDY_AGENT_PORT || "9223");
-const AUTH_TOKEN = (process.env.CLAUDADDY_AGENT_TOKEN || "").trim();
+const AGENT_TOKEN_FILE = "/run/claudaddy-config/agent.token";
+const MIN_AUTH_TOKEN_LEN = 32;
+const MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function loadAuthToken(tokenFile = AGENT_TOKEN_FILE) {
+  let token = "";
+  try {
+    token = fs.readFileSync(tokenFile, "utf8").trim();
+  } catch {
+    // Fallback to process.env for backward compatibility with older host configs
+  }
+  if (!token && typeof process.env.CLAUDADDY_AGENT_TOKEN === "string") {
+    token = process.env.CLAUDADDY_AGENT_TOKEN.trim();
+  }
+  // Immediately scrub from process.env so no child process (Chromium, Claude Bash, MCP, npm) inherits it.
+  delete process.env.CLAUDADDY_AGENT_TOKEN;
+  return token;
+}
+
+const AUTH_TOKEN = loadAuthToken();
+
+function isAuthTokenConfigured(expectedToken = AUTH_TOKEN) {
+  return typeof expectedToken === "string" && expectedToken.length >= MIN_AUTH_TOKEN_LEN;
+}
+
+function timingSafeBearerMatch(authHeader, expectedToken = AUTH_TOKEN) {
+  if (!isAuthTokenConfigured(expectedToken)) return false;
+  if (typeof authHeader !== "string") return false;
+  const expected = `Bearer ${expectedToken}`;
+  const actualBuf = Buffer.from(authHeader, "utf8");
+  const expectedBuf = Buffer.from(expected, "utf8");
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function checkHttpRequestSecurity(req, expectedToken = AUTH_TOKEN) {
+  // Reject any browser-originated request carrying an Origin header (blocks cross-origin CSRF).
+  if (req.headers && req.headers.origin !== undefined) {
+    return { ok: false, status: 403, error: "forbidden origin" };
+  }
+  // Fail-closed authentication: reject if token is missing/short or does not match in constant time.
+  const hdr = req.headers ? req.headers.authorization || "" : "";
+  if (!timingSafeBearerMatch(hdr, expectedToken)) {
+    return { ok: false, status: 401, error: "unauthorized" };
+  }
+  const method = String(req.method || "GET").toUpperCase();
+  if (method === "POST" || method === "PUT" || method === "PATCH") {
+    const ct = String((req.headers && req.headers["content-type"]) || "")
+      .trim()
+      .toLowerCase();
+    if (!ct.startsWith("application/json")) {
+      return { ok: false, status: 415, error: "content-type must be application/json" };
+    }
+  }
+  return { ok: true };
+}
 
 const runtimeState = {
   activeChatChild: null,
   activeChatCancelled: false,
+  activeChatAbortFn: null,
   activeLoginChild: null,
   installingClaude: false,
 };
+
+let cachedUsage = null;
+let cachedUsageAt = 0;
+
+function clearUsageCache() {
+  cachedUsage = null;
+  cachedUsageAt = 0;
+}
 
 const getAgentStatus = statusMod.createAgentStatusReader(() => ({
   installingClaude: runtimeState.installingClaude,
@@ -60,6 +132,7 @@ function readJsonBody(req) {
 }
 
 function sendJson(res, status, data) {
+  if (res.headersSent || res.writableEnded) return;
   const payload = JSON.stringify(data);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -82,41 +155,50 @@ const BROWSER_TRANSLATION_POLICY = {
   },
 };
 
+async function hasSystemdUnit(unitName) {
+  const res = await statusMod.execFileAsync("systemctl", ["cat", unitName], process.env, 3000);
+  return res.ok;
+}
+
+async function stopChromiumGracefully(useSystemd) {
+  if (useSystemd) {
+    await statusMod.execFileAsync(
+      "systemctl",
+      ["stop", "claudaddy-chromium.service"],
+      process.env,
+      10000,
+    );
+    return;
+  }
+  await statusMod.execFileAsync(
+    "pkill",
+    ["-TERM", "-f", "remote-debugging-port=9222"],
+    process.env,
+    3000,
+  );
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    const check = await statusMod.execFileAsync(
+      "pgrep",
+      ["-f", "remote-debugging-port=9222"],
+      process.env,
+      2000,
+    );
+    if (!check.ok) break;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
 /**
  * Force-install Google Translate + Immersive Translate while keeping the VM's
- * Accept-Language / fingerprint untouched, then restart Chromium so the policy
- * takes effect. Both extensions are installed as fallbacks for each other.
+ * Accept-Language / fingerprint untouched, stopping Chromium cleanly before
+ * updating Preferences atomically, then starting Chromium via systemd (or launcher).
  */
-function installBrowserTranslationExtensions(forceRestart = true) {
+async function installBrowserTranslationExtensions(forceRestart = true) {
   const policyDir = "/etc/chromium/policies/managed";
   fs.mkdirSync(policyDir, { recursive: true });
-  fs.writeFileSync(
-    `${policyDir}/claudaddy-translate.json`,
-    `${JSON.stringify(BROWSER_TRANSLATION_POLICY, null, 2)}\n`,
-  );
+  writeJsonAtomic(`${policyDir}/claudaddy-translate.json`, BROWSER_TRANSLATION_POLICY, 0o644);
 
-  const profileDir = "/var/lib/claudaddy/chromium-profile/Default";
-  fs.mkdirSync(profileDir, { recursive: true });
-  const prefsPath = `${profileDir}/Preferences`;
-  let prefs = {};
-  try {
-    prefs = JSON.parse(fs.readFileSync(prefsPath, "utf8"));
-  } catch {
-    prefs = {};
-  }
-  prefs.translate_recent_target = "zh-CN";
-  const allow = prefs.translate_allowlists && typeof prefs.translate_allowlists === "object"
-    ? prefs.translate_allowlists
-    : {};
-  for (const language of "en ja ko fr de es it pt ru ar hi id th vi tr nl pl sv uk".split(" ")) {
-    allow[language] = "zh-CN";
-  }
-  prefs.translate_allowlists = allow;
-  fs.writeFileSync(prefsPath, `${JSON.stringify(prefs, null, 2)}\n`);
-
-  // The agent runs once per boot. Do not restart Chromium on every boot after the
-  // extensions are already present; a restart during browser use invalidates the
-  // active CDP target and surfaces a spurious 403.
   const extensionsRoot = "/var/lib/claudaddy/chromium-profile/Default/Extensions";
   const alreadyInstalled =
     fs.existsSync(`${extensionsRoot}/aapbdbdomjkkjkaonfhkkikfgjllcleb`) &&
@@ -130,46 +212,57 @@ function installBrowserTranslationExtensions(forceRestart = true) {
     };
   }
 
-  const env = statusMod.loadRuntimeEnv();
-  const chromeLang = env.CLAUDADDY_CHROME_LANG || "en-US";
-  const chromeAccept = env.CLAUDADDY_ACCEPT_LANG || chromeLang;
-  const chromeUa = env.CLAUDADDY_USER_AGENT ||
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
-  const viewportWidth = env.CLAUDADDY_VIEWPORT_W || "1440";
-  const viewportHeight = env.CLAUDADDY_VIEWPORT_H || "900";
-  const dpr = env.CLAUDADDY_DPR || "1";
-  const args = [
-    "--headless=new",
-    "--no-sandbox",
-    "--disable-gpu",
-    "--disable-dev-shm-usage",
-    "--disable-software-rasterizer",
-    "--disable-blink-features=AutomationControlled",
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-    `--lang=${chromeLang}`,
-    `--accept-lang=${chromeAccept}`,
-    `--user-agent=${chromeUa}`,
-    `--window-size=${viewportWidth},${viewportHeight}`,
-    `--force-device-scale-factor=${dpr}`,
-    "--remote-debugging-address=127.0.0.1",
-    "--remote-debugging-port=9222",
-    "--remote-allow-origins=*",
-    "--user-data-dir=/var/lib/claudaddy/chromium-profile",
-    "about:blank",
-  ];
-  const killer = spawn("bash", ["-c", "pkill -f 'remote-debugging-port=9222' || true"], {
-    stdio: "ignore",
-  });
-  killer.on("exit", () => {
-    setTimeout(() => {
-      const child = spawn("chromium", args, {
-        env,
-        detached: true,
-        stdio: "ignore",
-      });
-      child.unref();
-    }, 800);
-  });
+  const useSystemd = await hasSystemdUnit("claudaddy-chromium.service");
+  await stopChromiumGracefully(useSystemd);
+
+  const profileDir = "/var/lib/claudaddy/chromium-profile/Default";
+  fs.mkdirSync(profileDir, { recursive: true });
+  const prefsPath = `${profileDir}/Preferences`;
+  let prefs = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(prefsPath, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      prefs = parsed;
+    }
+  } catch {
+    prefs = {};
+  }
+  prefs.translate_recent_target = "zh-CN";
+  const allow =
+    prefs.translate_allowlists &&
+    typeof prefs.translate_allowlists === "object" &&
+    !Array.isArray(prefs.translate_allowlists)
+      ? prefs.translate_allowlists
+      : {};
+  for (const language of "en ja ko fr de es it pt ru ar hi id th vi tr nl pl sv uk".split(" ")) {
+    allow[language] = "zh-CN";
+  }
+  prefs.translate_allowlists = allow;
+  writeJsonAtomic(prefsPath, prefs, 0o600);
+
+  // Preserve ownership for dedicated unprivileged browser user if present.
+  await statusMod.execFileAsync(
+    "chown",
+    ["-R", "claudaddy-browser:claudaddy-browser", "/var/lib/claudaddy/chromium-profile"],
+    process.env,
+    5000,
+  );
+
+  if (useSystemd) {
+    await statusMod.execFileAsync(
+      "systemctl",
+      ["start", "claudaddy-chromium.service"],
+      process.env,
+      10000,
+    );
+  } else if (fs.existsSync("/usr/local/sbin/claudaddy-chromium-launch.sh")) {
+    const child = spawn("/usr/local/sbin/claudaddy-chromium-launch.sh", [], {
+      detached: true,
+      stdio: "ignore",
+    });
+    child.on("error", () => {});
+    child.unref();
+  }
 
   return {
     ok: true,
@@ -179,35 +272,142 @@ function installBrowserTranslationExtensions(forceRestart = true) {
   };
 }
 
-const { handleInstallClaude, handleAuthLogin, handleAuthLogout } = createAuthInstallHandlers({
-  readJsonBody,
-  sendJson,
-  getAgentStatus,
-  state: runtimeState,
-});
+const { handleInstallClaude, handleAuthLogin, handleAuthLogout, cancelActiveLogin } =
+  createAuthInstallHandlers({
+    readJsonBody,
+    sendJson,
+    getAgentStatus,
+    state: runtimeState,
+    clearUsageCache,
+  });
 
-function resolveChatCwd(requestedCwd) {
+function hasDotDotSegment(rawPath) {
+  if (typeof rawPath !== "string") return true;
+  if (rawPath.includes("\0") || rawPath.includes("\\")) return true;
+  return rawPath.split("/").some((seg) => seg === "..");
+}
+
+function isContainedInRealRoot(realCwd, realRoot) {
+  const rel = path.posix.relative(realRoot, realCwd);
+  return rel === "" || (!rel.startsWith("..") && !path.posix.isAbsolute(rel));
+}
+
+function resolveSafeCwd(requestedCwd, options = {}) {
+  const { allowedRoots = null, exactRoots = null, enforceMountedRoots = false } = options || {};
+
   if (requestedCwd != null) {
     if (typeof requestedCwd !== "string" || !requestedCwd.startsWith("/")) {
       return { ok: false, error: "工作目录必须是虚拟机内的绝对路径" };
     }
-    const candidate = requestedCwd;
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-        return { ok: true, cwd: candidate };
-      }
-    } catch {
-      // Fall through to explicit error below
+    if (hasDotDotSegment(requestedCwd)) {
+      return { ok: false, error: "工作目录不允许包含 '..' 路径穿越段" };
     }
-    return {
-      ok: false,
-      error: `指定的工作目录在虚拟机中尚未挂载或不存在（${candidate}）。若刚刚在侧栏新增/移除了共享目录，请先重启虚拟机使挂载生效后再重试。`,
-    };
+    let realCwd;
+    try {
+      const st = fs.statSync(requestedCwd);
+      if (!st.isDirectory()) {
+        return {
+          ok: false,
+          error: `指定的工作目录不是有效目录（${requestedCwd}）`,
+        };
+      }
+      realCwd = fs.realpathSync(requestedCwd);
+    } catch {
+      return {
+        ok: false,
+        error: `指定的工作目录在虚拟机中尚未挂载或不存在（${requestedCwd}）。若刚刚在侧栏新增/移除了共享目录，请先重启虚拟机使挂载生效后再重试。`,
+      };
+    }
+
+    const prefixRoots = Array.isArray(allowedRoots)
+      ? allowedRoots
+      : enforceMountedRoots
+        ? statusMod.listWorkspaceProjects().map((m) => m.guest_path)
+        : null;
+    const exactAllowed = Array.isArray(exactRoots)
+      ? exactRoots
+      : enforceMountedRoots
+        ? ["/workspace", "/root"]
+        : [];
+
+    if (prefixRoots !== null) {
+      let contained = false;
+      for (const rootPath of exactAllowed) {
+        try {
+          if (realCwd === fs.realpathSync(rootPath)) {
+            contained = true;
+            break;
+          }
+        } catch {
+          // Skip missing root
+        }
+      }
+      if (!contained) {
+        for (const rootPath of prefixRoots) {
+          try {
+            const realRoot = fs.realpathSync(rootPath);
+            if (isContainedInRealRoot(realCwd, realRoot)) {
+              contained = true;
+              break;
+            }
+          } catch {
+            // Skip missing root
+          }
+        }
+      }
+      if (!contained) {
+        return {
+          ok: false,
+          error: `工作目录超出当前已挂载的授权项目范围（${requestedCwd}）`,
+        };
+      }
+    }
+
+    return { ok: true, cwd: realCwd };
   }
+
   const projects = statusMod.listWorkspaceProjects();
   if (projects.length > 0) return { ok: true, cwd: projects[0].guest_path };
   if (fs.existsSync("/workspace")) return { ok: true, cwd: "/workspace" };
   return { ok: true, cwd: "/root" };
+}
+
+const resolveChatCwd = resolveSafeCwd;
+
+function createChatAbortController(child) {
+  let escalated = false;
+  let termTimer = null;
+  let killTimer = null;
+  const clearTimers = () => {
+    if (termTimer) {
+      clearTimeout(termTimer);
+      termTimer = null;
+    }
+    if (killTimer) {
+      clearTimeout(killTimer);
+      killTimer = null;
+    }
+  };
+  const abort = () => {
+    if (escalated) return;
+    escalated = true;
+    signalProcessGroup(child, "SIGINT");
+    termTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        signalProcessGroup(child, "SIGTERM");
+      }
+      killTimer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          signalProcessGroup(child, "SIGKILL");
+        }
+      }, 3000);
+      if (typeof killTimer.unref === "function") killTimer.unref();
+    }, 1500);
+    if (typeof termTimer.unref === "function") termTimer.unref();
+  };
+  child.once("exit", clearTimers);
+  child.once("close", clearTimers);
+  return { abort, clearTimers };
 }
 
 async function handleChatStream(req, res) {
@@ -219,15 +419,17 @@ async function handleChatStream(req, res) {
   }
 
   let cwd = body.cwd;
-  if (typeof body.session_id === "string" && body.session_id.trim()) {
-    const transcript = sessionsMod.loadSessionTranscript(body.session_id.trim());
+  const resumingSession = typeof body.session_id === "string" && body.session_id.trim();
+  if (resumingSession) {
+    const transcript = sessionsMod.loadSessionTranscript(resumingSession);
     if (!transcript) return sendJson(res, 404, { error: "找不到要恢复的历史会话" });
     cwd = transcript.cwd;
-    if (cwd !== "/workspace" && cwd !== "/root" && !statusMod.listWorkspaceProjects().some(
-      mount => cwd === mount.guest_path || cwd.startsWith(mount.guest_path + "/")
-    )) return sendJson(res, 409, { error: "历史会话的项目当前未挂载" });
+    const sessionCwdRes = resolveSafeCwd(cwd, { enforceMountedRoots: true });
+    if (!sessionCwdRes.ok) {
+      return sendJson(res, 409, { error: "历史会话的项目当前未挂载或路径不合法" });
+    }
   }
-  const cwdRes = resolveChatCwd(cwd);
+  const cwdRes = resolveSafeCwd(cwd, { enforceMountedRoots: true });
   if (!cwdRes.ok) {
     return sendJson(res, 400, { error: cwdRes.error });
   }
@@ -240,11 +442,15 @@ async function handleChatStream(req, res) {
     "--verbose",
     "--include-partial-messages",
   ];
-  if (typeof body.session_id === "string" && body.session_id.trim()) {
-    args.push("--resume", body.session_id.trim());
+  if (resumingSession) {
+    args.push("--resume", resumingSession);
   }
   if (typeof body.model === "string" && body.model.trim() && body.model !== "auto") {
-    args.push("--model", body.model.trim());
+    const model = body.model.trim();
+    if (model.startsWith("-") || /[\r\n\0]/.test(model)) {
+      return sendJson(res, 400, { error: "invalid model" });
+    }
+    args.push("--model", model);
   }
   if (typeof body.effort === "string" && ["low", "medium", "high", "xhigh", "max"].includes(body.effort)) {
     args.push("--effort", body.effort);
@@ -284,15 +490,53 @@ async function handleChatStream(req, res) {
     "Cache-Control": "no-cache",
   });
 
-  const child = spawn("claude", args, { cwd: cwdRes.cwd, env });
+  // Spawn in its own process group (detached: true) so abort/disconnect kills all descendant tools/MCPs.
+  const child = spawn("claude", args, { cwd: cwdRes.cwd, env, detached: true });
+  const abortCtrl = createChatAbortController(child);
   runtimeState.activeChatChild = child;
   runtimeState.activeChatCancelled = false;
-  child.stdin.end(prompt);
+  runtimeState.activeChatAbortFn = abortCtrl.abort;
+
+  if (child.stdin) {
+    child.stdin.on("error", () => {});
+    try {
+      child.stdin.end(prompt);
+    } catch {
+      // Ignore immediate stdin write error
+    }
+  }
 
   const stdoutDec = new StringDecoder("utf8");
   const stderrDec = new StringDecoder("utf8");
   let stdoutBuf = "";
   let stderrTail = "";
+  let finalized = false;
+  let drainTimer = null;
+  let pausedForBackpressure = false;
+
+  const onResDrain = () => {
+    if (pausedForBackpressure) {
+      pausedForBackpressure = false;
+      if (child.stdout && !child.stdout.destroyed) child.stdout.resume();
+      if (child.stderr && !child.stderr.destroyed) child.stderr.resume();
+    }
+  };
+  res.on("drain", onResDrain);
+
+  const writeWithBackpressure = (str) => {
+    if (res.writableEnded || res.destroyed) return;
+    let ok = true;
+    try {
+      ok = res.write(str);
+    } catch {
+      return;
+    }
+    if (!ok && !pausedForBackpressure) {
+      pausedForBackpressure = true;
+      if (child.stdout && !child.stdout.destroyed) child.stdout.pause();
+      if (child.stderr && !child.stderr.destroyed) child.stderr.pause();
+    }
+  };
 
   child.stdout.on("data", (chunk) => {
     stdoutBuf += stdoutDec.write(chunk);
@@ -300,8 +544,8 @@ async function handleChatStream(req, res) {
     while (nl >= 0) {
       const line = stdoutBuf.slice(0, nl).trim();
       stdoutBuf = stdoutBuf.slice(nl + 1);
-      if (line && !res.writableEnded) {
-        res.write(`${line}\n`);
+      if (line) {
+        writeWithBackpressure(`${line}\n`);
       }
       nl = stdoutBuf.indexOf("\n");
     }
@@ -311,55 +555,98 @@ async function handleChatStream(req, res) {
     const txt = stripAnsi(stderrDec.write(chunk));
     if (txt) {
       stderrTail = (stderrTail + txt).slice(-2000);
-      writeNdjson(res, { type: "stderr", text: txt });
+      writeWithBackpressure(`${JSON.stringify({ type: "stderr", text: txt })}\n`);
     }
   });
 
-  res.on("close", () => {
-    if (!res.writableEnded && runtimeState.activeChatChild === child) {
-      runtimeState.activeChatCancelled = true;
+  const finalize = (code, signal, spawnErr = null) => {
+    if (finalized) return;
+    finalized = true;
+    if (drainTimer) {
+      clearTimeout(drainTimer);
+      drainTimer = null;
+    }
+    abortCtrl.clearTimers();
+    res.removeListener("drain", onResDrain);
+
+    stdoutBuf += stdoutDec.end();
+    if (stdoutBuf.trim() && !res.writableEnded && !res.destroyed) {
       try {
-        child.kill("SIGINT");
+        res.write(`${stdoutBuf.trim()}\n`);
       } catch {
         // Ignore
       }
-    }
-  });
-
-  child.on("close", (code, signal) => {
-    stdoutBuf += stdoutDec.end();
-    if (stdoutBuf.trim() && !res.writableEnded) {
-      res.write(`${stdoutBuf.trim()}\n`);
     }
     const tailErr = stripAnsi(stderrDec.end()).trim();
     if (tailErr) {
       stderrTail = (stderrTail + tailErr).slice(-2000);
       writeNdjson(res, { type: "stderr", text: tailErr });
     }
+
     const cancelled =
       runtimeState.activeChatChild === child ? runtimeState.activeChatCancelled : false;
     if (runtimeState.activeChatChild === child) {
       runtimeState.activeChatChild = null;
       runtimeState.activeChatCancelled = false;
+      runtimeState.activeChatAbortFn = null;
     }
-    writeNdjson(res, {
-      type: "stream_end",
-      exit_code: typeof code === "number" ? code : signal ? 1 : 0,
-      signal: signal || null,
-      cancelled,
-      stderr: stderrTail.trim(),
-    });
-    res.end();
+
+    if (spawnErr) {
+      writeNdjson(res, { type: "error", message: spawnErr.message });
+      writeNdjson(res, {
+        type: "stream_end",
+        exit_code: 1,
+        signal: null,
+        cancelled: false,
+        stderr: spawnErr.message,
+      });
+    } else {
+      writeNdjson(res, {
+        type: "stream_end",
+        exit_code: typeof code === "number" ? code : signal ? 1 : 0,
+        signal: signal || null,
+        cancelled,
+        stderr: stderrTail.trim(),
+      });
+    }
+    if (!res.writableEnded) res.end();
+  };
+
+  res.on("close", () => {
+    if (!res.writableEnded && runtimeState.activeChatChild === child) {
+      runtimeState.activeChatCancelled = true;
+      abortCtrl.abort();
+    }
+  });
+
+  // If Claude exits but a background sub-process inherited stdout/stderr, `close` would never fire.
+  // Start a short 1500ms drain timer on `exit` to destroy lingering stdio streams and release activeChatChild.
+  child.on("exit", (code, signal) => {
+    if (finalized) return;
+    drainTimer = setTimeout(() => {
+      if (finalized) return;
+      try {
+        if (child.stdout && !child.stdout.destroyed) child.stdout.destroy();
+      } catch {
+        // Ignore
+      }
+      try {
+        if (child.stderr && !child.stderr.destroyed) child.stderr.destroy();
+      } catch {
+        // Ignore
+      }
+      signalProcessGroup(child, "SIGKILL");
+      finalize(code, signal);
+    }, 1500);
+    if (typeof drainTimer.unref === "function") drainTimer.unref();
+  });
+
+  child.on("close", (code, signal) => {
+    finalize(code, signal);
   });
 
   child.on("error", (err) => {
-    if (runtimeState.activeChatChild === child) {
-      runtimeState.activeChatChild = null;
-      runtimeState.activeChatCancelled = false;
-    }
-    writeNdjson(res, { type: "error", message: err.message });
-    writeNdjson(res, { type: "stream_end", exit_code: 1, cancelled: false, stderr: err.message });
-    res.end();
+    finalize(1, null, err);
   });
 }
 
@@ -368,22 +655,38 @@ async function setupSSH(key) {
   if (!/^ssh-ed25519 [A-Za-z0-9+/]{68}$/.test(key)) throw Error("invalid public key");
   const run = require("util").promisify(require("child_process").execFile);
   if (!fs.existsSync("/usr/sbin/sshd")) {
-    await run("systemctl", ["mask","ssh.service","ssh.socket"]);
-    await run("apt-get", ["-o","Acquire::Languages=none","-o","Acquire::Retries=1","update"], {timeout:90000});
-    await run("apt-get", ["install","-y","--no-install-recommends","openssh-server"],
-      {timeout:90000,env:{...process.env,DEBIAN_FRONTEND:"noninteractive"}});
+    await run("systemctl", ["mask", "ssh.service", "ssh.socket"]);
+    await run("apt-get", ["-o", "Acquire::Languages=none", "-o", "Acquire::Retries=1", "update"], {
+      timeout: 90000,
+    });
+    await run(
+      "apt-get",
+      ["install", "-y", "--no-install-recommends", "openssh-server"],
+      { timeout: 90000, env: { ...statusMod.loadRuntimeEnv(), DEBIAN_FRONTEND: "noninteractive" } },
+    );
   }
   const host = "/root/.claudaddy-host";
-  if (!fs.existsSync(host)) await run("ssh-keygen", ["-t","ed25519","-N","","-f",host]);
-  fs.mkdirSync("/run/sshd",{recursive:true});
-  fs.writeFileSync("/run/cd-key",key+"\n",{mode:0o600});
-  fs.writeFileSync("/run/cd-ssh",[
-    "HostKey "+host,"AllowUsers root","UsePAM yes","AuthenticationMethods publickey",
-    "AuthorizedKeysFile /run/cd-key","AllowTcpForwarding local","AllowAgentForwarding no","AllowStreamLocalForwarding local","Subsystem sftp internal-sftp",""
-  ].join("\n"));
+  if (!fs.existsSync(host)) await run("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", host]);
+  fs.mkdirSync("/run/sshd", { recursive: true });
+  fs.writeFileSync("/run/cd-key", key + "\n", { mode: 0o600 });
+  fs.writeFileSync(
+    "/run/cd-ssh",
+    [
+      "HostKey " + host,
+      "AllowUsers root",
+      "UsePAM yes",
+      "AuthenticationMethods publickey",
+      "AuthorizedKeysFile /run/cd-key",
+      "AllowTcpForwarding local",
+      "AllowAgentForwarding no",
+      "AllowStreamLocalForwarding local",
+      "Subsystem sftp internal-sftp",
+      "",
+    ].join("\n"),
+  );
   await run("sync", []);
-  const publicHost = await run("ssh-keygen", ["-y","-f",host]);
-  return {host:publicHost.stdout,projects:statusMod.listWorkspaceProjects()};
+  const publicHost = await run("ssh-keygen", ["-y", "-f", host]);
+  return { host: publicHost.stdout, projects: statusMod.listWorkspaceProjects() };
 }
 
 const CLAUDE_JSON_PATH = "/root/.claude.json";
@@ -393,6 +696,20 @@ const CLAUDE_SKILLS_DIR = "/root/.claude/skills";
 const CLAUDE_COMMANDS_DIR = "/root/.claude/commands";
 const MANAGED_MCP_NAMES = new Set(["chrome-devtools", "playwright", "claudaddy-apple-bridge"]);
 
+function isUnsafeObjectKey(key) {
+  return UNSAFE_OBJECT_KEYS.has(key);
+}
+
+function cloneSafeMap(obj) {
+  const out = {};
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
+  for (const [k, v] of Object.entries(obj)) {
+    if (isUnsafeObjectKey(k)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
 function readJsonFileSafe(filePath, fallback) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -401,11 +718,32 @@ function readJsonFileSafe(filePath, fallback) {
   }
 }
 
-function writeJsonAtomic(filePath, data) {
-  const pathMod = require("path");
-  fs.mkdirSync(pathMod.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  const fd = fs.openSync(tmp, "w", 0o600);
+function readJsonFileStrict(filePath) {
+  let raw;
+  try {
+    raw = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return {};
+    throw new Error(`无法读取配置文件 ${filePath}: ${err && err.message ? err.message : err}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `配置文件 ${filePath} JSON 解析失败，已中止写入以防止覆盖原有配置: ${err && err.message ? err.message : err}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`配置文件 ${filePath} 不是有效的 JSON 对象，已中止写入`);
+  }
+  return parsed;
+}
+
+function writeJsonAtomic(filePath, data, mode = 0o600) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+  const fd = fs.openSync(tmp, "w", mode);
   try {
     fs.writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`);
     fs.fsyncSync(fd);
@@ -416,21 +754,12 @@ function writeJsonAtomic(filePath, data) {
 }
 
 function listPluginsState() {
-  const pathMod = require("path");
   const claudeCfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
   const settings = readJsonFileSafe(CLAUDE_SETTINGS_PATH, {});
   const installedRaw = readJsonFileSafe(CLAUDE_INSTALLED_PLUGINS_PATH, {});
 
-  const enabledMcp =
-    claudeCfg && typeof claudeCfg.mcpServers === "object" && !Array.isArray(claudeCfg.mcpServers)
-      ? claudeCfg.mcpServers
-      : {};
-  const disabledMcp =
-    claudeCfg &&
-    typeof claudeCfg.claudaddyDisabledMcpServers === "object" &&
-    !Array.isArray(claudeCfg.claudaddyDisabledMcpServers)
-      ? claudeCfg.claudaddyDisabledMcpServers
-      : {};
+  const enabledMcp = cloneSafeMap(claudeCfg && claudeCfg.mcpServers);
+  const disabledMcp = cloneSafeMap(claudeCfg && claudeCfg.claudaddyDisabledMcpServers);
 
   const mcpServers = [];
   const seenMcp = new Set();
@@ -460,10 +789,7 @@ function listPluginsState() {
   }
   mcpServers.sort((a, b) => Number(b.managed) - Number(a.managed) || a.name.localeCompare(b.name));
 
-  const enabledMap =
-    settings && typeof settings.enabledPlugins === "object" && !Array.isArray(settings.enabledPlugins)
-      ? settings.enabledPlugins
-      : {};
+  const enabledMap = cloneSafeMap(settings && settings.enabledPlugins);
   const pluginEntries =
     installedRaw && typeof installedRaw.plugins === "object" && !Array.isArray(installedRaw.plugins)
       ? installedRaw.plugins
@@ -473,7 +799,7 @@ function listPluginsState() {
   const plugins = [];
   const seenPlugins = new Set();
   for (const [id, meta] of Object.entries(pluginEntries)) {
-    if (!id || id === "version") continue;
+    if (!id || id === "version" || isUnsafeObjectKey(id)) continue;
     seenPlugins.add(id);
     const entry = Array.isArray(meta) ? meta[0] || {} : meta || {};
     plugins.push({
@@ -504,7 +830,7 @@ function listPluginsState() {
           skills.push({
             name: ent.name.replace(/\.md$/, ""),
             kind: "skill",
-            path: pathMod.join(CLAUDE_SKILLS_DIR, ent.name),
+            path: path.join(CLAUDE_SKILLS_DIR, ent.name),
           });
         }
       }
@@ -519,7 +845,7 @@ function listPluginsState() {
         skills.push({
           name: `/${ent.name.replace(/\.md$/, "")}`,
           kind: "command",
-          path: pathMod.join(CLAUDE_COMMANDS_DIR, ent.name),
+          path: path.join(CLAUDE_COMMANDS_DIR, ent.name),
         });
       }
     }
@@ -530,31 +856,30 @@ function listPluginsState() {
   return { mcp_servers: mcpServers, plugins, skills };
 }
 
-function toggleMcpServer(name, enabled) {
-  const trimmed = String(name || "").trim();
-  if (!trimmed) throw new Error("缺少 MCP 服务名称");
-  const cfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
-  const active =
-    cfg.mcpServers && typeof cfg.mcpServers === "object" && !Array.isArray(cfg.mcpServers)
-      ? { ...cfg.mcpServers }
-      : {};
-  const disabled =
-    cfg.claudaddyDisabledMcpServers &&
-    typeof cfg.claudaddyDisabledMcpServers === "object" &&
-    !Array.isArray(cfg.claudaddyDisabledMcpServers)
-      ? { ...cfg.claudaddyDisabledMcpServers }
-      : {};
+function validateMcpName(rawName) {
+  const name = String(rawName || "").trim();
+  if (!name || isUnsafeObjectKey(name) || !/^[a-zA-Z0-9._-]{1,64}$/.test(name)) {
+    throw new Error("MCP 名称不合法（仅支持字母、数字、点、横线和下划线，1-64 字符）");
+  }
+  return name;
+}
+
+function toggleMcpServer(name, enabled, cfgPath = CLAUDE_JSON_PATH) {
+  const trimmed = validateMcpName(name);
+  const cfg = readJsonFileStrict(cfgPath);
+  const active = cloneSafeMap(cfg.mcpServers);
+  const disabled = cloneSafeMap(cfg.claudaddyDisabledMcpServers);
 
   if (enabled) {
-    if (disabled[trimmed]) {
+    if (Object.prototype.hasOwnProperty.call(disabled, trimmed)) {
       active[trimmed] = disabled[trimmed];
       delete disabled[trimmed];
     }
-  } else if (active[trimmed]) {
+  } else if (Object.prototype.hasOwnProperty.call(active, trimmed)) {
     disabled[trimmed] = active[trimmed];
     delete active[trimmed];
   }
-  writeJsonAtomic(CLAUDE_JSON_PATH, {
+  writeJsonAtomic(cfgPath, {
     ...cfg,
     mcpServers: active,
     claudaddyDisabledMcpServers: disabled,
@@ -562,43 +887,32 @@ function toggleMcpServer(name, enabled) {
   return listPluginsState();
 }
 
-function addMcpServer(body) {
-  const name = String(body.name || "").trim();
-  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(name)) {
-    throw new Error("MCP 名称仅支持字母、数字、点、横线和下划线（1-64 字符）");
-  }
-  const transport = String(body.transport || "stdio").trim();
+function addMcpServer(body, cfgPath = CLAUDE_JSON_PATH) {
+  const name = validateMcpName(body && body.name);
+  const transport = String((body && body.transport) || "stdio").trim();
   let entry;
   if (transport === "http" || transport === "sse") {
-    const url = String(body.url || "").trim();
+    const url = String((body && body.url) || "").trim();
     if (!/^https?:\/\//i.test(url)) throw new Error("远程 MCP 地址必须以 http:// 或 https:// 开头");
     entry = { type: transport, url };
   } else {
-    const command = String(body.command || "").trim();
+    const command = String((body && body.command) || "").trim();
     if (!command) throw new Error("请输入启动命令（例如 npx / uvx / python3）");
-    const args = Array.isArray(body.args)
+    const args = Array.isArray(body && body.args)
       ? body.args.map((a) => String(a).trim()).filter(Boolean)
-      : String(body.args || "")
+      : String((body && body.args) || "")
           .split(/\s+/)
           .map((a) => a.trim())
           .filter(Boolean);
     entry = { command, args };
   }
 
-  const cfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
-  const active =
-    cfg.mcpServers && typeof cfg.mcpServers === "object" && !Array.isArray(cfg.mcpServers)
-      ? { ...cfg.mcpServers }
-      : {};
-  const disabled =
-    cfg.claudaddyDisabledMcpServers &&
-    typeof cfg.claudaddyDisabledMcpServers === "object" &&
-    !Array.isArray(cfg.claudaddyDisabledMcpServers)
-      ? { ...cfg.claudaddyDisabledMcpServers }
-      : {};
+  const cfg = readJsonFileStrict(cfgPath);
+  const active = cloneSafeMap(cfg.mcpServers);
+  const disabled = cloneSafeMap(cfg.claudaddyDisabledMcpServers);
   active[name] = entry;
   delete disabled[name];
-  writeJsonAtomic(CLAUDE_JSON_PATH, {
+  writeJsonAtomic(cfgPath, {
     ...cfg,
     mcpServers: active,
     claudaddyDisabledMcpServers: disabled,
@@ -606,23 +920,14 @@ function addMcpServer(body) {
   return listPluginsState();
 }
 
-function removeMcpServer(name) {
-  const trimmed = String(name || "").trim();
-  if (!trimmed) throw new Error("缺少 MCP 服务名称");
-  const cfg = readJsonFileSafe(CLAUDE_JSON_PATH, {});
-  const active =
-    cfg.mcpServers && typeof cfg.mcpServers === "object" && !Array.isArray(cfg.mcpServers)
-      ? { ...cfg.mcpServers }
-      : {};
-  const disabled =
-    cfg.claudaddyDisabledMcpServers &&
-    typeof cfg.claudaddyDisabledMcpServers === "object" &&
-    !Array.isArray(cfg.claudaddyDisabledMcpServers)
-      ? { ...cfg.claudaddyDisabledMcpServers }
-      : {};
+function removeMcpServer(name, cfgPath = CLAUDE_JSON_PATH) {
+  const trimmed = validateMcpName(name);
+  const cfg = readJsonFileStrict(cfgPath);
+  const active = cloneSafeMap(cfg.mcpServers);
+  const disabled = cloneSafeMap(cfg.claudaddyDisabledMcpServers);
   delete active[trimmed];
   delete disabled[trimmed];
-  writeJsonAtomic(CLAUDE_JSON_PATH, {
+  writeJsonAtomic(cfgPath, {
     ...cfg,
     mcpServers: active,
     claudaddyDisabledMcpServers: disabled,
@@ -631,16 +936,16 @@ function removeMcpServer(name) {
 }
 
 async function runPluginCli(body) {
-  const action = String(body.action || "").trim();
-  const target = String(body.target || "").trim();
+  const action = String((body && body.action) || "").trim();
+  const target = String((body && body.target) || "").trim();
   if (!["install", "uninstall", "enable", "disable"].includes(action)) {
     throw new Error("不支持的插件操作");
   }
-  if (!target || target.length > 180 || /[\r\n]/.test(target)) {
+  if (!target || target.length > 180 || target.startsWith("-") || /[\r\n\0]/.test(target)) {
     throw new Error("无效的插件名称或来源");
   }
   const env = statusMod.loadRuntimeEnv();
-  const res = await statusMod.execFileAsync("claude", ["plugin", action, target], env, 60000);
+  const res = await statusMod.execFileAsync("claude", ["plugin", action, "--", target], env, 60000);
   if (!res.ok) {
     throw new Error(stripAnsi((res.stderr || res.stdout || "").trim()) || `claude plugin ${action} 失败`);
   }
@@ -692,34 +997,74 @@ function readClaudeOauthToken() {
   return "";
 }
 
-function fetchJsonHttp(urlStr, headers, timeoutMs = 8000) {
+function fetchJsonHttp(urlStr, headers, timeoutMs = 8000, maxBytes = MAX_HTTP_RESPONSE_BYTES) {
   return new Promise((resolve, reject) => {
-    const u = new URL(urlStr);
+    let settled = false;
+    let deadlineTimer = null;
+    const done = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch (err) {
+      return done(err);
+    }
     const mod = u.protocol === "https:" ? require("https") : http;
     const req = mod.request(
       u,
       { method: "GET", headers, timeout: timeoutMs },
       (resp) => {
         const chunks = [];
-        resp.on("data", (c) => chunks.push(c));
+        let totalBytes = 0;
+        resp.on("data", (c) => {
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            const err = new Error(`HTTP response exceeded ${maxBytes} bytes`);
+            resp.destroy(err);
+            req.destroy(err);
+            done(err);
+            return;
+          }
+          chunks.push(c);
+        });
+        resp.on("error", (err) => done(err));
         resp.on("end", () => {
+          if (settled) return;
           const text = Buffer.concat(chunks).toString("utf8");
           if (resp.statusCode >= 200 && resp.statusCode < 300) {
             try {
-              resolve(JSON.parse(text));
+              done(null, JSON.parse(text));
             } catch (e) {
-              reject(e);
+              done(e);
             }
           } else {
-            reject(new Error(`HTTP ${resp.statusCode}`));
+            done(new Error(`HTTP ${resp.statusCode}`));
           }
         });
       },
     );
+    deadlineTimer = setTimeout(() => {
+      const err = new Error("timeout");
+      req.destroy(err);
+      done(err);
+    }, timeoutMs);
+    if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+
     req.on("timeout", () => {
-      req.destroy(new Error("timeout"));
+      const err = new Error("timeout");
+      req.destroy(err);
+      done(err);
     });
-    req.on("error", reject);
+    req.on("error", (err) => done(err));
     req.end();
   });
 }
@@ -752,9 +1097,10 @@ async function listAvailableModels() {
           .map((item) => {
             const id = String(item.id || "").trim();
             if (!id) return null;
-            const rawDisplay = typeof item.display_name === "string" && item.display_name.trim()
-              ? item.display_name.replace(/^Claude\s+/i, "").trim()
-              : formatClaudeModelLabel(id);
+            const rawDisplay =
+              typeof item.display_name === "string" && item.display_name.trim()
+                ? item.display_name.replace(/^Claude\s+/i, "").trim()
+                : formatClaudeModelLabel(id);
             const familyMatch = id.toLowerCase().match(/^claude-([a-z]+)/);
             return {
               id,
@@ -807,18 +1153,16 @@ async function listAvailableModels() {
   };
 }
 
-let cachedUsage = null;
-let cachedUsageAt = 0;
-
 function normalizeUsageWindow(win) {
   if (!win || typeof win !== "object") return null;
   const rawUtil = Number(win.utilization);
   const utilization = Number.isFinite(rawUtil)
     ? Math.max(0, Math.min(100, Math.round(rawUtil)))
     : 0;
-  const resetsAt = typeof win.resets_at === "string" && win.resets_at.trim()
-    ? win.resets_at.trim()
-    : null;
+  const resetsAt =
+    typeof win.resets_at === "string" && win.resets_at.trim()
+      ? win.resets_at.trim()
+      : null;
   return { utilization, resets_at: resetsAt };
 }
 
@@ -867,31 +1211,36 @@ async function fetchAccountUsage(force = false) {
 }
 
 const server = http.createServer(async (req, res) => {
-  if (AUTH_TOKEN) {
-    const hdr = req.headers.authorization || "";
-    if (hdr !== `Bearer ${AUTH_TOKEN}`) {
-      return sendJson(res, 401, { error: "unauthorized" });
-    }
-  }
-
-  const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
-  const pathname = parsedUrl.pathname;
-
   try {
-    if (AUTH_TOKEN && req.method === "POST" && pathname === "/v1/ssh") {
-      const {key} = await readJsonBody(req);
-      if (provisioning) return sendJson(res,409,{error:"SSH 正在安装"});
+    const sec = checkHttpRequestSecurity(req, AUTH_TOKEN);
+    if (!sec.ok) {
+      return sendJson(res, sec.status, { error: sec.error });
+    }
+
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const pathname = parsedUrl.pathname;
+
+    if (req.method === "POST" && pathname === "/v1/ssh") {
+      const { key } = await readJsonBody(req);
+      if (provisioning) return sendJson(res, 409, { error: "SSH 正在安装" });
       provisioning = true;
-      try { return sendJson(res,200,await setupSSH(key)); }
-      finally { provisioning = false; }
+      try {
+        return sendJson(res, 200, await setupSSH(key));
+      } finally {
+        provisioning = false;
+      }
     }
     if (req.method === "POST" && pathname === "/v1/console/resize") {
       const { rows, cols } = await readJsonBody(req);
-      if (![rows, cols].every(n => Number.isInteger(n) && n > 0 && n <= 65535)) {
+      if (![rows, cols].every((n) => Number.isInteger(n) && n > 0 && n <= 65535)) {
         return sendJson(res, 400, { error: "invalid terminal dimensions" });
       }
-      const result = await statusMod.execFileAsync("stty",
-        ["-F", "/dev/hvc0", "rows", String(rows), "cols", String(cols)], process.env, 3000);
+      const result = await statusMod.execFileAsync(
+        "stty",
+        ["-F", "/dev/hvc0", "rows", String(rows), "cols", String(cols)],
+        process.env,
+        3000,
+      );
       return sendJson(res, result.ok ? 200 : 503, result.ok ? { ok: true } : { error: result.stderr });
     }
     if (req.method === "GET" && pathname === "/v1/metrics") {
@@ -901,7 +1250,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await getAgentStatus());
     }
     if (req.method === "GET" && pathname === "/v1/sessions") {
-      return sendJson(res, 200, { sessions: sessionsMod.listNativeSessions() });
+      return sendJson(res, 200, { sessions: await sessionsMod.listNativeSessions() });
     }
     if (req.method === "POST" && pathname === "/v1/sessions/delete") {
       const body = await readJsonBody(req);
@@ -947,11 +1296,7 @@ const server = http.createServer(async (req, res) => {
       return await handleInstallClaude(req, res);
     }
     if (req.method === "POST" && pathname === "/v1/browser/translations") {
-      try {
-        return sendJson(res, 200, installBrowserTranslationExtensions());
-      } catch (error) {
-        return sendJson(res, 500, { error: String(error) });
-      }
+      return sendJson(res, 200, await installBrowserTranslationExtensions(true));
     }
     if (req.method === "POST" && pathname === "/v1/auth/login") {
       return await handleAuthLogin(req, res);
@@ -967,18 +1312,15 @@ const server = http.createServer(async (req, res) => {
       ) {
         return sendJson(res, 409, { error: "当前没有进行中的登录会话，请先点击登录" });
       }
-      runtimeState.activeLoginChild.stdin.write(`${code}\n`);
+      try {
+        runtimeState.activeLoginChild.stdin.write(`${code}\n`);
+      } catch {
+        return sendJson(res, 409, { error: "登录会话已结束，请重新点击登录" });
+      }
       return sendJson(res, 200, { ok: true });
     }
     if (req.method === "POST" && pathname === "/v1/auth/cancel") {
-      if (runtimeState.activeLoginChild) {
-        try {
-          runtimeState.activeLoginChild.kill("SIGTERM");
-        } catch {
-          // Ignore
-        }
-        runtimeState.activeLoginChild = null;
-      }
+      cancelActiveLogin();
       return sendJson(res, 200, { ok: true });
     }
     if (req.method === "POST" && pathname === "/v1/auth/logout") {
@@ -987,18 +1329,10 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && pathname === "/v1/chat/abort") {
       if (runtimeState.activeChatChild) {
         runtimeState.activeChatCancelled = true;
-        try {
-          runtimeState.activeChatChild.kill("SIGINT");
-          const c = runtimeState.activeChatChild;
-          setTimeout(() => {
-            try {
-              c.kill("SIGTERM");
-            } catch {
-              // Ignore
-            }
-          }, 1500);
-        } catch {
-          // Ignore
+        if (typeof runtimeState.activeChatAbortFn === "function") {
+          runtimeState.activeChatAbortFn();
+        } else {
+          signalProcessGroup(runtimeState.activeChatChild, "SIGINT");
         }
       }
       return sendJson(res, 200, { ok: true });
@@ -1008,8 +1342,45 @@ const server = http.createServer(async (req, res) => {
     }
     return sendJson(res, 404, { error: "not found" });
   } catch (err) {
-    return sendJson(res, 500, { error: err && err.message ? err.message : String(err) });
+    if (!res.headersSent) {
+      return sendJson(res, 500, { error: err && err.message ? err.message : String(err) });
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
+});
+
+server.on("error", (err) => {
+  console.error("[claudaddy-agent-daemon] server error:", err);
+});
+
+server.on("upgrade", (req, socket, head) => {
+  if (
+    req.headers.origin !== undefined ||
+    !timingSafeBearerMatch(req.headers.authorization || "", AUTH_TOKEN) ||
+    req.url !== "/v1/ssh" ||
+    (head && head.length)
+  ) {
+    return socket.destroy();
+  }
+  socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ssh\r\n\r\n");
+  const child = spawn("/usr/sbin/sshd", ["-i", "-f", "/run/cd-ssh"], {
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  socket.on("error", () => socket.destroy());
+  child.on("error", () => socket.destroy());
+  if (child.stdin) child.stdin.on("error", () => socket.destroy());
+  if (child.stdout) child.stdout.on("error", () => socket.destroy());
+  socket.on("close", () => {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // Ignore
+    }
+  });
+  socket.pipe(child.stdin);
+  child.stdout.pipe(socket);
 });
 
 if (require.main === module) {
@@ -1019,30 +1390,23 @@ if (require.main === module) {
   shared.syncGuestClaudeLinks();
   server.listen(BIND_PORT, BIND_HOST, () => {
     console.log(`[claudaddy-agent-daemon] listening on http://${BIND_HOST}:${BIND_PORT}`);
-    shared.seedSharedClaudeFromLocalAsync();
-  });
-  // Apply the two browser translation extensions automatically after boot.
-  // Chromium is already running by now; the helper restarts it once so the policy loads.
-  setTimeout(() => {
-    try {
-      installBrowserTranslationExtensions(false);
-    } catch (error) {
-      console.error("[claudaddy-agent-daemon] browser translation install failed", error);
+    if (shared.isSharedClaudeWritable()) {
+      shared.seedSharedClaudeFromLocalAsync();
     }
-  }, 1500);
+  });
 }
 
-module.exports = { resolveChatCwd };
-
-server.on("upgrade",(req,socket,head)=>{
-  if (!AUTH_TOKEN || req.headers.authorization !== "Bearer "+AUTH_TOKEN ||
-      req.url !== "/v1/ssh" || head.length) return socket.destroy();
-  socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ssh\r\n\r\n");
-  const child = spawn("/usr/sbin/sshd",["-i","-f","/run/cd-ssh"],{stdio:["pipe","pipe","inherit"]});
-  socket.on("error",()=>socket.destroy());
-  child.on("error",()=>socket.destroy());
-  child.stdin.on("error",()=>socket.destroy());
-  socket.on("close",()=>child.kill());
-  socket.pipe(child.stdin);
-  child.stdout.pipe(socket);
-});
+module.exports = {
+  loadAuthToken,
+  isAuthTokenConfigured,
+  timingSafeBearerMatch,
+  checkHttpRequestSecurity,
+  resolveSafeCwd,
+  resolveChatCwd,
+  readJsonFileStrict,
+  toggleMcpServer,
+  addMcpServer,
+  removeMcpServer,
+  runPluginCli,
+  fetchJsonHttp,
+};

@@ -1,10 +1,28 @@
+use std::net::IpAddr;
+
 use serde_json::{Map, Value, json};
+use url::Url;
 
 use super::{
     SingBoxEnvelope, SubscriptionNodeItem, SubscriptionParseReport, build_transport_from_params,
-    encode_singbox_envelope, normalize_ss_plugin,
+    encode_singbox_envelope, normalize_ss_plugin, validate_singbox_outbound,
 };
-use crate::proxy_spec::StaticProxySpec;
+use crate::proxy_spec::{StaticProxySpec, format_host_for_url, strip_host_brackets};
+use crate::tunnel::{is_blocked_ip, validate_public_hostname};
+
+/// RFC 3986 percent-encoding for URI userinfo components (username / password).
+fn percent_encode_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 /// Extract a top-level YAML block (e.g. `proxies:` or `proxy-providers:`) so malformed
 /// sibling sections (`rules:`, duplicate keys in `dns:`/`proxy-groups:`) never break node parsing.
@@ -48,6 +66,7 @@ fn extract_top_level_yaml_section(yaml_str: &str, section_key: &str) -> Option<S
 fn parse_proxy_entries_individually(section: &str) -> Vec<serde_yaml::Value> {
     let mut entries = Vec::new();
     let mut current: Vec<&str> = Vec::new();
+    let mut top_indent: Option<usize> = None;
 
     let flush = |buf: &mut Vec<&str>, out: &mut Vec<serde_yaml::Value>| {
         if buf.is_empty() {
@@ -64,14 +83,19 @@ fn parse_proxy_entries_individually(section: &str) -> Vec<serde_yaml::Value> {
     };
 
     for line in section.lines().skip(1) {
-        let trimmed = line.trim_start();
+        let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        let trimmed = &line[indent..];
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with("- ") || trimmed == "-" {
-            flush(&mut current, &mut entries);
+        let is_list_dash = trimmed.starts_with("- ") || trimmed == "-";
+        if is_list_dash {
+            let expected = *top_indent.get_or_insert(indent);
+            if indent <= expected {
+                flush(&mut current, &mut entries);
+            }
         }
-        if !current.is_empty() || trimmed.starts_with("- ") || trimmed == "-" {
+        if !current.is_empty() || is_list_dash {
             current.push(line);
         }
     }
@@ -100,7 +124,8 @@ fn parse_yaml_proxies_sequence(yaml_str: &str) -> Option<Vec<serde_yaml::Value>>
     (!fallback.is_empty()).then_some(fallback)
 }
 
-/// Extract remote `http://` / `https://` subscription URLs from Clash `proxy-providers:`.
+/// Extract remote `https://` subscription URLs from Clash `proxy-providers:`,
+/// strictly rejecting non-HTTPS schemes and private/loopback/local hosts (anti-SSRF).
 pub fn extract_clash_proxy_provider_urls(yaml_str: &str) -> Vec<String> {
     let clean = yaml_str.trim_start_matches('\u{feff}');
     if !clean.contains("proxy-providers:") {
@@ -127,7 +152,24 @@ pub fn extract_clash_proxy_provider_urls(yaml_str: &str) -> Vec<String> {
         let Some(url) = yaml_string(cfg, &["url"]) else {
             continue;
         };
-        if (url.starts_with("http://") || url.starts_with("https://")) && !urls.contains(&url) {
+        let Ok(parsed) = Url::parse(&url) else {
+            continue;
+        };
+        if !parsed.scheme().eq_ignore_ascii_case("https") {
+            continue;
+        }
+        let Some(host_raw) = parsed.host_str() else {
+            continue;
+        };
+        let host = strip_host_brackets(host_raw);
+        let host_allowed = match host.parse::<IpAddr>() {
+            Ok(ip) => !is_blocked_ip(ip),
+            Err(_) => validate_public_hostname(&host),
+        };
+        if !host_allowed {
+            continue;
+        }
+        if !urls.contains(&url) {
             urls.push(url);
             if urls.len() >= 6 {
                 break;
@@ -366,28 +408,42 @@ fn clash_entry_to_node(entry: &serde_yaml::Value) -> Result<Option<SubscriptionN
     let Some(ptype) = yaml_string(entry, &["type"]).map(|s| s.to_ascii_lowercase()) else {
         return Ok(None);
     };
-    let Some(server) = yaml_string(entry, &["server"]) else {
+    let Some(server_raw) = yaml_string(entry, &["server"]) else {
         return Ok(None);
     };
+    let server = strip_host_brackets(&server_raw);
+    if server.is_empty() {
+        return Ok(None);
+    }
     let Some(port) = yaml_u16(entry, &["port", "ports"]) else {
         return Ok(None);
     };
     let name = yaml_string(entry, &["name"]).unwrap_or_else(|| format!("{server}:{port}"));
 
     if ptype == "socks5" || ptype == "http" {
+        let scheme = if ptype == "http" && yaml_bool(entry, &["tls"]) {
+            "https"
+        } else {
+            ptype.as_str()
+        };
         let user = yaml_string(entry, &["username"]);
         let pass = yaml_string(entry, &["password"]);
+        let url_host = format_host_for_url(&server);
         let raw_uri = match (user.as_deref(), pass.as_deref()) {
-            (Some(u), Some(p)) => format!("{ptype}://{u}:{p}@{server}:{port}"),
-            (Some(u), None) => format!("{ptype}://{u}@{server}:{port}"),
-            _ => format!("{ptype}://{server}:{port}"),
+            (Some(u), Some(p)) => format!(
+                "{scheme}://{}:{}@{url_host}:{port}",
+                percent_encode_userinfo(u),
+                percent_encode_userinfo(p)
+            ),
+            (Some(u), None) => format!("{scheme}://{}@{url_host}:{port}", percent_encode_userinfo(u)),
+            _ => format!("{scheme}://{url_host}:{port}"),
         };
         let preview = StaticProxySpec::parse(&raw_uri)
             .map(|s| s.redacted_display())
-            .unwrap_or_else(|_| format!("{ptype}://{server}:{port}"));
+            .unwrap_or_else(|_| format!("{scheme}://{url_host}:{port}"));
         return Ok(Some(SubscriptionNodeItem {
             name,
-            protocol: ptype,
+            protocol: scheme.to_string(),
             server,
             port,
             raw_uri,
@@ -615,12 +671,17 @@ fn clash_entry_to_node(entry: &serde_yaml::Value) -> Result<Option<SubscriptionN
         _ => return Ok(None),
     };
 
+    let outbound_val = Value::Object(out);
+    if let Err(e) = validate_singbox_outbound(&outbound_val, Some(&server), Some(port)) {
+        return Err(format!("节点「{name}」已跳过: {e}"));
+    }
+
     let env = SingBoxEnvelope {
         name: name.clone(),
         protocol: protocol_label.to_string(),
         server: server.clone(),
         port,
-        outbound: Value::Object(out),
+        outbound: outbound_val,
     };
     let Some(raw_uri) = encode_singbox_envelope(&env) else {
         return Ok(None);
