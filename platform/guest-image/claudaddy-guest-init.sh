@@ -250,7 +250,10 @@ fi
 
 stop_chromium_wait() {
   if [ "${HAS_SPLIT_SYSTEMD}" -eq 1 ]; then
-    systemctl stop claudaddy-chromium.service 2>/dev/null || true
+    # During boot Chromium is queued behind this service. Leave that start job in place.
+    if systemctl is-active --quiet claudaddy-chromium.service; then
+      systemctl stop claudaddy-chromium.service 2>/dev/null || true
+    fi
     return
   fi
   pkill -TERM -f "remote-debugging-port=9222" 2>/dev/null || true
