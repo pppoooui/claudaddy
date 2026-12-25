@@ -233,6 +233,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialSessionId);
   const [licenseDir, setLicenseDir] = useState<string | null>(null);
   const [contextUsage, setContextUsage] = useState<Usage | null>(null);
+  const [lastCompactedAtMs, setLastCompactedAtMs] = useState<number | null>(null);
   const [refreshingContext, setRefreshingContext] = useState(false);
   const [compactWindow, setCompactWindow] = useState(
     initialSessionId ? normalizeCompactWindow(sessionMeta.sessionPrefs[initialSessionId]?.compactWindow) : 0,
@@ -821,6 +822,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     streamingTextRef.current = "";
     setActiveSessionId(null);
     setContextUsage(null);
+    setLastCompactedAtMs(null);
     setRefreshingContext(false);
     setCompactWindow(0);
     setActiveSessionTitle("");
@@ -965,6 +967,11 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         const cachedCtx = contextCacheRef.current.get(resolvedSessionId);
         const restoredThreshold = normalizeCompactWindow(savedPrefs?.compactWindow);
         setContextUsage(cachedCtx ?? lastInput(data.last_usage));
+        setLastCompactedAtMs(
+          typeof data.last_compacted_at_ms === "number" && data.last_compacted_at_ms > 0
+            ? data.last_compacted_at_ms
+            : null,
+        );
         setCompactWindow(restoredThreshold);
         const restoredModel = savedPrefs?.model || sessionMeta.defaultPrefs.model || "auto";
         if (savedPrefs) {
@@ -1037,6 +1044,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
       if (type === "system" && event.subtype === "compact_boundary") {
         setContextUsage(null);
+        setLastCompactedAtMs(Date.now());
       }
       if (type === "system" && typeof event.session_id === "string") {
         activeSessionIdRef.current = event.session_id;
@@ -2823,6 +2831,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
                 usage: contextUsage,
                 threshold: compactWindow,
                 sessionReady: Boolean(activeSessionId),
+                lastCompactedAtMs,
                 refreshing: refreshingContext,
                 onOpen: () => {
                   if (activeSessionId && !streaming) {

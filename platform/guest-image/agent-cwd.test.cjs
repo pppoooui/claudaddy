@@ -337,7 +337,7 @@ test("P2-15: fetchJsonHttp enforces maximum response byte limit", async (t) => {
 
 test("auto compaction applies only to the requested CLI process and accepts preset windows", () => {
   assert.deepEqual(daemon.compactSettingsArgs(null), []);
-  for (const autoCompactWindow of [400000, 500000, 600000]) {
+  for (const autoCompactWindow of [300000, 400000, 500000, 600000, 1000000]) {
     assert.deepEqual(daemon.compactSettingsArgs(autoCompactWindow), [
       "--settings", JSON.stringify({ autoCompactWindow }),
     ]);
@@ -366,13 +366,16 @@ test("sessions parseSessionTranscriptRaw records cache-only usage, model, and re
     cache_creation_input_tokens: 5000,
     model: "claude-opus-4-6",
   });
+  assert.equal(parsed.last_compacted_at_ms, null);
 
+  const compactIso = "2026-12-25T08:00:00.000Z";
   const withCompact = [
     lines,
-    JSON.stringify({ type: "system", subtype: "compact_boundary" }),
+    JSON.stringify({ type: "system", subtype: "compact_boundary", timestamp: compactIso }),
   ].join("\n");
   const afterCompact = sessions.parseSessionTranscriptRaw(withCompact, "sess-1");
   assert.equal(afterCompact.last_usage, null);
+  assert.equal(afterCompact.last_compacted_at_ms, Date.parse(compactIso));
 });
 
 test("OAuth token refresh detection and payload match Claude Code spec", () => {

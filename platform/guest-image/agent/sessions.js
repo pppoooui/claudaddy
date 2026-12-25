@@ -264,6 +264,7 @@ function loadSessionTranscript(sessionId) {
 function parseSessionTranscriptRaw(raw, sessionId) {
   const items = [];
   let lastUsage = null;
+  let lastCompactedAtMs = null;
   const toolIndexById = new Map();
   let todos = [];
   let cwd = "/workspace";
@@ -277,7 +278,15 @@ function parseSessionTranscriptRaw(raw, sessionId) {
       continue;
     }
     if (typeof rec.cwd === "string" && rec.cwd) cwd = rec.cwd;
-    if (rec.type === "system" && rec.subtype === "compact_boundary") lastUsage = null;
+    if (rec.type === "system" && rec.subtype === "compact_boundary") {
+      lastUsage = null;
+      if (typeof rec.timestamp === "string") {
+        const parsedTs = Date.parse(rec.timestamp);
+        if (Number.isFinite(parsedTs) && parsedTs > 0) lastCompactedAtMs = parsedTs;
+      } else if (typeof rec.timestamp === "number" && Number.isFinite(rec.timestamp) && rec.timestamp > 0) {
+        lastCompactedAtMs = rec.timestamp;
+      }
+    }
     if (rec.type === "assistant" && !rec.isSidechain && rec.message?.usage) {
       const inputTokens = Number(rec.message.usage.input_tokens) || 0;
       const cacheRead = Number(rec.message.usage.cache_read_input_tokens) || 0;
@@ -376,7 +385,14 @@ function parseSessionTranscriptRaw(raw, sessionId) {
     }
   }
 
-  return { session_id: sessionId, cwd, items, todos, last_usage: lastUsage };
+  return {
+    session_id: sessionId,
+    cwd,
+    items,
+    todos,
+    last_usage: lastUsage,
+    last_compacted_at_ms: lastCompactedAtMs,
+  };
 }
 
 function deleteSession(sessionId) {

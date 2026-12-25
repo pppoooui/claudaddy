@@ -410,9 +410,11 @@ function createChatAbortController(child) {
   return { abort, clearTimers };
 }
 
+const VALID_AUTO_COMPACT_WINDOWS = [300000, 400000, 500000, 600000, 1000000];
+
 function compactSettingsArgs(windowTokens) {
   if (windowTokens == null) return [];
-  if (![400000, 500000, 600000].includes(windowTokens)) return null;
+  if (!VALID_AUTO_COMPACT_WINDOWS.includes(windowTokens)) return null;
   return ["--settings", JSON.stringify({ autoCompactWindow: windowTokens })];
 }
 
@@ -421,7 +423,7 @@ function applyCompactWindowEnv(env, windowTokens) {
     delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     return true;
   }
-  if (![400000, 500000, 600000].includes(windowTokens)) return false;
+  if (!VALID_AUTO_COMPACT_WINDOWS.includes(windowTokens)) return false;
   env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(windowTokens);
   return true;
 }
