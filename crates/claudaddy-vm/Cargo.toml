@@ -2,7 +2,7 @@
 name = "claudaddy-vm"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 tempfile.workspace = true

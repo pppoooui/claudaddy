@@ -334,3 +334,43 @@ test("P2-15: fetchJsonHttp enforces maximum response byte limit", async (t) => {
     /exceeded 512 bytes/,
   );
 });
+
+test("auto compaction applies only to the requested CLI process and accepts preset windows", () => {
+  assert.deepEqual(daemon.compactSettingsArgs(null), []);
+  for (const autoCompactWindow of [400000, 500000, 600000]) {
+    assert.deepEqual(daemon.compactSettingsArgs(autoCompactWindow), [
+      "--settings", JSON.stringify({ autoCompactWindow }),
+    ]);
+    const env = {};
+    assert.equal(daemon.applyCompactWindowEnv(env, autoCompactWindow), true);
+    assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, String(autoCompactWindow));
+  }
+  assert.equal(daemon.compactSettingsArgs(500001), null);
+  assert.equal(daemon.compactSettingsArgs("400000"), null);
+  assert.deepEqual(daemon.compactSettingsArgs(undefined), []);
+  const envCleared = { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "400000" };
+  assert.equal(daemon.applyCompactWindowEnv(envCleared, null), true);
+  assert.equal(envCleared.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
+  assert.equal(daemon.applyCompactWindowEnv({}, 500001), false);
+});
+
+test("sessions parseSessionTranscriptRaw records cache-only usage, model, and resets at compact_boundary", () => {
+  const sessions = require("./agent/sessions.js");
+  const lines = [
+    JSON.stringify({ type: "assistant", cwd: "/workspace/demo", message: { model: "claude-opus-4-6", usage: { input_tokens: 0, cache_read_input_tokens: 120000, cache_creation_input_tokens: 5000 }, content: [{ type: "text", text: "hi" }] } }),
+  ].join("\n");
+  const parsed = sessions.parseSessionTranscriptRaw(lines, "sess-1");
+  assert.deepEqual(parsed.last_usage, {
+    input_tokens: 0,
+    cache_read_input_tokens: 120000,
+    cache_creation_input_tokens: 5000,
+    model: "claude-opus-4-6",
+  });
+
+  const withCompact = [
+    lines,
+    JSON.stringify({ type: "system", subtype: "compact_boundary" }),
+  ].join("\n");
+  const afterCompact = sessions.parseSessionTranscriptRaw(withCompact, "sess-1");
+  assert.equal(afterCompact.last_usage, null);
+});

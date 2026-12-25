@@ -1,3 +1,11 @@
+import {
+  contextReport,
+  lastInput,
+  normalizeCompactWindow,
+  parseLocalCommandStdout,
+  type Usage,
+} from "./ContextMeter";
+import { ProjectLicenseDialog } from "./ProjectLicenseDialog";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -75,6 +83,7 @@ interface ProjectSessionGroup {
 }
 
 interface SessionPrefs {
+  compactWindow?: number;
   model?: string;
   effort?: string;
   permissionMode?: string;
@@ -222,6 +231,11 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const queryEffort = query.get("effort");
   const [selectedDir, setSelectedDir] = useState<string | null>(initialDir);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialSessionId);
+  const [licenseDir, setLicenseDir] = useState<string | null>(null);
+  const [contextUsage, setContextUsage] = useState<Usage | null>(null);
+  const [compactWindow, setCompactWindow] = useState(
+    initialSessionId ? normalizeCompactWindow(sessionMeta.sessionPrefs[initialSessionId]?.compactWindow) : 0,
+  );
   const [activeSessionTitle, setActiveSessionTitle] = useState(initialSessionTitle);
   const [activeTab, setActiveTab] = useState<"chat" | "plugins">("chat");
   const [conversationKey, setConversationKey] = useState(0);
@@ -291,7 +305,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const streamingTextRef = useRef("");
   const sessionLoadSeqRef = useRef(0);
   const activePrefsRef = useRef<SessionPrefs>({ model, effort, permissionMode });
-  activePrefsRef.current = { model, effort, permissionMode };
+  activePrefsRef.current = { model, effort, permissionMode, compactWindow };
   const chatReportedErrorRef = useRef(false);
   const initialSessionLoadedRef = useRef(false);
   const todoCacheRef = useRef<Map<string, string>>(new Map());
@@ -322,6 +336,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       const sid = targetSessionId !== undefined ? targetSessionId : activeSessionId;
       updateSessionMeta((prev) => {
         const nextDefault = { ...prev.defaultPrefs, ...patch };
+        delete nextDefault.compactWindow;
         if (!sid) {
           return { ...prev, defaultPrefs: nextDefault };
         }
@@ -343,6 +358,11 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
   const handleChangeModel = useCallback(
     (nextModel: string) => {
+      setContextUsage((prev) =>
+        prev
+          ? { ...prev, limit: undefined, capacity: undefined, groups: undefined }
+          : null,
+      );
       setModel(nextModel);
       persistSessionPrefs({ model: nextModel });
     },
@@ -702,6 +722,8 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     resumeDirRef.current = null;
     streamingTextRef.current = "";
     setActiveSessionId(null);
+    setContextUsage(null);
+    setCompactWindow(0);
     setActiveSessionTitle("");
     setActiveTab("chat");
     setItems([]);
@@ -733,6 +755,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   }, []);
 
   const hasAnyModalOpen = Boolean(
+    licenseDir ||
     searchModalOpen ||
       pendingRenameSession ||
       pendingDeleteSession ||
@@ -839,6 +862,8 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         setActiveSessionId(resolvedSessionId);
         setActiveSessionTitle(sessionMeta.titles[resolvedSessionId] || title || "");
         const savedPrefs = sessionMeta.sessionPrefs[resolvedSessionId];
+        setContextUsage(lastInput(data.last_usage));
+        setCompactWindow(normalizeCompactWindow(savedPrefs?.compactWindow));
         if (savedPrefs) {
           if (savedPrefs.model) setModel(savedPrefs.model);
           if (savedPrefs.effort) setEffort(savedPrefs.effort);
@@ -900,6 +925,9 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     (event: Record<string, unknown>) => {
       const type = String(event.type ?? "");
 
+      if (type === "system" && event.subtype === "compact_boundary") {
+        setContextUsage(null);
+      }
       if (type === "system" && typeof event.session_id === "string") {
         setActiveSessionId(event.session_id);
         persistSessionPrefs(activePrefsRef.current, event.session_id);
@@ -925,6 +953,38 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           }
         }
         return;
+      }
+
+      if (type === "assistant" && !event.parent_tool_use_id) {
+        const report = contextReport(event.context_usage);
+        if (report) {
+          setContextUsage((prev) => ({
+            ...report,
+            capacity: prev?.capacity,
+          }));
+          streamingTextRef.current = "";
+          setStreamingText("");
+          appendItem({
+            id: `context-${Date.now()}`,
+            role: "assistant",
+            kind: "text",
+            text: `上下文已更新，已用 ${report.total.toLocaleString()} Token。点击右下角用量条查看明细。`,
+          });
+          return;
+        }
+        const message = event.message as { usage?: unknown; model?: string } | undefined;
+        const input = lastInput(message?.usage, message?.model);
+        if (input) {
+          setContextUsage((prev) => {
+            const sameModel =
+              prev && (!prev.model || !input.model || prev.model === input.model);
+            return {
+              ...input,
+              capacity: sameModel ? prev.capacity : undefined,
+              limit: sameModel ? prev.limit : undefined,
+            };
+          });
+        }
       }
 
       if (type === "assistant") {
@@ -984,7 +1044,24 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       }
 
       if (type === "user") {
-        const message = event.message as { content?: Array<Record<string, unknown>> } | undefined;
+        const message = event.message as { content?: string | Array<Record<string, unknown>> } | undefined;
+        if (typeof message?.content === "string") {
+          const localCmd = parseLocalCommandStdout(message.content);
+          if (localCmd) {
+            if (localCmd.usage) {
+              setContextUsage((prev) =>
+                prev?.groups ? prev : { ...localCmd.usage!, capacity: prev?.capacity },
+              );
+            }
+            appendItem({
+              id: `local-cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              role: "assistant",
+              kind: "text",
+              text: localCmd.display,
+            });
+          }
+          return;
+        }
         const blocks = Array.isArray(message?.content) ? message.content : [];
         for (const block of blocks) {
           if (block.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
@@ -1015,6 +1092,19 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       }
 
       if (type === "result") {
+        const models = event.modelUsage as Record<string, { contextWindow?: number }> | undefined;
+        if (models) {
+          setContextUsage(previous => {
+            if (!previous || previous.groups) return previous;
+            const entries = Object.values(models);
+            const matched =
+              (previous.model ? models[previous.model]?.contextWindow : undefined) ??
+              (entries.length === 1 ? entries[0]?.contextWindow : undefined);
+            if (!matched || !Number.isSafeInteger(matched) || matched < 1) return previous;
+            const requested = normalizeCompactWindow(activePrefsRef.current.compactWindow) || matched;
+            return { ...previous, capacity: matched, limit: Math.min(requested, matched) };
+          });
+        }
         if (typeof event.session_id === "string") {
           setActiveSessionId(event.session_id);
           persistSessionPrefs(activePrefsRef.current, event.session_id);
@@ -1424,10 +1514,16 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       sessionLoadSeqRef.current += 1;
       const requestId = crypto.randomUUID();
       const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const willTranslate = translationMode !== "off" && translatorReady;
+      const trimmedOriginal = original.trim();
+      const isControl =
+        trimmedOriginal === "/context" ||
+        trimmedOriginal === "/compact" ||
+        trimmedOriginal.startsWith("/compact ") ||
+        trimmedOriginal.startsWith("/context ");
+      const willTranslate = !isControl && translationMode !== "off" && translatorReady;
       requestIdRef.current = requestId;
       chatReportedErrorRef.current = false;
-      if (!activeSessionTitle) {
+      if (!activeSessionTitle && !isControl) {
         setActiveSessionTitle(shortTitle(displayText ?? original));
       }
       setItems((prev) => [
@@ -1492,6 +1588,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           requestId,
           prompt: outboundPrompt,
           sessionId: activeSessionId,
+          autoCompactWindow: normalizeCompactWindow(compactWindow) || undefined,
           cwd: guestCwd,
           model,
           permissionMode,
@@ -1523,6 +1620,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       activeSessionTitle,
       selectedDir,
       activeSessionId,
+      compactWindow,
       model,
       permissionMode,
       effort,
@@ -2595,6 +2693,24 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         ) : (
           <div className={activeTab === "plugins" ? "hidden" : "flex-1 min-h-0 flex flex-col"}>
             <OfficialChatView
+              context={{
+                usage: contextUsage,
+                threshold: compactWindow,
+                sessionReady: Boolean(activeSessionId),
+                setThreshold: tokens => {
+                  const normalized = normalizeCompactWindow(tokens);
+                  setCompactWindow(normalized);
+                  setContextUsage(prev => {
+                    if (!prev || prev.groups) return prev;
+                    const cap = prev.capacity;
+                    if (cap) {
+                      return { ...prev, limit: normalized > 0 ? Math.min(normalized, cap) : cap };
+                    }
+                    return { ...prev, limit: normalized > 0 ? normalized : undefined };
+                  });
+                  if (activeSessionId) persistSessionPrefs({ compactWindow: normalized });
+                },
+              }}
               key={conversationKey}
               isActive={activeTab === "chat"}
               hasOpenModal={hasAnyModalOpen}
@@ -2651,6 +2767,11 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       </main>
 
       {/* Floating Official Project Group Menu (115410.png) */}
+      {licenseDir && <ProjectLicenseDialog profileId={profileId} hostDir={licenseDir}
+        close={created => {
+          setLicenseDir(null);
+          if (created) notify("已在项目根目录创建 MITNC-1.0 许可文件 LICENSE");
+        }} />}
       {projectMenu && (
         <div
           data-project-menu
@@ -2709,6 +2830,15 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           >
             添加项目文件夹
           </button>
+          {projectMenu.group.hostPath && (
+            <button type="button" className="w-full rounded-xl px-3 py-2 text-left hover:bg-[#F0EFEC] cursor-pointer"
+              onClick={() => {
+                setLicenseDir(projectMenu.group.hostPath);
+                setProjectMenu(null);
+              }}>
+              添加 MITNC-1.0 许可…
+            </button>
+          )}
           {projectMenu.group.hostPath && (
             <button
               type="button"

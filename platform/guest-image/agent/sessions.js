@@ -257,13 +257,17 @@ function normalizeToolSummary(name, input) {
 function loadSessionTranscript(sessionId) {
   const file = findSessionFile(sessionId);
   if (!file) return null;
+  const raw = fs.readFileSync(file, "utf8");
+  return parseSessionTranscriptRaw(raw, sessionId);
+}
 
+function parseSessionTranscriptRaw(raw, sessionId) {
   const items = [];
+  let lastUsage = null;
   const toolIndexById = new Map();
   let todos = [];
   let cwd = "/workspace";
 
-  const raw = fs.readFileSync(file, "utf8");
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let rec;
@@ -273,6 +277,20 @@ function loadSessionTranscript(sessionId) {
       continue;
     }
     if (typeof rec.cwd === "string" && rec.cwd) cwd = rec.cwd;
+    if (rec.type === "system" && rec.subtype === "compact_boundary") lastUsage = null;
+    if (rec.type === "assistant" && !rec.isSidechain && rec.message?.usage) {
+      const inputTokens = Number(rec.message.usage.input_tokens) || 0;
+      const cacheRead = Number(rec.message.usage.cache_read_input_tokens) || 0;
+      const cacheCreate = Number(rec.message.usage.cache_creation_input_tokens) || 0;
+      if (inputTokens + cacheRead + cacheCreate > 0) {
+        lastUsage = {
+          input_tokens: inputTokens,
+          cache_read_input_tokens: cacheRead,
+          cache_creation_input_tokens: cacheCreate,
+          model: typeof rec.message.model === "string" ? rec.message.model : undefined,
+        };
+      }
+    }
 
     if (rec.type === "user" && !rec.isMeta && rec.message) {
       const content = rec.message.content;
@@ -358,7 +376,7 @@ function loadSessionTranscript(sessionId) {
     }
   }
 
-  return { session_id: sessionId, cwd, items, todos };
+  return { session_id: sessionId, cwd, items, todos, last_usage: lastUsage };
 }
 
 function deleteSession(sessionId) {
@@ -373,6 +391,7 @@ module.exports = {
   listNativeSessions,
   findSessionFile,
   loadSessionTranscript,
+  parseSessionTranscriptRaw,
   deleteSession,
   normalizeToolSummary,
   clearSessionSummaryCache,

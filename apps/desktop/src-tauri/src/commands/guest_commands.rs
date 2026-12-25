@@ -348,6 +348,7 @@ async fn vm_agent_chat_send(
     model: Option<String>,
     permission_mode: Option<String>,
     effort: Option<String>,
+    auto_compact_window: Option<u32>,
 ) -> Result<(), String> {
     require_main_or_workspace(&window)?;
     if let Some(ref sid) = session_id {
@@ -396,6 +397,7 @@ async fn vm_agent_chat_send(
             "model": model.unwrap_or_else(|| "auto".into()),
             "permission_mode": permission_mode.unwrap_or_else(|| "auto".into()),
             "effort": effort.unwrap_or_else(|| "auto".into()),
+            "auto_compact_window": auto_compact_window,
         }),
     )
     .await

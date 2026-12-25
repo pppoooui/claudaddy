@@ -2,9 +2,9 @@
 
 [package]
 name = "claudaddy-desktop"
-version = "1.1.8"
+version = "1.1.9"
 edition = "2024"
-license = "MIT"
+license-file = "../../../LICENSE"
 
 [lib]
 name = "claudaddy_desktop_lib"

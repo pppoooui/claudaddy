@@ -1,3 +1,4 @@
+import { ContextMeter, type ContextControls } from "./ContextMeter";
 import {
   AlertTriangle,
   ArrowRight,
@@ -74,6 +75,7 @@ export interface AccountUsageStatus {
 }
 
 interface Props {
+  context: ContextControls;
   items: ChatDisplayItem[];
   todos: ChatTodoItem[];
   streamingText: string;
@@ -135,6 +137,7 @@ interface SlashCommandItem {
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: "/clear", label: "/clear", desc: "清空对话并新建会话", kind: "local" },
+  { cmd: "/context", label: "/context", desc: "刷新上下文用量明细", kind: "prompt", prompt: "/context" },
   { cmd: "/compact", label: "/compact", desc: "压缩当前会话上下文", kind: "prompt", prompt: "/compact" },
   { cmd: "/plan", label: "/plan", desc: "切换为「规划」只读模式", kind: "local" },
   { cmd: "/auto", label: "/auto", desc: "切换为「自动」权限模式", kind: "local" },
@@ -173,7 +176,7 @@ const STARTER_PROMPTS = [
   },
 ] as const;
 
-type OpenMenu = "plus" | "env" | "folder" | "translation" | "model" | "permission" | "runtime" | "quota" | null;
+type OpenMenu = "plus" | "env" | "folder" | "translation" | "model" | "permission" | "runtime" | "quota" | "context" | null;
 
 function formatUpstreamLangLabel(lang: string): string {
   const key = lang.trim().toLowerCase();
@@ -290,6 +293,7 @@ function splitLiveLabel(label: string): { verb: string; target: string } {
 }
 
 export function OfficialChatView({
+  context,
   items,
   todos,
   streamingText,
@@ -1925,6 +1929,9 @@ export function OfficialChatView({
                   </div>
                 )}
               </div>
+              <ContextMeter {...context} open={openMenu === "context"}
+                toggle={() => setOpenMenu(menu => menu === "context" ? null : "context")}
+                busy={streaming || dispatching || queued.length > 0} send={onSendPrompt} />
             </div>
           </div>
         </div>

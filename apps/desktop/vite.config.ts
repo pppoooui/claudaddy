@@ -8,6 +8,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   build: { target: "es2022" },
+  optimizeDeps: { esbuildOptions: { target: "es2022" } },
   server: {
     port: 1420,
     strictPort: true,

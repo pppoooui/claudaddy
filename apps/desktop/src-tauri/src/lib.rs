@@ -883,6 +883,7 @@ async fn translate_prompt(
         .map_err(|e| e.to_string())
 }
 
+include!("commands/project_license.rs");
 include!("commands/profile_commands.rs");
 include!("commands/network_commands.rs");
 include!("commands/vm_commands.rs");
@@ -1000,6 +1001,8 @@ pub fn run() {
             translate_code_draft, guest_display,
             translate_ui_texts,
             translate_prompt,
+            preview_mitnc,
+            add_project_mitnc,
             stage_attachment,
             stage_attachment_bytes,
             install_browser_translation_extensions,

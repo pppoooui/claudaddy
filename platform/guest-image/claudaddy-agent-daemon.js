@@ -410,6 +410,22 @@ function createChatAbortController(child) {
   return { abort, clearTimers };
 }
 
+function compactSettingsArgs(windowTokens) {
+  if (windowTokens == null) return [];
+  if (![400000, 500000, 600000].includes(windowTokens)) return null;
+  return ["--settings", JSON.stringify({ autoCompactWindow: windowTokens })];
+}
+
+function applyCompactWindowEnv(env, windowTokens) {
+  if (windowTokens == null) {
+    delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    return true;
+  }
+  if (![400000, 500000, 600000].includes(windowTokens)) return false;
+  env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(windowTokens);
+  return true;
+}
+
 async function handleChatStream(req, res) {
   const body = await readJsonBody(req);
   const prompt = String(body.prompt || "").trim();
@@ -442,6 +458,11 @@ async function handleChatStream(req, res) {
     "--verbose",
     "--include-partial-messages",
   ];
+  const compactArgs = compactSettingsArgs(body.auto_compact_window);
+  if (!compactArgs || !applyCompactWindowEnv(env, body.auto_compact_window)) {
+    return sendJson(res, 400, { error: "invalid auto compact window" });
+  }
+  args.push(...compactArgs);
   if (resumingSession) {
     args.push("--resume", resumingSession);
   }
@@ -1397,6 +1418,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  compactSettingsArgs,
+  applyCompactWindowEnv,
   loadAuthToken,
   isAuthTokenConfigured,
   timingSafeBearerMatch,

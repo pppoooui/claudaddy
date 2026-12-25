@@ -315,6 +315,7 @@ export interface ChatDisplayItem {
 }
 
 export interface NativeSessionTranscript {
+  last_usage?: unknown;
   session_id: string;
   cwd: string;
   items: ChatDisplayItem[];

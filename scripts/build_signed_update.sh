@@ -23,11 +23,15 @@ fi
 echo "==> Verifying macOS code signature on ${APP_BUNDLE}..."
 codesign --verify --deep --strict "${APP_BUNDLE}"
 if [ "${ALLOW_ADHOC_UPDATE:-0}" != "1" ]; then
-  if ! codesign -dvv "${APP_BUNDLE}" 2>&1 | grep -q "Authority=Developer ID Application:"; then
-    echo "ERROR: ${APP_BUNDLE} is not signed with a Developer ID Application certificate." >&2
-    echo "       Pass ALLOW_ADHOC_UPDATE=1 only for local testing." >&2
-    exit 1
-  fi
+  CODESIGN_INFO="$(codesign -dvv "${APP_BUNDLE}" 2>&1)"
+  case "${CODESIGN_INFO}" in
+    *"Authority=Developer ID Application:"*) ;;
+    *)
+      echo "ERROR: ${APP_BUNDLE} is not signed with a Developer ID Application certificate." >&2
+      echo "       Pass ALLOW_ADHOC_UPDATE=1 only for local testing." >&2
+      exit 1
+      ;;
+  esac
 fi
 
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${APP_BUNDLE}/Contents/Info.plist")"

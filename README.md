@@ -1,5 +1,11 @@
 # Claudaddy
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-264c78)](./LICENSE)
+
+自 v1.1.9 起，Claudaddy 的自有代码和文档采用 [MIT + NO CLAUDE License](./LICENSE)。第 2 条排除 Anthropic 及条款定义的关联方，独立用户的工具选择见第 2(c) 条。
+
+From v1.1.9, MITNC-1.0 excludes Anthropic and the parties defined in Section 2. See Section 2(c) for independent users.
+
 > 完全模拟外国本地人使用 Claude Code。当地机器指纹、当地语言输入输出跟 Claude 一致；只差使用习惯这部分需要用户注意，其它全模拟。
 
 - 官网：[claudaddy.com](https://claudaddy.com)
@@ -90,13 +96,9 @@
 
 ## 快速安装（macOS Apple Silicon）
 
-1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_1.1.8_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
+1. 前往 [Releases](https://github.com/pppoooui/claudaddy/releases/latest) 下载 `Claudaddy_<版本>_aarch64.dmg`（支持 macOS 14+ / Apple Silicon M1–M4）。
 2. 双击打开 DMG，将 `Claudaddy.app` 拖入「应用程序」。
-3. 首次打开若 macOS Gatekeeper 提示「无法验证开发者」（当前开源版为 ad-hoc 签名），在终端执行一次即可放行：
-   ```bash
-   xattr -cr /Applications/Claudaddy.app
-   ```
-4. 打开 Claudaddy：
+3. 打开 Claudaddy：
    - 宿主机**无需预先安装 Claude Code 或 Node.js**；
    - 点击「设置 → 虚拟机与浏览器 MCP」拉取校验 Debian arm64 底座镜像（或使用本地已有镜像），按需配置静态住宅代理、翻译 API Key 与设备指纹，点击「启动隔离 VM」即可使用原版 `claude`。
 
@@ -152,7 +154,9 @@ cd apps/desktop && npm ci && npm run build
 
 ---
 
-## 开源协议与免责声明
+## 许可证与免责声明
 
-- 本项目基于 [MIT License](./LICENSE) 开源。
-- **Disclaimer**: Claudaddy is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
+- [MITNC-1.0 原文](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE) 采用指定对象排除条款，属于源码可见许可。v1.1.8 及更早版本按各版本随附许可使用。[第三方组件](./THIRD_PARTY_LICENSES.md) 沿用原许可。
+- 用户项目默认沿用原许可。若拥有授权权利，可在工作区左侧项目菜单中选择「添加 MITNC-1.0 许可」，填写版权人并确认创建。该操作仅写入项目根目录的 LICENSE。许可声明本身无法阻止网络访问或读取。
+- 会话右下角的短条显示上下文用量。点击「刷新明细」运行 /context。支持新版设置的 Claude Code 可按会话选择自动或 40、50、60 万 Token 窗口。实际窗口及压缩时点由模型和 CLI 决定。
+- **Disclaimer**: Claudaddy is an independent source-available project and is not affiliated with, endorsed by, or sponsored by Anthropic. "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
