@@ -374,3 +374,33 @@ test("sessions parseSessionTranscriptRaw records cache-only usage, model, and re
   const afterCompact = sessions.parseSessionTranscriptRaw(withCompact, "sess-1");
   assert.equal(afterCompact.last_usage, null);
 });
+
+test("OAuth token refresh detection and payload match Claude Code spec", () => {
+  const now = 1_700_000_000_000;
+  assert.equal(
+    daemon.shouldRefreshOauthToken({ accessToken: "tok", refreshToken: "ref", expiresAt: now + 3600_000 }, now, false),
+    false,
+  );
+  assert.equal(
+    daemon.shouldRefreshOauthToken({ accessToken: "tok", refreshToken: "ref", expiresAt: now + 60_000 }, now, false),
+    true,
+  );
+  assert.equal(
+    daemon.shouldRefreshOauthToken({ accessToken: "tok", refreshToken: "ref", expiresAt: now + 3600_000 }, now, true),
+    true,
+  );
+  assert.equal(
+    daemon.shouldRefreshOauthToken({ accessToken: "tok", expiresAt: now - 1000 }, now, true),
+    false,
+  );
+  const payload = daemon.buildOauthRefreshPayload({
+    refreshToken: "rt_test",
+    scopes: ["user:profile", "user:inference"],
+  });
+  assert.deepEqual(payload, {
+    grant_type: "refresh_token",
+    refresh_token: "rt_test",
+    client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+    scope: "user:profile user:inference",
+  });
+});

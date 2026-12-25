@@ -404,6 +404,37 @@ async fn vm_agent_chat_send(
 }
 
 #[tauri::command]
+async fn vm_agent_context_usage(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    profile_id: String,
+    session_id: String,
+    cwd: Option<String>,
+    model: Option<String>,
+    auto_compact_window: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    require_main_or_workspace(&window)?;
+    let sid = validate_safe_identifier(&session_id, "会话 ID")?;
+    if let Some(ref c) = cwd {
+        validate_guest_cwd(c)?;
+    }
+    let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
+    vm_agent::post_json(
+        port,
+        &token,
+        "/v1/context",
+        serde_json::json!({
+            "session_id": sid,
+            "cwd": cwd,
+            "model": model.unwrap_or_else(|| "auto".into()),
+            "auto_compact_window": auto_compact_window,
+        }),
+        Duration::from_secs(22),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn vm_agent_chat_abort(
     window: tauri::Window,
     state: State<'_, AppState>,

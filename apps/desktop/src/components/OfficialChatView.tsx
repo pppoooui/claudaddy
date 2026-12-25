@@ -388,8 +388,8 @@ export function OfficialChatView({
     const list = availableModels.filter((m) => m.primary);
     if (list.length > 0) return list;
     return [
-      { id: "opus", label: "Opus 5.5", family: "opus", primary: true },
-      { id: "sonnet", label: "Sonnet 5.5", family: "sonnet", primary: true },
+      { id: "opus", label: "Opus 5.6", family: "opus", primary: true },
+      { id: "sonnet", label: "Sonnet 5.6", family: "sonnet", primary: true },
       { id: "fable", label: "Fable 5.2", family: "fable", primary: true },
       { id: "haiku", label: "Haiku 5.5", family: "haiku", primary: true },
     ];
@@ -1930,7 +1930,11 @@ export function OfficialChatView({
                 )}
               </div>
               <ContextMeter {...context} open={openMenu === "context"}
-                toggle={() => setOpenMenu(menu => menu === "context" ? null : "context")}
+                toggle={() => {
+                  const next = openMenu === "context" ? null : "context";
+                  setOpenMenu(next);
+                  if (next === "context") context.onOpen?.();
+                }}
                 busy={streaming || dispatching || queued.length > 0} send={onSendPrompt} />
             </div>
           </div>

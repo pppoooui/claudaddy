@@ -233,9 +233,16 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialSessionId);
   const [licenseDir, setLicenseDir] = useState<string | null>(null);
   const [contextUsage, setContextUsage] = useState<Usage | null>(null);
+  const [refreshingContext, setRefreshingContext] = useState(false);
   const [compactWindow, setCompactWindow] = useState(
     initialSessionId ? normalizeCompactWindow(sessionMeta.sessionPrefs[initialSessionId]?.compactWindow) : 0,
   );
+  const [archivedToast, setArchivedToast] = useState<{
+    sessionId: string;
+    title: string;
+    wasActive: boolean;
+    remainingSec: number;
+  } | null>(null);
   const [activeSessionTitle, setActiveSessionTitle] = useState(initialSessionTitle);
   const [activeTab, setActiveTab] = useState<"chat" | "plugins">("chat");
   const [conversationKey, setConversationKey] = useState(0);
@@ -250,10 +257,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     initialStoredPrefs?.model || (queryModel && queryModel !== "auto" ? queryModel : "auto"),
   );
   const [availableModels, setAvailableModels] = useState<AvailableClaudeModel[]>([
-    { id: "opus", label: "Opus 5.5", family: "opus", primary: true },
-    { id: "sonnet", label: "Sonnet 5.5", family: "sonnet", primary: true },
+    { id: "opus", label: "Opus 5.6", family: "opus", primary: true },
+    { id: "sonnet", label: "Sonnet 5.6", family: "sonnet", primary: true },
     { id: "fable", label: "Fable 5.2", family: "fable", primary: true },
     { id: "haiku", label: "Haiku 5.5", family: "haiku", primary: true },
+    { id: "claude-opus-5-6", label: "Opus 5.6 (ID)", family: "opus", primary: false },
+    { id: "claude-sonnet-5-6", label: "Sonnet 5.6 (ID)", family: "sonnet", primary: false },
     { id: "claude-opus-5-5", label: "Opus 5.5 (ID)", family: "opus", primary: false },
     { id: "claude-sonnet-5-5", label: "Sonnet 5.5 (ID)", family: "sonnet", primary: false },
     { id: "claude-fable-5-2", label: "Fable 5.2 (ID)", family: "fable", primary: false },
@@ -302,6 +311,10 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
   const requestIdRef = useRef<string | null>(null);
   const resumeDirRef = useRef<{ sessionId: string; cwd: string } | null>(null);
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+  activeSessionIdRef.current = activeSessionId;
+  const contextCacheRef = useRef<Map<string, Usage>>(new Map());
+  const contextReqSeqRef = useRef(0);
   const streamingTextRef = useRef("");
   const sessionLoadSeqRef = useRef(0);
   const activePrefsRef = useRef<SessionPrefs>({ model, effort, permissionMode });
@@ -633,6 +646,89 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     [profileId, notify],
   );
 
+  const refreshContextUsage = useCallback(
+    async (opts?: {
+      sessionId?: string | null;
+      threshold?: number;
+      modelOverride?: string;
+      silent?: boolean;
+    }) => {
+      const sid = opts?.sessionId !== undefined ? opts.sessionId : activeSessionIdRef.current;
+      if (!profileId || !sid) return;
+      const seq = ++contextReqSeqRef.current;
+      setRefreshingContext(true);
+      try {
+        const effectiveThreshold = normalizeCompactWindow(
+          opts?.threshold !== undefined ? opts.threshold : activePrefsRef.current.compactWindow,
+        );
+        const effectiveModel = opts?.modelOverride ?? activePrefsRef.current.model ?? "auto";
+        const data = await invoke<{
+          ok?: boolean;
+          context_usage?: unknown;
+          raw_text?: string | null;
+        }>("vm_agent_context_usage", {
+          profileId,
+          sessionId: sid,
+          cwd: resumeDirRef.current?.sessionId === sid ? resumeDirRef.current.cwd : undefined,
+          model: effectiveModel,
+          autoCompactWindow: effectiveThreshold || undefined,
+        });
+        if (seq !== contextReqSeqRef.current || activeSessionIdRef.current !== sid) return;
+        const report = contextReport(data.context_usage);
+        if (report) {
+          setContextUsage((prev) => {
+            const merged = { ...report, capacity: prev?.capacity };
+            contextCacheRef.current.set(sid, merged);
+            return merged;
+          });
+          return;
+        }
+        if (typeof data.raw_text === "string" && data.raw_text.trim()) {
+          const parsed = parseLocalCommandStdout(data.raw_text);
+          if (parsed?.usage) {
+            setContextUsage((prev) => {
+              const merged = { ...parsed.usage!, capacity: prev?.capacity };
+              contextCacheRef.current.set(sid, merged);
+              return merged;
+            });
+            return;
+          }
+        }
+        if (!opts?.silent) {
+          notify("当前 Claude Code CLI 未返回结构化上下文明细", true);
+        }
+      } catch (err) {
+        if (seq !== contextReqSeqRef.current) return;
+        if (!opts?.silent) {
+          notify(`刷新上下文明细失败: ${String(err)}`, true);
+        }
+      } finally {
+        if (seq === contextReqSeqRef.current) {
+          setRefreshingContext(false);
+        }
+      }
+    },
+    [profileId, notify],
+  );
+
+  useEffect(() => {
+    if (!archivedToast) return;
+    if (archivedToast.remainingSec <= 0) {
+      setArchivedToast(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setArchivedToast((prev) =>
+        prev
+          ? prev.remainingSec <= 1
+            ? null
+            : { ...prev, remainingSec: prev.remainingSec - 1 }
+          : null,
+      );
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [archivedToast]);
+
   useEffect(() => {
     if (profileDeleted) return;
     void refreshSessions();
@@ -718,11 +814,14 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
   const resetConversation = useCallback(() => {
     sessionLoadSeqRef.current += 1;
+    contextReqSeqRef.current += 1;
     requestIdRef.current = null;
     resumeDirRef.current = null;
+    activeSessionIdRef.current = null;
     streamingTextRef.current = "";
     setActiveSessionId(null);
     setContextUsage(null);
+    setRefreshingContext(false);
     setCompactWindow(0);
     setActiveSessionTitle("");
     setActiveTab("chat");
@@ -859,11 +958,15 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         if (seq !== sessionLoadSeqRef.current) return;
         const resolvedSessionId = data.session_id || sessionId;
         resumeDirRef.current = { sessionId: resolvedSessionId, cwd: data.cwd };
+        activeSessionIdRef.current = resolvedSessionId;
         setActiveSessionId(resolvedSessionId);
         setActiveSessionTitle(sessionMeta.titles[resolvedSessionId] || title || "");
         const savedPrefs = sessionMeta.sessionPrefs[resolvedSessionId];
-        setContextUsage(lastInput(data.last_usage));
-        setCompactWindow(normalizeCompactWindow(savedPrefs?.compactWindow));
+        const cachedCtx = contextCacheRef.current.get(resolvedSessionId);
+        const restoredThreshold = normalizeCompactWindow(savedPrefs?.compactWindow);
+        setContextUsage(cachedCtx ?? lastInput(data.last_usage));
+        setCompactWindow(restoredThreshold);
+        const restoredModel = savedPrefs?.model || sessionMeta.defaultPrefs.model || "auto";
         if (savedPrefs) {
           if (savedPrefs.model) setModel(savedPrefs.model);
           if (savedPrefs.effort) setEffort(savedPrefs.effort);
@@ -884,6 +987,12 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         setStreamingLabel("");
         setDroppedAttachments([]);
         setConversationKey((k) => k + 1);
+        void refreshContextUsage({
+          sessionId: resolvedSessionId,
+          threshold: restoredThreshold,
+          modelOverride: restoredModel,
+          silent: true,
+        });
         if (sessionMeta.unread[resolvedSessionId]) {
           updateSessionMeta((prev) => {
             const unread = { ...prev.unread };
@@ -906,6 +1015,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       sessionMeta.sessionPrefs,
       sessionMeta.defaultPrefs,
       updateSessionMeta,
+      refreshContextUsage,
     ],
   );
 
@@ -929,6 +1039,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         setContextUsage(null);
       }
       if (type === "system" && typeof event.session_id === "string") {
+        activeSessionIdRef.current = event.session_id;
         setActiveSessionId(event.session_id);
         persistSessionPrefs(activePrefsRef.current, event.session_id);
         return;
@@ -1106,6 +1217,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
           });
         }
         if (typeof event.session_id === "string") {
+          activeSessionIdRef.current = event.session_id;
           setActiveSessionId(event.session_id);
           persistSessionPrefs(activePrefsRef.current, event.session_id);
         }
@@ -1162,9 +1274,16 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         setStreamingLabel("");
         setStreaming(false);
         void refreshSessions();
+        void refreshAccountUsage(true, true);
+        if (activeSessionIdRef.current) {
+          void refreshContextUsage({
+            sessionId: activeSessionIdRef.current,
+            silent: true,
+          });
+        }
       }
     },
-    [appendItem, refreshSessions, persistSessionPrefs],
+    [appendItem, refreshSessions, refreshAccountUsage, refreshContextUsage, persistSessionPrefs],
   );
 
   useEffect(() => {
@@ -1239,11 +1358,16 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         picked;
       setSelectedDir(canonicalDir);
       newSession();
-      notify("已授权项目目录（如 VM 已运行，新建目录需重启 VM 生效）");
+      const addedName = canonicalDir.split(/[/\\]/).filter(Boolean).pop() ?? canonicalDir;
+      notify(
+        runtime?.vm.state === "running"
+          ? `已授权目录「${addedName}」，请重启当前虚拟机后即可在该目录中对话`
+          : `已授权项目目录「${addedName}」`,
+      );
     } catch (err) {
       notify(`添加目录失败: ${String(err)}`, true);
     }
-  }, [profile?.project_mounts, profileId, newSession, notify]);
+  }, [profile?.project_mounts, profileId, runtime?.vm.state, newSession, notify]);
 
   const confirmRemoveProject = useCallback(async () => {
     if (!pendingRemoveProject) return;
@@ -1319,6 +1443,8 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
       }
       await stopActiveRunIfAny();
       setConfirmLogout(false);
+      contextCacheRef.current.clear();
+      setArchivedToast(null);
       resetConversation();
       setSessions([]);
       setAccountUsage(null);
@@ -2697,6 +2823,17 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
                 usage: contextUsage,
                 threshold: compactWindow,
                 sessionReady: Boolean(activeSessionId),
+                refreshing: refreshingContext,
+                onOpen: () => {
+                  if (activeSessionId && !streaming) {
+                    void refreshContextUsage({ sessionId: activeSessionId, silent: true });
+                  }
+                },
+                onRefresh: () => {
+                  if (activeSessionId && !streaming) {
+                    void refreshContextUsage({ sessionId: activeSessionId, silent: false });
+                  }
+                },
                 setThreshold: tokens => {
                   const normalized = normalizeCompactWindow(tokens);
                   setCompactWindow(normalized);
@@ -2708,7 +2845,16 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
                     }
                     return { ...prev, limit: normalized > 0 ? normalized : undefined };
                   });
-                  if (activeSessionId) persistSessionPrefs({ compactWindow: normalized });
+                  if (activeSessionId) {
+                    persistSessionPrefs({ compactWindow: normalized });
+                    if (!streaming) {
+                      void refreshContextUsage({
+                        sessionId: activeSessionId,
+                        threshold: normalized,
+                        silent: true,
+                      });
+                    }
+                  }
                 },
               }}
               key={conversationKey}
@@ -2935,11 +3081,26 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
               type="button"
               onClick={() => {
                 setSessionMenu(null);
+                const nextArchived = !isArchived;
                 updateSessionMeta((prev) => ({
                   ...prev,
-                  archived: { ...prev.archived, [sid]: !isArchived },
+                  archived: { ...prev.archived, [sid]: nextArchived },
                 }));
-                notify(isArchived ? "已取消归档" : "已归档会话");
+                if (nextArchived) {
+                  const wasActive = activeSessionId === sid;
+                  if (wasActive) {
+                    void stopActiveRunIfAny().then(() => resetConversation());
+                  }
+                  setArchivedToast({
+                    sessionId: sid,
+                    title: displaySessionTitle(s),
+                    wasActive,
+                    remainingSec: 5,
+                  });
+                } else {
+                  setArchivedToast((prev) => (prev?.sessionId === sid ? null : prev));
+                  notify("已取消封存对话");
+                }
               }}
               className="w-full flex items-center justify-between rounded-xl px-3 py-2 text-left text-[#1F1E1D] hover:bg-[#F0EFEC] cursor-pointer"
             >
@@ -3276,6 +3437,54 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
                 {busyModal ? "退出中…" : "确认登出"}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {archivedToast && (
+        <div
+          role="status"
+          className="fixed bottom-5 right-5 z-[110] w-[348px] max-w-[calc(100vw-32px)] rounded-2xl border border-[#2C2C2A] bg-[#1F1F1D] text-[#F5F5F3] p-4 shadow-2xl space-y-2.5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="text-[14px] font-semibold text-white">已封存对话</div>
+              <p className="text-[12.5px] leading-relaxed text-[#B6B5B0]">
+                在侧边栏筛选中可查看已封存的对话。
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => setArchivedToast(null)}
+              className="p-1 rounded-lg text-[#9A9994] hover:bg-white/10 hover:text-white transition cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="flex items-center justify-between gap-2 pt-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                const target = archivedToast;
+                setArchivedToast(null);
+                updateSessionMeta((prev) => {
+                  const archived = { ...prev.archived };
+                  delete archived[target.sessionId];
+                  return { ...prev, archived };
+                });
+                if (target.wasActive) {
+                  void loadSession(target.sessionId, target.title);
+                }
+                notify("已复原对话");
+              }}
+              className="rounded-full bg-[#32322F] hover:bg-[#3F3F3B] border border-white/10 px-4 py-1.5 text-[12.5px] font-medium text-white transition cursor-pointer"
+            >
+              复原
+            </button>
+            <span className="text-[11.5px] text-[#8E8D88] tabular-nums">
+              {archivedToast.remainingSec} 秒后自动关闭
+            </span>
           </div>
         </div>
       )}

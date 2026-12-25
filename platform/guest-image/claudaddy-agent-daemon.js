@@ -499,6 +499,9 @@ async function handleChatStream(req, res) {
       "WebSearch",
       "TodoWrite",
       "Task",
+      "Agent",
+      "Skill",
+      "ToolSearch",
       "NotebookEdit",
       "mcp__chrome-devtools__*",
       "mcp__playwright__*",
@@ -982,6 +985,8 @@ const DEFAULT_CLAUDE_MODELS = [
   { id: "sonnet", label: "Sonnet (最新)", family: "sonnet", primary: true },
   { id: "fable", label: "Fable (最新)", family: "fable", primary: true },
   { id: "haiku", label: "Haiku (最新)", family: "haiku", primary: true },
+  { id: "claude-opus-5-6", label: "Opus 5.6", family: "opus", primary: false },
+  { id: "claude-sonnet-5-6", label: "Sonnet 5.6", family: "sonnet", primary: false },
   { id: "claude-opus-5-5", label: "Opus 5.5", family: "opus", primary: false },
   { id: "claude-sonnet-5-5", label: "Sonnet 5.5", family: "sonnet", primary: false },
   { id: "claude-fable-5-2", label: "Fable 5.2", family: "fable", primary: false },
@@ -1009,13 +1014,217 @@ function formatClaudeModelLabel(id) {
   return nums.length > 0 ? `${cap} ${nums.join(".")}` : cap;
 }
 
-function readClaudeOauthToken() {
-  const creds = readJsonFileSafe("/root/.claude/.credentials.json", null);
+const CLAUDE_CREDENTIALS_PATH = "/root/.claude/.credentials.json";
+const CLAUDE_OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const OAUTH_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+let oauthRefreshInFlight = null;
+
+function readClaudeOauthCredentials() {
+  const creds = readJsonFileSafe(CLAUDE_CREDENTIALS_PATH, null);
   const oauth = creds && creds.claudeAiOauth;
+  return oauth && typeof oauth === "object" ? oauth : null;
+}
+
+function readClaudeOauthToken() {
+  const oauth = readClaudeOauthCredentials();
   if (oauth && typeof oauth.accessToken === "string" && oauth.accessToken.trim()) {
     return oauth.accessToken.trim();
   }
   return "";
+}
+
+function shouldRefreshOauthToken(oauth, nowMs = Date.now(), forceRefresh = false) {
+  if (!oauth || typeof oauth !== "object") return false;
+  const hasRefresh = typeof oauth.refreshToken === "string" && oauth.refreshToken.trim().length > 0;
+  if (!hasRefresh) return false;
+  if (forceRefresh) return true;
+  const hasAccess = typeof oauth.accessToken === "string" && oauth.accessToken.trim().length > 0;
+  if (!hasAccess) return true;
+  const expiresAt = Number(oauth.expiresAt);
+  if (Number.isFinite(expiresAt) && expiresAt > 0) {
+    return expiresAt <= nowMs + OAUTH_REFRESH_MARGIN_MS;
+  }
+  return false;
+}
+
+function buildOauthRefreshPayload(oauth) {
+  const payload = {
+    grant_type: "refresh_token",
+    refresh_token: String(oauth.refreshToken || "").trim(),
+    client_id: CLAUDE_OAUTH_CLIENT_ID,
+  };
+  if (Array.isArray(oauth.scopes)) {
+    const joined = oauth.scopes
+      .map((s) => String(s || "").trim())
+      .filter(Boolean)
+      .join(" ");
+    if (joined) payload.scope = joined;
+  }
+  return payload;
+}
+
+function writeClaudeOauthCredentialsAtomic(updatedOauth) {
+  const current = readJsonFileSafe(CLAUDE_CREDENTIALS_PATH, {});
+  const next = current && typeof current === "object" ? { ...current } : {};
+  next.claudeAiOauth = updatedOauth;
+  const dir = path.dirname(CLAUDE_CREDENTIALS_PATH);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmpPath = `${CLAUDE_CREDENTIALS_PATH}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(tmpPath, CLAUDE_CREDENTIALS_PATH);
+}
+
+function postJsonHttp(urlStr, headers, bodyObj, timeoutMs = 12000, maxBytes = MAX_HTTP_RESPONSE_BYTES) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let deadlineTimer = null;
+    const done = (err, value) => {
+      if (settled) return;
+      settled = true;
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    let u;
+    try {
+      u = new URL(urlStr);
+    } catch (err) {
+      return done(err);
+    }
+    const payload = Buffer.from(JSON.stringify(bodyObj), "utf8");
+    const mod = u.protocol === "https:" ? require("https") : http;
+    const req = mod.request(
+      u,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "Content-Length": payload.length,
+          ...headers,
+        },
+        timeout: timeoutMs,
+      },
+      (resp) => {
+        const chunks = [];
+        let totalBytes = 0;
+        resp.on("data", (c) => {
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            const err = new Error(`HTTP response exceeded ${maxBytes} bytes`);
+            resp.destroy(err);
+            req.destroy(err);
+            done(err);
+            return;
+          }
+          chunks.push(c);
+        });
+        resp.on("error", (err) => done(err));
+        resp.on("end", () => {
+          if (settled) return;
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (resp.statusCode >= 200 && resp.statusCode < 300) {
+            try {
+              done(null, JSON.parse(text));
+            } catch (e) {
+              done(e);
+            }
+          } else {
+            const err = new Error(`HTTP ${resp.statusCode}`);
+            err.statusCode = resp.statusCode;
+            done(err);
+          }
+        });
+      },
+    );
+    deadlineTimer = setTimeout(() => {
+      const err = new Error("timeout");
+      req.destroy(err);
+      done(err);
+    }, timeoutMs);
+    if (typeof deadlineTimer.unref === "function") deadlineTimer.unref();
+
+    req.on("timeout", () => {
+      const err = new Error("timeout");
+      req.destroy(err);
+      done(err);
+    });
+    req.on("error", (err) => done(err));
+    req.end(payload);
+  });
+}
+
+async function ensureFreshOauthToken(forceRefresh = false) {
+  const oauth = readClaudeOauthCredentials();
+  if (!oauth) return "";
+  const existingToken =
+    typeof oauth.accessToken === "string" && oauth.accessToken.trim()
+      ? oauth.accessToken.trim()
+      : "";
+  if (!shouldRefreshOauthToken(oauth, Date.now(), forceRefresh)) {
+    return existingToken;
+  }
+
+  if (oauthRefreshInFlight) {
+    try {
+      const refreshed = await oauthRefreshInFlight;
+      if (refreshed) return refreshed;
+    } catch {
+      // Fall through to current token
+    }
+    return readClaudeOauthToken() || existingToken;
+  }
+
+  oauthRefreshInFlight = (async () => {
+    try {
+      const data = await postJsonHttp(
+        CLAUDE_OAUTH_TOKEN_URL,
+        { "User-Agent": "claude-code" },
+        buildOauthRefreshPayload(oauth),
+        12000,
+      );
+      const nextAccess =
+        data && typeof data.access_token === "string" ? data.access_token.trim() : "";
+      if (!nextAccess) return existingToken;
+      const nextRefresh =
+        data && typeof data.refresh_token === "string" && data.refresh_token.trim()
+          ? data.refresh_token.trim()
+          : oauth.refreshToken;
+      const expiresInSec = Number(data && data.expires_in);
+      const nextExpiresAt =
+        Number.isFinite(expiresInSec) && expiresInSec > 0
+          ? Date.now() + expiresInSec * 1000
+          : oauth.expiresAt;
+      const nextScopes =
+        data && typeof data.scope === "string" && data.scope.trim()
+          ? data.scope.trim().split(/\s+/).filter(Boolean)
+          : oauth.scopes;
+      const updatedOauth = {
+        ...oauth,
+        accessToken: nextAccess,
+        refreshToken: nextRefresh,
+        expiresAt: nextExpiresAt,
+        ...(nextScopes ? { scopes: nextScopes } : {}),
+      };
+      try {
+        writeClaudeOauthCredentialsAtomic(updatedOauth);
+      } catch {
+        // Non-fatal: still return the freshly acquired token for this request
+      }
+      return nextAccess;
+    } catch {
+      return existingToken;
+    }
+  })().finally(() => {
+    oauthRefreshInFlight = null;
+  });
+
+  return oauthRefreshInFlight;
 }
 
 function fetchJsonHttp(urlStr, headers, timeoutMs = 8000, maxBytes = MAX_HTTP_RESPONSE_BYTES) {
@@ -1068,7 +1277,9 @@ function fetchJsonHttp(urlStr, headers, timeoutMs = 8000, maxBytes = MAX_HTTP_RE
               done(e);
             }
           } else {
-            done(new Error(`HTTP ${resp.statusCode}`));
+            const err = new Error(`HTTP ${resp.statusCode}`);
+            err.statusCode = resp.statusCode;
+            done(err);
           }
         });
       },
@@ -1094,46 +1305,60 @@ async function listAvailableModels() {
   const env = statusMod.loadRuntimeEnv();
   const baseUrl = String(env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
   const apiKey = String(env.ANTHROPIC_API_KEY || "").trim();
-  const oauthToken = readClaudeOauthToken();
+  let oauthToken = apiKey ? "" : await ensureFreshOauthToken(false);
 
   let apiModels = [];
   let source = "default";
 
-  const headers = {
-    "anthropic-version": "2023-06-01",
-    Accept: "application/json",
+  const makeHeaders = (token) => {
+    const h = {
+      "anthropic-version": "2023-06-01",
+      Accept: "application/json",
+    };
+    if (apiKey) {
+      h["x-api-key"] = apiKey;
+    } else if (token) {
+      h.Authorization = `Bearer ${token}`;
+      h["anthropic-beta"] = "oauth-2025-04-20";
+    }
+    return h;
   };
-  if (apiKey) {
-    headers["x-api-key"] = apiKey;
-  } else if (oauthToken) {
-    headers.Authorization = `Bearer ${oauthToken}`;
-    headers["anthropic-beta"] = "oauth-2025-04-20";
-  }
 
   if (apiKey || oauthToken) {
+    let data = null;
     try {
-      const data = await fetchJsonHttp(`${baseUrl}/v1/models?limit=100`, headers, 7000);
-      if (data && Array.isArray(data.data)) {
-        apiModels = data.data
-          .map((item) => {
-            const id = String(item.id || "").trim();
-            if (!id) return null;
-            const rawDisplay =
-              typeof item.display_name === "string" && item.display_name.trim()
-                ? item.display_name.replace(/^Claude\s+/i, "").trim()
-                : formatClaudeModelLabel(id);
-            const familyMatch = id.toLowerCase().match(/^claude-([a-z]+)/);
-            return {
-              id,
-              label: rawDisplay || formatClaudeModelLabel(id),
-              family: familyMatch ? familyMatch[1] : "other",
-            };
-          })
-          .filter(Boolean);
-        if (apiModels.length > 0) source = "api";
+      data = await fetchJsonHttp(`${baseUrl}/v1/models?limit=100`, makeHeaders(oauthToken), 7000);
+    } catch (err) {
+      if (!apiKey && err && err.statusCode === 401) {
+        const refreshed = await ensureFreshOauthToken(true);
+        if (refreshed && refreshed !== oauthToken) {
+          oauthToken = refreshed;
+          try {
+            data = await fetchJsonHttp(`${baseUrl}/v1/models?limit=100`, makeHeaders(oauthToken), 7000);
+          } catch {
+            // Fall through to curated defaults
+          }
+        }
       }
-    } catch {
-      // Fallback to curated latest aliases + known IDs below
+    }
+    if (data && Array.isArray(data.data)) {
+      apiModels = data.data
+        .map((item) => {
+          const id = String(item.id || "").trim();
+          if (!id) return null;
+          const rawDisplay =
+            typeof item.display_name === "string" && item.display_name.trim()
+              ? item.display_name.replace(/^Claude\s+/i, "").trim()
+              : formatClaudeModelLabel(id);
+          const familyMatch = id.toLowerCase().match(/^claude-([a-z]+)/);
+          return {
+            id,
+            label: rawDisplay || formatClaudeModelLabel(id),
+            family: familyMatch ? familyMatch[1] : "other",
+          };
+        })
+        .filter(Boolean);
+      if (apiModels.length > 0) source = "api";
     }
   }
 
@@ -1165,8 +1390,8 @@ async function listAvailableModels() {
   return {
     source,
     models: [
-      { id: "opus", label: "Opus 5.5", family: "opus", primary: true },
-      { id: "sonnet", label: "Sonnet 5.5", family: "sonnet", primary: true },
+      { id: "opus", label: "Opus 5.6", family: "opus", primary: true },
+      { id: "sonnet", label: "Sonnet 5.6", family: "sonnet", primary: true },
       { id: "fable", label: "Fable 5.2", family: "fable", primary: true },
       { id: "haiku", label: "Haiku 5.5", family: "haiku", primary: true },
       ...DEFAULT_CLAUDE_MODELS.slice(4),
@@ -1192,7 +1417,7 @@ async function fetchAccountUsage(force = false) {
   if (!force && cachedUsage && now - cachedUsageAt < 30000) {
     return cachedUsage;
   }
-  const oauthToken = readClaudeOauthToken();
+  let oauthToken = await ensureFreshOauthToken(false);
   if (!oauthToken) {
     return {
       available: false,
@@ -1202,15 +1427,30 @@ async function fetchAccountUsage(force = false) {
   }
   const env = statusMod.loadRuntimeEnv();
   const baseUrl = String(env.ANTHROPIC_BASE_URL || "https://api.anthropic.com").replace(/\/+$/, "");
-  const headers = {
-    Authorization: `Bearer ${oauthToken}`,
+  const makeHeaders = (token) => ({
+    Authorization: `Bearer ${token}`,
     "anthropic-beta": "oauth-2025-04-20",
     "anthropic-version": "2023-06-01",
     Accept: "application/json",
     "User-Agent": "claude-code",
-  };
+  });
   try {
-    const data = await fetchJsonHttp(`${baseUrl}/api/oauth/usage`, headers, 8000);
+    let data;
+    try {
+      data = await fetchJsonHttp(`${baseUrl}/api/oauth/usage`, makeHeaders(oauthToken), 8000);
+    } catch (err) {
+      if (err && err.statusCode === 401) {
+        const refreshed = await ensureFreshOauthToken(true);
+        if (refreshed && refreshed !== oauthToken) {
+          oauthToken = refreshed;
+          data = await fetchJsonHttp(`${baseUrl}/api/oauth/usage`, makeHeaders(oauthToken), 8000);
+        } else {
+          throw err;
+        }
+      } else {
+        throw err;
+      }
+    }
     const result = {
       available: true,
       five_hour: normalizeUsageWindow(data && data.five_hour),
@@ -1229,6 +1469,176 @@ async function fetchAccountUsage(force = false) {
       fetched_at_ms: now,
     };
   }
+}
+
+const inFlightContextRequests = new Map();
+
+function runSilentContextProbe({ sessionId, cwd, model, autoCompactWindow }) {
+  const key = `${sessionId}::${model || "auto"}::${autoCompactWindow ?? 0}`;
+  const existing = inFlightContextRequests.get(key);
+  if (existing) return existing;
+
+  const promise = new Promise((resolve, reject) => {
+    const env = statusMod.loadRuntimeEnv();
+    const compactArgs = compactSettingsArgs(autoCompactWindow);
+    if (!compactArgs || !applyCompactWindowEnv(env, autoCompactWindow)) {
+      return reject(new Error("invalid auto compact window"));
+    }
+    const args = [
+      "-p",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      ...compactArgs,
+      "--resume",
+      sessionId,
+    ];
+    if (typeof model === "string" && model.trim() && model !== "auto") {
+      const m = model.trim();
+      if (m.startsWith("-") || /[\r\n\0]/.test(m)) {
+        return reject(new Error("invalid model"));
+      }
+      args.push("--model", m);
+    }
+
+    const child = spawn("claude", args, { cwd, env, detached: true });
+    let settled = false;
+    let stdoutBuf = "";
+    let contextUsage = null;
+    let rawText = null;
+    let stderrText = "";
+    const stdoutDec = new StringDecoder("utf8");
+    const stderrDec = new StringDecoder("utf8");
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const killChild = () => {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore
+        }
+      }
+      const hard = setTimeout(() => {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Ignore
+          }
+        }
+      }, 1500);
+      if (typeof hard.unref === "function") hard.unref();
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      killChild();
+      finish(new Error("获取上下文明细超时"));
+    }, 18000);
+    if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+
+    const processLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let ev;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (ev.type === "assistant" && !ev.parent_tool_use_id) {
+        if (ev.context_usage && typeof ev.context_usage === "object") {
+          contextUsage = ev.context_usage;
+        }
+        const blocks = Array.isArray(ev.message?.content) ? ev.message.content : [];
+        const text = blocks
+          .filter((b) => b && b.type === "text" && typeof b.text === "string")
+          .map((b) => b.text)
+          .join("\n")
+          .trim();
+        if (text) rawText = text;
+      } else if (ev.type === "user" && typeof ev.message?.content === "string") {
+        const text = ev.message.content.trim();
+        if (text.includes("<local-command-stdout>")) {
+          rawText = text;
+        }
+      }
+    };
+
+    if (child.stdin) {
+      child.stdin.on("error", () => {});
+      try {
+        child.stdin.end("/context");
+      } catch {
+        // Ignore
+      }
+    }
+    if (child.stdout) {
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += stdoutDec.write(chunk);
+        let nl = stdoutBuf.indexOf("\n");
+        while (nl !== -1) {
+          processLine(stdoutBuf.slice(0, nl));
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          nl = stdoutBuf.indexOf("\n");
+        }
+      });
+    }
+    if (child.stderr) {
+      child.stderr.on("data", (chunk) => {
+        if (stderrText.length < 4096) {
+          stderrText += stderrDec.write(chunk);
+        }
+      });
+    }
+    child.on("error", (err) => finish(err));
+    child.on("close", (code) => {
+      stdoutBuf += stdoutDec.end();
+      if (stdoutBuf.trim()) processLine(stdoutBuf);
+      if (contextUsage || rawText) {
+        finish(null, { ok: true, context_usage: contextUsage, raw_text: rawText });
+      } else {
+        finish(
+          new Error(
+            stripAnsi(stderrText).trim() || `获取上下文明细失败（退出码 ${code ?? -1}）`,
+          ),
+        );
+      }
+    });
+  }).finally(() => {
+    inFlightContextRequests.delete(key);
+  });
+
+  inFlightContextRequests.set(key, promise);
+  return promise;
+}
+
+async function handleContextUsage(req, res) {
+  const body = await readJsonBody(req);
+  const sessionId = typeof body.session_id === "string" ? body.session_id.trim() : "";
+  if (!sessionId) return sendJson(res, 400, { error: "missing session_id" });
+  const transcript = sessionsMod.loadSessionTranscript(sessionId);
+  if (!transcript) return sendJson(res, 404, { error: "找不到对应会话" });
+  const cwdRes = resolveSafeCwd(transcript.cwd || body.cwd, { enforceMountedRoots: true });
+  if (!cwdRes.ok) return sendJson(res, 409, { error: cwdRes.error });
+  const result = await runSilentContextProbe({
+    sessionId,
+    cwd: cwdRes.cwd,
+    model: body.model,
+    autoCompactWindow: body.auto_compact_window,
+  });
+  return sendJson(res, 200, result);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1358,6 +1768,9 @@ const server = http.createServer(async (req, res) => {
       }
       return sendJson(res, 200, { ok: true });
     }
+    if (req.method === "POST" && pathname === "/v1/context") {
+      return await handleContextUsage(req, res);
+    }
     if (req.method === "POST" && pathname === "/v1/chat/stream") {
       return await handleChatStream(req, res);
     }
@@ -1420,6 +1833,8 @@ if (require.main === module) {
 module.exports = {
   compactSettingsArgs,
   applyCompactWindowEnv,
+  shouldRefreshOauthToken,
+  buildOauthRefreshPayload,
   loadAuthToken,
   isAuthTokenConfigured,
   timingSafeBearerMatch,

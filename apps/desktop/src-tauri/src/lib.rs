@@ -1024,6 +1024,7 @@ pub fn run() {
             vm_agent_plugin_cli,
             vm_agent_chat_send,
             vm_agent_chat_abort,
+            vm_agent_context_usage,
             vm_browser_connect,
             vm_browser_disconnect,
             vm_browser_list_tabs,
