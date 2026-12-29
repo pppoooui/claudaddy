@@ -14,7 +14,18 @@ export interface DeviceFingerprintConfig {
   device_scale_factor: number;
 }
 
+export interface CliPrivacy {
+  disable_telemetry: boolean;
+  disable_error_reporting: boolean;
+  disable_feedback_survey: boolean;
+  disable_feedback_command: boolean;
+  disable_bug_command: boolean;
+  disable_nonessential_traffic: boolean;
+}
+
 export interface ProfileView {
+  cli_privacy: CliPrivacy;
+  read_only_dirs: string[];
   id: string;
   name: string;
   proxy_bind_host: string;
@@ -38,7 +49,7 @@ export interface ProfileView {
   last_ip_isp?: string | null;
   last_ip_is_isp?: boolean | null;
   shared_dirs: string[];
-  project_mounts: { host_path: string; guest_path: string; guest_name: string }[];
+  project_mounts: { host_path: string; guest_path: string; guest_name: string; read_only: boolean }[];
   vm_cpus: number;
   utc_plus_eight: boolean;
   vm_memory_mb: number;
@@ -71,6 +82,7 @@ export interface BaseImageStatus {
 }
 
 export interface BootstrapState {
+  log_retention_days: number;
   app_version: string;
   host_os: string;
   host_arch: string;
@@ -144,6 +156,7 @@ export interface ChromiumStatus {
 
 export interface ProfileRuntimeStatus {
   mounts_pending_restart: boolean;
+  mount_change: "added" | "restricted" | "writable" | null;
   profile_id: string;
   proxy_running: boolean;
   proxy_url: string;

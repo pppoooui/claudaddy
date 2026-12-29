@@ -861,18 +861,6 @@ async fn save_static_proxy_settings(
         .load_profile(&input.profile_id)
         .map_err(|e| e.to_string())?;
 
-    if (!input.enabled || !input.kill_switch)
-        && state
-            .store
-            .paths()
-            .profile_vm_dir(&current.id)
-            .join("official-display")
-            .exists()
-        && state.vm_backend.host_agent_endpoint(&current.id).await.is_some()
-    {
-        return Err("此 VM 已使用官方桌面，请先停止 VM 再关闭代理或断线阻断".into());
-    }
-
     // Resolve incoming proxy spec from either opaque subscription_node_id or explicit raw_spec
     let incoming_spec: Option<String> = if let Some(node_id) = input
         .subscription_node_id
@@ -1033,72 +1021,17 @@ fn merge_probe_result(
 
 fn validate_project_dir_path(dir_path: &str, data_dir: &Path) -> Result<String, String> {
     let path = PathBuf::from(dir_path);
+    if path.components().any(|part| part == Component::ParentDir) {
+        return Err("共享目录路径不能包含 '..'".into());
+    }
     if !path.is_dir() {
         return Err(format!("所选路径不是有效文件夹: {}", path.display()));
     }
     let canon = std::fs::canonicalize(&path)
         .map_err(|e| format!("无法规范化项目目录路径: {e}"))?;
 
-    // Reject filesystem root
-    if canon.parent().is_none() {
-        return Err("安全拦截：禁止将系统根目录挂载到隔离虚拟机".into());
-    }
-
-    // Reject dangerous exact roots
-    let blocked_exact = [
-        Path::new("/"),
-        Path::new("/private"),
-        Path::new("/var"),
-        Path::new("/private/var"),
-        Path::new("/Volumes"),
-    ];
-    if blocked_exact.iter().any(|p| canon == *p) {
-        return Err("安全拦截：禁止挂载系统关键目录或卷根路径".into());
-    }
-
-    // Reject system directories and their descendants
-    let blocked_prefixes = [
-        Path::new("/System"),
-        Path::new("/Library"),
-        Path::new("/Applications"),
-        Path::new("/usr"),
-        Path::new("/bin"),
-        Path::new("/sbin"),
-        Path::new("/etc"),
-        Path::new("/private/etc"),
-        Path::new("/var/root"),
-        Path::new("/private/var/root"),
-        Path::new("/var/db"),
-        Path::new("/private/var/db"),
-        Path::new("/var/log"),
-        Path::new("/private/var/log"),
-        Path::new("/var/run"),
-        Path::new("/private/var/run"),
-        Path::new("/var/audit"),
-        Path::new("/private/var/audit"),
-        Path::new("/var/vm"),
-        Path::new("/private/var/vm"),
-    ];
-    if blocked_prefixes
-        .iter()
-        .any(|p| canon == *p || canon.starts_with(p))
-    {
-        return Err("安全拦截：禁止将系统目录挂载到隔离虚拟机".into());
-    }
-
-    // Reject $HOME itself and sensitive user credential/library directories
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
-        if canon == home_canon {
-            return Err("安全拦截：禁止将整个用户主目录 ($HOME) 挂载到隔离虚拟机，请选择具体项目文件夹".into());
-        }
-        for rel in [".ssh", ".gnupg", ".aws", ".kube", "Library"] {
-            let blocked = home_canon.join(rel);
-            let blocked_canon = std::fs::canonicalize(&blocked).unwrap_or(blocked);
-            if canon == blocked_canon || canon.starts_with(&blocked_canon) {
-                return Err(format!("安全拦截：禁止将敏感目录 (~/{rel}) 挂载到隔离虚拟机"));
-            }
-        }
+    if !path.is_absolute() || PathBuf::from_iter(path.components()).is_symlink() || sensitive::blocked(&canon) {
+        return Err("禁止共享符号链接、系统或敏感目录".into());
     }
 
     // Reject any ancestor or descendant of Claudaddy's own data_dir
@@ -1116,19 +1049,38 @@ async fn add_project_dir(
     state: State<'_, AppState>,
     profile_id: String,
     dir_path: String,
+    read_only: Option<bool>,
+    existing: Option<bool>,
 ) -> Result<ProfileView, String> {
     require_main_or_workspace(&window)?;
+    let _guard = state.lock_vm(&profile_id).await;
     let canonical = validate_project_dir_path(&dir_path, state.store.paths().data_dir())?;
 
     let profile = state
         .store
         .update_profile(&profile_id, |p| {
+            if existing == Some(true) && !p.vm.shared_dirs.contains(&canonical) {
+                return Err(std::io::Error::other("目录已撤销，请重新选择").into());
+            }
+            // A writable ancestor could bypass a narrower read-only grant.
+            for dir in &p.vm.shared_dirs {
+                if dir != &canonical && (Path::new(dir).starts_with(&canonical) || Path::new(&canonical).starts_with(dir))
+                    && (read_only == Some(true) || p.vm.read_only_dirs.contains(dir)) {
+                    return Err(std::io::Error::other("只读目录不能和其他共享目录嵌套，请先移除重叠授权").into());
+                }
+            }
+            if let Some(ro) = read_only {
+                p.vm.read_only_dirs.retain(|d| d != &canonical);
+                if ro { p.vm.read_only_dirs.push(canonical.clone()); }
+            }
             if !p.vm.shared_dirs.contains(&canonical) {
                 p.vm.shared_dirs.push(canonical.clone());
             }
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+    state.vm_backend.update_mounts(&profile.id, &build_profile_mounts(&profile)).await;
+    let _ = window.emit("profile-updated", &profile.id);
     let running = state.proxies.lock().await.contains_key(&profile.id);
     Ok(state.build_profile_view(&profile, running))
 }
@@ -1141,6 +1093,7 @@ async fn remove_project_dir(
     dir_path: String,
 ) -> Result<ProfileView, String> {
     require_main_or_workspace(&window)?;
+    let _guard = state.lock_vm(&profile_id).await;
     let target_canon = std::fs::canonicalize(&dir_path).ok();
     let profile = state
         .store
@@ -1160,6 +1113,8 @@ async fn remove_project_dir(
             Ok(())
         })
         .map_err(|e| e.to_string())?;
+    state.vm_backend.update_mounts(&profile.id, &build_profile_mounts(&profile)).await;
+    let _ = window.emit("profile-updated", &profile.id);
     let running = state.proxies.lock().await.contains_key(&profile.id);
     Ok(state.build_profile_view(&profile, running))
 }
@@ -1237,8 +1192,8 @@ async fn get_profile_runtime_status(
 
     let agent_ep = state.vm_backend.host_agent_endpoint(&profile_id).await;
     let cdp_fut = async {
-        if let Some(cdp_port) = vm.chromium_cdp_port {
-            probe_chromium_cdp(&format!("http://127.0.0.1:{cdp_port}")).await
+        if let Some((cdp_port, token)) = state.vm_backend.cdp_endpoint(&profile_id).await {
+            probe_chromium_cdp(&format!("http://127.0.0.1:{cdp_port}"), &token).await
         } else {
             ChromiumStatus {
                 available: false,
@@ -1292,9 +1247,11 @@ async fn get_profile_runtime_status(
         build_guest_mcp_config("http://127.0.0.1:9222", profile.vm.apple_bridge_enabled);
 
     let active = state.vm_backend.active_mounts(&profile_id).await;
-    let mounts_pending_restart = mounts_pending_restart(active.as_deref(), &profile.vm.resolved_project_mounts());
+    let configured = profile.vm.resolved_project_mounts();
+    let mounts_pending_restart = mounts_pending_restart(active.as_deref(), &configured);
     Ok(ProfileRuntimeStatus {
         mounts_pending_restart,
+        mount_change: active.as_deref().and_then(|old| mount_change(old, &configured)),
         profile_id,
         proxy_running,
         proxy_url,
@@ -1311,5 +1268,24 @@ fn mounts_pending_restart(
     active: Option<&[claudaddy_core::ResolvedProjectMount]>,
     configured: &[claudaddy_core::ResolvedProjectMount],
 ) -> bool {
-    active.is_some_and(|mounted| mounted != configured)
+    active.is_some_and(|mounted| mount_change(mounted, configured).is_some())
+}
+
+fn mount_change(
+    active: &[claudaddy_core::ResolvedProjectMount],
+    configured: &[claudaddy_core::ResolvedProjectMount],
+) -> Option<&'static str> {
+    let mut change = (configured.len() > active.len()).then_some("added");
+    for mounted in active {
+        let Some(next) = configured.iter().find(|m|
+            m.host_path == mounted.host_path && m.guest_path == mounted.guest_path
+        ) else { return Some("restricted"); };
+        if !mounted.read_only && next.read_only {
+            return Some("restricted");
+        }
+        if mounted.read_only && !next.read_only {
+            change = Some("writable");
+        }
+    }
+    change
 }

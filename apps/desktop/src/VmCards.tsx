@@ -90,7 +90,7 @@ export function VmCards({ boot, runtimeMap, setOauthUrl, setOauthModalMode, setS
                 ? `住宅 / ISP IP 已启用 (${p.last_exit_ip ?? p.static_proxy_preview}${p.last_ip_isp ? ` · ${p.last_ip_isp}` : ""})`
                 : p.last_ip_is_isp === false
                   ? `服务器 / 机房 IP 已启用 (${p.last_exit_ip ?? p.static_proxy_preview}${p.last_ip_isp ? ` · ${p.last_ip_isp}` : ""})`
-                  : `代理节点已启用 (${p.last_exit_ip ?? p.static_proxy_preview}，点击测速确认是否住宅 ISP)`
+                  : `代理节点已启用 (${p.last_exit_ip ?? p.static_proxy_preview}，IP 类型未确认)`
               : pDirectMode
                 ? "已二次确认本机网络直连"
                 : "尚未选择联网方式（点击设置静态/服务器 IP 或本机直连）",

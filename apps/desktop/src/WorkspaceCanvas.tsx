@@ -9,7 +9,7 @@ import type {
 import type { WorkspaceState } from "./useWorkspaceState";
 
 type Props = Pick<WorkspaceState,
-  "selectedDir" | "sidebarOpen" | "setSidebarOpen"
+  "runtime" | "selectedDir" | "sidebarOpen" | "setSidebarOpen"
   | "viewMode" | "setViewMode" | "terminalTarget" | "setTerminalTarget"
   | "lightTerminal" | "launchNonce" | "agentStatus"
   | "chatItems" | "chatTodos" | "streamingText" | "streamingThinking"
@@ -38,7 +38,7 @@ type Props = Pick<WorkspaceState,
   activeVmTaggedLabel: string;
 };
 
-export function WorkspaceCanvas({ boot, selectedDir, handleSelectDirectory, sidebarOpen, setSidebarOpen, viewMode, setViewMode,
+export function WorkspaceCanvas({ boot, runtime, selectedDir, handleSelectDirectory, sidebarOpen, setSidebarOpen, viewMode, setViewMode,
   terminalTarget, setTerminalTarget, lightTerminal, launchNonce, agentStatus,
   chatItems, chatTodos, streamingText, streamingThinking, chatStreaming, streamingLabel, chatModel,
   setChatModel, chatPermMode, setChatPermMode, installingClaude, installClaudeLog, loginInProgress,
@@ -172,6 +172,7 @@ export function WorkspaceCanvas({ boot, selectedDir, handleSelectDirectory, side
         />
       ) : (
         <DockableTerminal
+          mountsPendingRestart={runtime?.profile_id === activeProfile.id && runtime.mounts_pending_restart}
           key={activeProfile.id}
           profileId={activeProfile.id}
           profileName={activeVmLabel}

@@ -19,6 +19,15 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { confirm as confirmRisk } from "@tauri-apps/plugin-dialog";
+
+function permissionHint(name: string, transport: string) {
+  if (transport !== "stdio") return "外部网络 · 工具参数可能发往第三方";
+  if (name === "claudaddy-apple-bridge") return "宿主机工具桥接 · 在读写目录运行开发工具";
+  if (["playwright","chrome-devtools"].includes(name)) return "隔离浏览器 · 可操作已登录页面";
+  return "VM 工作区 · 进程可能读取共享文件并访问网络";
+}
+
 interface McpServerItem {
   name: string;
   enabled: boolean;
@@ -242,6 +251,8 @@ export function OfficialPluginsView({
   }, [loadPlugins]);
 
   const handleToggleMcp = async (item: McpServerItem) => {
+    if (!item.enabled && (item.name === "claudaddy-apple-bridge" || item.transport !== "stdio") &&
+        !await confirmRisk(permissionHint(item.name,item.transport) + "。确认授权启用？", {kind:"warning"})) return;
     const targetId = profileId;
     setBusyKey(`mcp:${item.name}`);
     try {
@@ -281,6 +292,7 @@ export function OfficialPluginsView({
   };
 
   const handleAddMcp = async () => {
+    if (!await confirmRisk(permissionHint(mcpName.trim(),mcpTransport) + "。请核对服务来源，确认授权添加？", {kind:"warning"})) return;
     const targetId = profileId;
     setBusyKey("mcp:add");
     try {
@@ -563,10 +575,11 @@ export function OfficialPluginsView({
                           </span>
                           <span>·</span>
                           <span className="truncate">
-                            {item.transport === "stdio" ? "本机 MCP 服务器" : `远程 ${item.transport.toUpperCase()} MCP`}
+                            {item.transport === "stdio" ? "VM 内 MCP 服务器" : `远程 ${item.transport.toUpperCase()} MCP`}
                             {detail ? ` · ${detail}` : ""}
                           </span>
                         </div>
+                        <p className="mt-1 text-xs leading-5 text-[#855438]">{permissionHint(item.name,item.transport)}</p>
                       </div>
                     </div>
 

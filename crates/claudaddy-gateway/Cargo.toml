@@ -5,6 +5,7 @@ edition.workspace = true
 license-file.workspace = true
 
 [dependencies]
+subtle = "2"
 base64.workspace = true
 claudaddy-core.workspace = true
 libc.workspace = true

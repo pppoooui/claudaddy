@@ -47,6 +47,7 @@ pub struct PtyManager {
 }
 
 pub struct PtySpawnOptions {
+    pub privacy: claudaddy_core::profile::CliPrivacy,
     pub session_id: String,
     pub cwd: Option<String>,
     pub reuse: bool,
@@ -93,6 +94,7 @@ impl PtyManager {
 
     pub fn spawn(&self, app: AppHandle, opts: PtySpawnOptions) -> Result<String, String> {
         let PtySpawnOptions {
+            privacy,
             session_id,
             cwd,
             reuse,
@@ -140,6 +142,7 @@ impl PtyManager {
             cmd.cwd(dir);
         }
 
+        apply_pty_privacy(&mut cmd, &privacy);
         cmd.env("ANTHROPIC_BASE_URL", &proxy_url);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -314,7 +317,11 @@ impl PtyManager {
 
 /// Open macOS native Terminal.app directly in `cwd` with `ANTHROPIC_BASE_URL`
 /// exported so the user can also run 100% native system terminal alongside the embedded TUI.
-pub fn open_in_system_terminal(cwd: Option<&str>, proxy_url: &str) -> Result<(), String> {
+pub fn open_in_system_terminal(
+    cwd: Option<&str>,
+    proxy_url: &str,
+    privacy: &claudaddy_core::profile::CliPrivacy,
+) -> Result<(), String> {
     if proxy_url.chars().any(char::is_control) {
         return Err("无效的代理地址（包含非法控制字符）".into());
     }
@@ -331,8 +338,9 @@ pub fn open_in_system_terminal(cwd: Option<&str>, proxy_url: &str) -> Result<(),
             }
             _ => String::new(),
         };
+        let flags = terminal_privacy_exports(privacy);
         let cmd = format!(
-            "{cd_part}export ANTHROPIC_BASE_URL={} && echo '[Claudaddy] ANTHROPIC_BASE_URL='$ANTHROPIC_BASE_URL && (command -v claude >/dev/null 2>&1 && claude || echo '请先安装官方 Claude Code: npm i -g @anthropic-ai/claude-code')",
+            "{cd_part}{flags}export ANTHROPIC_BASE_URL={} && echo '[Claudaddy] ANTHROPIC_BASE_URL='$ANTHROPIC_BASE_URL && (command -v claude >/dev/null 2>&1 && claude || echo '请先安装官方 Claude Code: npm i -g @anthropic-ai/claude-code')",
             shell_quote(proxy_url)
         );
         let escaped = cmd.replace('\\', "\\\\").replace('"', "\\\"");
@@ -358,4 +366,54 @@ pub fn open_in_system_terminal(cwd: Option<&str>, proxy_url: &str) -> Result<(),
 #[cfg(target_os = "macos")]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn apply_pty_privacy(cmd: &mut CommandBuilder, privacy: &claudaddy_core::profile::CliPrivacy) {
+    for (key, enabled) in privacy.flags() {
+        if enabled {
+            cmd.env(key, "1");
+        } else {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn terminal_privacy_exports(privacy: &claudaddy_core::profile::CliPrivacy) -> String {
+    privacy
+        .flags()
+        .into_iter()
+        .map(|(k, on)| {
+            if on {
+                format!("export {k}=1 && ")
+            } else {
+                format!("unset {k} && ")
+            }
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn host_terminal_privacy_respects_default_and_custom_flags() {
+    use claudaddy_core::profile::CliPrivacy;
+    let custom = CliPrivacy {
+        disable_error_reporting: false,
+        disable_nonessential_traffic: true,
+        ..Default::default()
+    };
+    let mut cmd = CommandBuilder::new("/bin/sh");
+    for privacy in [CliPrivacy::default(), custom] {
+        apply_pty_privacy(&mut cmd, &privacy);
+        let exports = terminal_privacy_exports(&privacy);
+        for (key, on) in privacy.flags() {
+            assert_eq!(cmd.get_env(key), on.then(|| std::ffi::OsStr::new("1")));
+            let expected = if on {
+                format!("export {key}=1 && ")
+            } else {
+                format!("unset {key} && ")
+            };
+            assert!(exports.contains(&expected));
+        }
+    }
 }

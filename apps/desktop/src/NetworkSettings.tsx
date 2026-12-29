@@ -103,17 +103,17 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
                       : ""}
                   </span>
                 )}
-                {(probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === true ? (
+                {(probeResult ? probeResult.is_isp : activeProfile.last_ip_is_isp) === true ? (
                   <span className="inline-flex items-center gap-0.5 rounded-md bg-[#EDF7F0] border border-[#CBEAD5] px-2 py-0.5 text-[#1D7A4C] font-sans font-medium">
                     住宅 ISP
                     <Check className="w-3 h-3 stroke-[2.6]" />
                   </span>
-                ) : (probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === false ? (
+                ) : (probeResult ? probeResult.is_isp : activeProfile.last_ip_is_isp) === false ? (
                   <span className="inline-flex items-center gap-0.5 rounded-md bg-[#FFF8EB] border border-[#F2D59B] px-2 py-0.5 text-[#9A6700] font-sans font-medium">
                     服务器 IP
                     <Check className="w-3 h-3 stroke-[2.6]" />
                   </span>
-                ) : null}
+                ) : <span className="text-[#706c65]">IP 类型未确认</span>}
               </div>
             </div>
           )}
@@ -502,12 +502,12 @@ export function NetworkSettings({ settingsTab, proxyEnabled, setProxyEnabled, pr
             </div>
             <div>
               IP 类型：
-              {(probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === true ? (
+              {(probeResult ? probeResult.is_isp : activeProfile.last_ip_is_isp) === true ? (
                 <span className="text-[#1D7A4C] font-sans font-medium">住宅 / ISP IP</span>
-              ) : (probeResult?.is_isp ?? activeProfile.last_ip_is_isp) === false ? (
+              ) : (probeResult ? probeResult.is_isp : activeProfile.last_ip_is_isp) === false ? (
                 <span className="text-[#9A6700] font-sans font-medium">服务器 / 机房 IP</span>
               ) : (
-                "—"
+                "未确认"
               )}
             </div>
             <div className="truncate" title={probeResult?.isp ?? probeResult?.org ?? activeProfile.last_ip_isp ?? ""}>

@@ -5,8 +5,8 @@ if (( EUID != 0 )); then
   exit 1
 fi
 
-PLAYWRIGHT_MCP_VERSION="${PLAYWRIGHT_MCP_VERSION:-0.0.28}"
-CHROME_DEVTOOLS_MCP_VERSION="${CHROME_DEVTOOLS_MCP_VERSION:-0.1.0}"
+PLAYWRIGHT_MCP_VERSION="0.0.28"
+CHROME_DEVTOOLS_MCP_VERSION="0.1.0"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
@@ -42,20 +42,23 @@ if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.v
   hash -r
 fi
 
-npm install --global --no-audit --no-fund \
+npm install --global --prefix /usr/local --no-audit --no-fund \
   @anthropic-ai/claude-code \
   "chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}" \
   "@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}"
+test -x /usr/local/bin/chrome-devtools-mcp
+test -x /usr/local/bin/mcp-server-playwright
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 
 cat > /usr/local/bin/claudaddy-claude <<'CLAUDELAUNCHEOF'
 #!/usr/bin/env bash
 set -euo pipefail
+if [ -r /etc/profile.d/claudaddy.sh ]; then source /etc/profile.d/claudaddy.sh; fi
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
 if ! command -v claude >/dev/null 2>&1; then
   printf '\n\033[1;33m[ClauDaddy]\033[0m 隔离虚拟机、Node.js、Chromium 与 MCP 已就绪。\n'
   printf '\033[1;33m[ClauDaddy]\033[0m 首次使用需联网安装最新官方原版 Claude Code（@anthropic-ai/claude-code）…\n\n'
-  if ! npm install -g --no-audit --no-fund @anthropic-ai/claude-code; then
+  if ! npm install -g --prefix /usr/local --no-audit --no-fund @anthropic-ai/claude-code; then
     printf '\n\033[1;31m[ClauDaddy]\033[0m 官方 Claude Code 安装失败，请检查左下角「设置 → 静态住宅 IP」或网络连接后重试。\n'
     printf '可随时运行 \033[1mclaudaddy-claude\033[0m 重新安装并启动。\n\n'
     exit 1
@@ -89,6 +92,8 @@ function hasForbiddenOrigin(headerBlock) {
     const idx = lines[i].indexOf(":");
     if (idx <= 0) continue;
     const name = lines[i].slice(0, idx).trim().toLowerCase();
+    // A host credential should never reach the guest.
+    if (name === "x-claudaddy-cdp") return true;
     if (name === "origin") {
       const val = lines[i].slice(idx + 1).trim();
       if (!val || !LOOPBACK_ORIGIN_RE.test(val)) {
@@ -478,7 +483,7 @@ DPR="${CLAUDADDY_DPR:-1}"
 chmod 0644 /run/claudaddy-runtime.env
 
 if [ -f /run/claudaddy-config/env.sh ]; then
-  grep -vE '^export[[:space:]]+CLAUDADDY_AGENT_TOKEN=' /run/claudaddy-config/env.sh \
+  grep -E '^(export (PATH|ANTHROPIC_BASE_URL|TZ|LANG|LC_ALL|TERM)=|(export |unset )(DISABLE_TELEMETRY|DISABLE_ERROR_REPORTING|CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY|DISABLE_FEEDBACK_COMMAND|DISABLE_BUG_COMMAND|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)(=1)?$)' /run/claudaddy-config/env.sh \
     | sed -E "s#/opt/claudaddy-claude/bin:##g" > /etc/profile.d/claudaddy.sh
   {
     printf 'export TZ=%s\n' "$(sh_quote "${SYNC_TZ}")"
@@ -489,7 +494,7 @@ else
   {
     printf 'export PATH=%s\n' "$(sh_quote '/usr/local/bin:/usr/bin:/bin')"
     printf 'export ANTHROPIC_BASE_URL=%s\n' "$(sh_quote "http://10.200.0.1:${PROXY_PORT}")"
-    printf 'export CLAUDADDY_CDP_URL=%s\n' "$(sh_quote 'http://127.0.0.1:9222')"
+    printf '%s\n' 'export DISABLE_TELEMETRY=1' 'export DISABLE_ERROR_REPORTING=1' 'export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1' 'export DISABLE_FEEDBACK_COMMAND=1' 'export DISABLE_BUG_COMMAND=1' 
     printf 'export TZ=%s\n' "$(sh_quote "${SYNC_TZ}")"
     printf 'export LANG=%s\n' "$(sh_quote "${SAFE_LOCALE}")"
     printf 'export LC_ALL=%s\n' "$(sh_quote "${SAFE_LOCALE}")"
@@ -497,6 +502,11 @@ else
   } > /etc/profile.d/claudaddy.sh
 fi
 chmod 0644 /etc/profile.d/claudaddy.sh
+# CDP token verification occurs on the host, before TCP forwarding, including for old images.
+# Chromium's loopback endpoint stays private to VM tools.
+if [ -f /run/claudaddy-config/agent/status.js ] && command -v node >/dev/null; then
+  node -e 'require("/run/claudaddy-config/agent/status.js").syncClaudePrivacy()' || echo "Claude privacy settings unchanged" >&2
+fi
 rm -f /etc/profile.d/claudaddy-shared-claude.sh
 
 if command -v chromium >/dev/null 2>&1; then

@@ -14,12 +14,36 @@ fn validate_safe_identifier<'a>(id: &'a str, label: &str) -> Result<&'a str, Str
     Ok(trimmed)
 }
 
+async fn require_current_mounts(state: &AppState, profile_id: &str, cwd: Option<&str>) -> Result<(), String> {
+    let profile = state.store.load_profile(profile_id).map_err(|e| e.to_string())?;
+    let active = state.vm_backend.active_mounts(profile_id).await;
+    let Some(active) = active else { return Ok(()); };
+    check_mount_request(&active, &profile.vm.resolved_project_mounts(), cwd)
+}
+
+fn check_mount_request(
+    active: &[claudaddy_core::ResolvedProjectMount],
+    configured: &[claudaddy_core::ResolvedProjectMount],
+    cwd: Option<&str>,
+) -> Result<(), String> {
+    if mount_change(active, configured) == Some("restricted") {
+        return Err("共享目录权限已变更，请先重启虚拟机".into());
+    }
+    if let Some(cwd) = cwd
+        && configured.iter().any(|m| Path::new(cwd).starts_with(&m.guest_path)
+            && !active.iter().any(|old| old.guest_path == m.guest_path))
+    {
+        return Err("所选目录尚未挂载，请先重启虚拟机或选择已有目录".into());
+    }
+    Ok(())
+}
+
 fn validate_guest_cwd(cwd: &str) -> Result<(), String> {
-    if std::path::Path::new(cwd)
+    if !Path::new(cwd).starts_with("/workspace") || std::path::Path::new(cwd)
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
-        return Err("安全拦截：工作目录路径禁止包含 '..'".into());
+        return Err("安全拦截：工作目录须位于 /workspace 且不能包含 '..'".into());
     }
     Ok(())
 }
@@ -253,6 +277,7 @@ async fn vm_agent_toggle_mcp(
     enabled: bool,
 ) -> Result<serde_json::Value, String> {
     require_main_or_workspace(&window)?;
+    if enabled { require_current_mounts(&state, &profile_id, None).await?; }
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -277,6 +302,7 @@ async fn vm_agent_add_mcp(
     url: Option<String>,
 ) -> Result<serde_json::Value, String> {
     require_main_or_workspace(&window)?;
+    require_current_mounts(&state, &profile_id, None).await?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -322,6 +348,7 @@ async fn vm_agent_plugin_cli(
     target: String,
 ) -> Result<serde_json::Value, String> {
     require_main_or_workspace(&window)?;
+    require_current_mounts(&state, &profile_id, None).await?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -365,22 +392,7 @@ async fn vm_agent_chat_send(
     }
     let _ = state.ensure_proxy_started(&profile_id).await?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
-    if let Some(active) = state.vm_backend.active_mounts(&profile_id).await {
-        let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
-        let configured = profile.vm.resolved_project_mounts();
-        // Resumed sessions resolve cwd from their transcript inside the guest.
-        let stale_mount_in_use = active.iter().any(|mount| {
-            !configured.contains(mount)
-                && (session_id.is_some()
-                    || cwd.is_none()
-                    || cwd
-                        .as_deref()
-                        .is_some_and(|path| std::path::Path::new(path).starts_with(&mount.guest_path)))
-        });
-        if stale_mount_in_use {
-            return Err("所选工作目录的挂载待确认，请重启虚拟机使共享目录变更生效".into());
-        }
-    }
+    require_current_mounts(&state, &profile_id, cwd.as_deref()).await?;
     vm_agent::post_ndjson_stream(
         app,
         &state.vm_agent_streams,
@@ -418,6 +430,7 @@ async fn vm_agent_context_usage(
     if let Some(ref c) = cwd {
         validate_guest_cwd(c)?;
     }
+    require_current_mounts(&state, &profile_id, cwd.as_deref()).await?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -473,7 +486,7 @@ async fn vm_browser_connect(
         Some(ref tid) => Some(validate_safe_identifier(tid, "浏览器标签页 ID")?.to_string()),
         None => None,
     };
-    let cdp_port = state.resolve_cdp_port(&profile_id).await?;
+    let (cdp_port, cdp_token) = state.resolve_cdp_endpoint(&profile_id).await?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let mut fp = profile.fingerprint.clone();
     fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
@@ -489,7 +502,7 @@ async fn vm_browser_connect(
         .connect(
             app,
             profile_id,
-            cdp_port,
+            cdp_port, &cdp_token,
             fp,
             profile.vm.cpus,
             valid_target_id,
@@ -515,8 +528,8 @@ async fn vm_browser_list_tabs(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<Vec<CdpTargetTab>, String> {
-    let cdp_port = state.resolve_cdp_port(&profile_id).await?;
-    CdpBrowserManager::list_tabs(cdp_port).await
+    let (cdp_port, cdp_token) = state.resolve_cdp_endpoint(&profile_id).await?;
+    CdpBrowserManager::list_tabs(cdp_port, &cdp_token).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -534,7 +547,7 @@ async fn vm_browser_new_tab(
     reuse_blank: Option<bool>,
 ) -> Result<CdpTargetTab, String> {
     require_main_or_workspace(&window)?;
-    let cdp_port = state.resolve_cdp_port(&profile_id).await?;
+    let (cdp_port, cdp_token) = state.resolve_cdp_endpoint(&profile_id).await?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let mut fp = profile.fingerprint.clone();
     fp.ensure_populated(&profile.id, profile.vm.utc_plus_eight);
@@ -549,7 +562,7 @@ async fn vm_browser_new_tab(
 
     // Reuse an existing untouched about:blank tab when requested so blank tabs don't pile up
     let existing_blank_id = if reuse_blank.unwrap_or(false) {
-        CdpBrowserManager::list_tabs(cdp_port)
+        CdpBrowserManager::list_tabs(cdp_port, &cdp_token)
             .await
             .ok()
             .and_then(|tabs| {
@@ -565,7 +578,7 @@ async fn vm_browser_new_tab(
         id
     } else {
         // Create about:blank first so CDP fingerprint overrides are applied before navigating to target_url.
-        CdpBrowserManager::create_tab(cdp_port, "about:blank")
+        CdpBrowserManager::create_tab(cdp_port, &cdp_token, "about:blank")
             .await?
             .id
     };
@@ -574,7 +587,7 @@ async fn vm_browser_new_tab(
         .connect(
             app,
             profile_id,
-            cdp_port,
+            cdp_port, &cdp_token,
             fp,
             profile.vm.cpus,
             Some(tab_id),
@@ -593,8 +606,8 @@ async fn vm_browser_close_tab(
 ) -> Result<(), String> {
     require_main_or_workspace(&window)?;
     let valid_tid = validate_safe_identifier(&target_id, "浏览器标签页 ID")?;
-    let cdp_port = state.resolve_cdp_port(&profile_id).await?;
-    CdpBrowserManager::close_tab(cdp_port, valid_tid).await
+    let (cdp_port, cdp_token) = state.resolve_cdp_endpoint(&profile_id).await?;
+    CdpBrowserManager::close_tab(cdp_port, &cdp_token, valid_tid).await
 }
 
 #[tauri::command]

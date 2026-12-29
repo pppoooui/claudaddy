@@ -9,8 +9,8 @@ RAW_OUT_DIR="${1:-./dist/guest-image-arm64}"
 mkdir -p "${RAW_OUT_DIR}"
 OUT_DIR="$(cd "${RAW_OUT_DIR}" && pwd)"
 
-PLAYWRIGHT_MCP_VERSION="${PLAYWRIGHT_MCP_VERSION:-0.0.28}"
-CHROME_DEVTOOLS_MCP_VERSION="${CHROME_DEVTOOLS_MCP_VERSION:-0.1.0}"
+PLAYWRIGHT_MCP_VERSION="0.0.28"
+CHROME_DEVTOOLS_MCP_VERSION="0.1.0"
 
 echo "[ClauDaddy Image Builder] Output directory: ${OUT_DIR}"
 echo "This script builds the minimal Debian arm64 guest image (vmlinuz + initrd.img + rootfs.raw)"
@@ -91,6 +91,8 @@ function hasForbiddenOrigin(headerBlock) {
     const idx = lines[i].indexOf(":");
     if (idx <= 0) continue;
     const name = lines[i].slice(0, idx).trim().toLowerCase();
+    // Host-only credentials must be removed before forwarding to this bridge.
+    if (name === "x-claudaddy-cdp") return true;
     if (name === "origin") {
       const val = lines[i].slice(idx + 1).trim();
       if (!val || !LOOPBACK_ORIGIN_RE.test(val)) {
@@ -376,7 +378,9 @@ chroot "${MNT}" /bin/bash -c "
 
   curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   apt-get install -y --no-install-recommends nodejs
-  npm install -g --no-audit --no-fund \"@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}\" \"chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}\"
+  npm install -g --prefix /usr/local --no-audit --no-fund \"@playwright/mcp@${PLAYWRIGHT_MCP_VERSION}\" \"chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}\"
+  test -x /usr/local/bin/chrome-devtools-mcp
+  test -x /usr/local/bin/mcp-server-playwright
   apt-get clean && rm -rf /var/lib/apt/lists/*
 "
 

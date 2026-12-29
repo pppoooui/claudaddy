@@ -16,6 +16,7 @@ export function TerminalPane({
   workingDir,
   sharedDirs,
   vmRunning,
+  mountsPendingRestart,
   baseImageReady,
   bundledAvailable,
   installingAll,
@@ -94,7 +95,7 @@ export function TerminalPane({
     void invoke("vm_console_write", {
       profileId,
       data: "clear && if command -v claudaddy-claude >/dev/null 2>&1; then claudaddy-claude; else claude; fi\n",
-    }).catch(() => { });
+    }).catch((err) => onNotify(`虚拟机终端写入失败：${String(err)}`, true));
     clearVeilTimer();
     veilTimerRef.current = setTimeout(() => {
       veilTimerRef.current = null;
@@ -221,7 +222,7 @@ export function TerminalPane({
 
     const dataDispose = term.onData((data) => {
       if (targetRef.current === "vm") {
-        invoke("vm_console_write", { profileId, data }).catch(() => { });
+        invoke("vm_console_write", { profileId, data }).catch((err) => onNotify(`虚拟机终端写入失败：${String(err)}`, true));
       } else {
         invoke("pty_write", {
           sessionId: sessionIdRef.current,
@@ -397,6 +398,7 @@ export function TerminalPane({
       className={`relative flex-1 min-h-0 flex flex-col ${showEmptyLanding || lightTheme ? "bg-white" : "bg-[#181716]"
         }`}
     >
+      {vmConsoleReady && mountsPendingRestart && <ConsoleMountNotice />}
       {/* Terminal surface (kept mounted so xterm instance stays warm) */}
       <div
         ref={containerRef}
@@ -435,4 +437,10 @@ export function TerminalPane({
       )}
     </div>
   );
+}
+
+export function ConsoleMountNotice() {
+  return <div role="alert" className="bg-amber-50 px-3 py-2 text-xs text-amber-950">
+    共享目录已变更，终端仍使用原挂载。请保存工作后在虚拟机设置中重启。
+  </div>;
 }

@@ -177,8 +177,13 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
     }
     try {
       await invoke("delete_profile", { profileId: pid });
+      try {
+        for (const key of [`claudaddy_bookmarks_${pid}`, `page-language-${pid}`, `claudaddy.workspace.meta.v1.${pid}`]) {
+          localStorage.removeItem(key);
+        }
+        notify(`已删除虚拟机「${pid}」`);
+      } catch { notify("虚拟机已删除，未能清理本地窗口数据", true); }
       setShowProfileMenu(false);
-      notify(`已删除虚拟机「${pid}」`);
       await loadBootstrap();
     } catch (err) {
       notify(`删除失败: ${String(err)}`, true);
@@ -534,6 +539,7 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
           profileId: targetId,
           dirPath: picked,
         });
+        void refreshRuntime(targetId, { force: true });
         updateProfileInState(updated);
         if (currentProfile.current !== targetId) return;
         const canonicalDir =
@@ -558,6 +564,7 @@ export function useProfileActions({ currentProfile, boot, setBoot, setActiveId, 
         dirPath,
       });
       updateProfileInState(updated);
+      void refreshRuntime(targetId, {force:true});
       if (currentProfile.current === targetId && selectedDir === dirPath) {
         handleSelectDirectory(updated.shared_dirs[0] ?? null);
       }

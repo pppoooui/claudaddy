@@ -73,27 +73,52 @@ fn add_project_mitnc(
         .store
         .load_profile(&profile_id)
         .map_err(|e| e.to_string())?;
-    let root = Path::new(&host_dir);
-    if !root.is_absolute() || !root.is_dir() {
-        return Err("请重新选择已授权的项目根目录".into());
+    let root = writable_license_root(&profile, &host_dir, state.store.paths().data_dir())?;
+    create_license_file(&root, &render_mitnc(&holder, year)?)
+}
+
+fn writable_license_root(
+    profile: &ProfileConfig,
+    host_dir: &str,
+    data_dir: &Path,
+) -> Result<PathBuf, String> {
+    let canon = validate_project_dir_path(host_dir, data_dir)?;
+    if profile.vm.read_only_dirs.contains(&canon) || !profile.vm.shared_dirs.contains(&canon) {
+        return Err("请选择已授权读写的项目根目录".into());
     }
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|_| "请重新选择已授权的项目根目录".to_string())?;
-    let is_authorized = profile.vm.shared_dirs.iter().any(|allowed| {
-        Path::new(allowed)
-            .canonicalize()
-            .is_ok_and(|canon| canon == canonical_root)
-    });
-    if !is_authorized {
-        return Err("请重新选择已授权的项目根目录".into());
-    }
-    create_license_file(&canonical_root, &render_mitnc(&holder, year)?)
+    Ok(PathBuf::from(canon))
 }
 
 #[cfg(test)]
 mod project_license_tests {
     use super::*;
+
+    #[test]
+    fn readonly_aliases_cannot_create_license() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(tmp.path(), &alias).unwrap();
+        let canon = dir.canonicalize().unwrap().display().to_string();
+        let mut profile = ProfileConfig::new("license", "license", 0).unwrap();
+        profile.vm.shared_dirs.push(canon.clone());
+        assert!(writable_license_root(&profile, &canon, &data).is_ok());
+        assert!(writable_license_root(&profile, &format!("{canon}/../repo"), &data).is_err());
+        profile.vm.read_only_dirs.push(canon.clone());
+        for raw in [
+            format!("{canon}/"),
+            alias.join("repo").display().to_string(),
+        ] {
+            assert!(
+                writable_license_root(&profile, &raw, &data)
+                    .and_then(|root| create_license_file(&root, "test"))
+                    .is_err()
+            );
+            assert!(!dir.join("LICENSE").exists());
+        }
+    }
 
     #[test]
     fn license_changes_only_the_notice_and_never_overwrites() {

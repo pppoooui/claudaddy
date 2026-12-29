@@ -163,9 +163,11 @@ fi
 # Slim down redundant bulk packages (keep compact fonts-wqy-microhei ~5MB instead of 91MB fonts-noto-cjk)
 apt-get purge -y fonts-noto-cjk vim-runtime 2>/dev/null || true
 apt-get autoremove -y --purge 2>/dev/null || true
-if ! npm list -g --depth=0 @playwright/mcp chrome-devtools-mcp >/dev/null 2>&1; then
-  npm install -g @playwright/mcp chrome-devtools-mcp
+if ! npm list -g --prefix /usr/local --depth=0 @playwright/mcp@0.0.28 chrome-devtools-mcp@0.1.0 >/dev/null 2>&1; then
+  npm install -g --prefix /usr/local @playwright/mcp@0.0.28 chrome-devtools-mcp@0.1.0
 fi
+test -x /usr/local/bin/chrome-devtools-mcp
+test -x /usr/local/bin/mcp-server-playwright
 # Explicitly exclude Claude Code from the bundled DMG image so users install official latest on first run
 npm uninstall -g @anthropic-ai/claude-code 2>/dev/null || true
 rm -rf /usr/local/lib/node_modules/@anthropic-ai /usr/lib/node_modules/@anthropic-ai /usr/local/bin/claude /usr/bin/claude \
@@ -521,7 +523,7 @@ echo "=== CLAUDADDY_PROVISION_COMPLETE ==="
             verified_cdp = true;
             println!("\n[Provisioner] Guest provisioning complete! Verifying Host -> Guest Chromium CDP at 127.0.0.1:{host_cdp_port}...");
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let cdp = probe_chromium_cdp(&format!("http://127.0.0.1:{host_cdp_port}")).await;
+            let cdp = probe_chromium_cdp(&format!("http://127.0.0.1:{host_cdp_port}"),gateway.cdp_token()).await;
             println!("[Provisioner] LIVE HOST->GUEST CDP PROBE: {cdp:#?}");
             assert!(cdp.available, "Expected VM Chromium CDP to be reachable from macOS host!");
 

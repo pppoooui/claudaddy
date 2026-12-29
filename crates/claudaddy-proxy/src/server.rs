@@ -314,7 +314,10 @@ pub async fn start_profile_proxy_with_translator(
     translator: Arc<dyn Translator>,
     store: Option<ProfileStore>,
 ) -> ProxyResult<RunningProxy> {
-    let bind_addr = format!("{}:{}", profile.proxy_bind_host, profile.proxy_port);
+    if profile.proxy_bind_host != "127.0.0.1" {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "profile proxy requires 127.0.0.1").into());
+    }
+    let bind_addr = format!("127.0.0.1:{}", profile.proxy_port);
     let listener = TcpListener::bind(&bind_addr).await?;
     let listen_addr = listener.local_addr()?;
     let profile_id = profile.id.clone();

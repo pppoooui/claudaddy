@@ -78,6 +78,8 @@ function createAuthInstallHandlers({
   getAgentStatus,
   state,
   clearUsageCache = () => {},
+  accountFile = "/root/.claude.json",
+  credentialsFile = "/root/.claude/.credentials.json",
 }) {
   function cancelActiveLogin() {
     if (state.activeLoginChild) {
@@ -317,7 +319,7 @@ function createAuthInstallHandlers({
 
   async function handleAuthLogin(req, res) {
     const body = await readJsonBody(req);
-    const env = statusMod.loadRuntimeEnv();
+    const env = statusMod.loadClaudeEnv();
     statusMod.ensureOpenUrlScript();
 
     cancelActiveLogin();
@@ -458,21 +460,28 @@ function createAuthInstallHandlers({
   }
 
   async function handleAuthLogout(res) {
-    const env = statusMod.loadRuntimeEnv();
+    const env = statusMod.loadClaudeEnv();
     const logoutRes = await statusMod.execFileAsync("claude", ["auth", "logout"], env, 8000);
     let unlinkErr = null;
     try {
-      fs.unlinkSync("/root/.claude/.credentials.json");
+      if (logoutRes.ok) fs.unlinkSync(credentialsFile);
     } catch (e) {
       if (e && e.code !== "ENOENT") {
         unlinkErr = e.message || String(e);
       }
     }
+    const errParts = [];
+    if (logoutRes.ok) {
+      try {
+        clearOauthAccount(accountFile);
+      } catch {
+        errParts.push("已退出，但未能清理本地账户元数据");
+      }
+    }
     statusMod.invalidateAuthCache();
     clearUsageCache();
     const st = await getAgentStatus(true);
-    const ok = logoutRes.ok && st.auth_confirmed && !st.logged_in && !unlinkErr;
-    const errParts = [];
+    const ok = logoutRes.ok && st.auth_confirmed && !st.logged_in && !unlinkErr && !errParts.length;
     if (!logoutRes.ok) {
       const detail = (logoutRes.stderr || logoutRes.stdout || `exit ${logoutRes.code}`).trim();
       errParts.push(`claude auth logout 失败: ${detail}`);
@@ -495,7 +504,19 @@ function createAuthInstallHandlers({
   };
 }
 
+function clearOauthAccount(file) {
+  let data;
+  try {
+    if (!fs.lstatSync(file).isFile()) throw Error("unsafe account file");
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) { if (err.code === "ENOENT") return; throw err; }
+  if (!data || !Object.hasOwn(data, "oauthAccount")) return;
+  delete data.oauthAccount;
+  statusMod.writePrivateJson(file, data);
+}
+
 module.exports = {
+  clearOauthAccount,
   stripAnsi,
   writeNdjson,
   extractOauthUrl,

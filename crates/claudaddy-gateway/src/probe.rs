@@ -50,21 +50,10 @@ struct IpWhoIsConnection {
     domain: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct IpApiHostingResp {
-    status: Option<String>,
-    isp: Option<String>,
-    org: Option<String>,
-    hosting: Option<bool>,
-    proxy: Option<bool>,
-    mobile: Option<bool>,
-}
-
 const HOSTING_KEYWORDS: &[&str] = &[
     "amazon",
     "aws",
     "google cloud",
-    "google llc",
     "microsoft",
     "azure",
     "digitalocean",
@@ -89,8 +78,7 @@ const HOSTING_KEYWORDS: &[&str] = &[
     "hosting",
     "datacenter",
     "data center",
-    "cloud ",
-    " cloud",
+    "cloud",
     "vps",
     "dedicated",
     "server",
@@ -136,13 +124,19 @@ const HOSTING_KEYWORDS: &[&str] = &[
 ];
 
 fn looks_like_hosting_provider(isp: Option<&str>, org: Option<&str>, domain: Option<&str>) -> bool {
-    let combined = format!(
-        " {} {} {} ",
-        isp.unwrap_or("").to_ascii_lowercase(),
-        org.unwrap_or("").to_ascii_lowercase(),
-        domain.unwrap_or("").to_ascii_lowercase()
-    );
-    HOSTING_KEYWORDS.iter().any(|kw| combined.contains(kw))
+    [isp, org, domain].into_iter().flatten().any(|field| {
+        let field = field.to_ascii_lowercase();
+        HOSTING_KEYWORDS.iter().any(|&kw| {
+            if kw.contains('.') {
+                let domain = field.trim_end_matches('.');
+                return domain == kw || domain.strip_suffix(kw).is_some_and(|s| s.ends_with('.'));
+            }
+            field.match_indices(kw).any(|(i, _)| {
+                !field[..i].ends_with(char::is_alphanumeric)
+                    && !field[i + kw.len()..].starts_with(char::is_alphanumeric)
+            })
+        })
+    })
 }
 
 fn failed_probe(latency_ms: u64, error: String) -> ProxyProbeResult {
@@ -176,7 +170,6 @@ pub async fn probe_static_proxy(
         Err(e) => return failed_probe(start.elapsed().as_millis() as u64, e.to_string()),
     };
 
-    let custom_probe = probe_url.is_some();
     let url = probe_url.unwrap_or(DEFAULT_IP_PROBE_URL);
     match client.get(url).timeout(timeout).send().await {
         Ok(resp) => {
@@ -206,14 +199,14 @@ pub async fn probe_static_proxy(
                         );
                     };
 
-                    let mut isp = parsed
+                    let isp = parsed
                         .connection
                         .as_ref()
                         .and_then(|c| c.isp.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
-                    let mut org = parsed
+                    let org = parsed
                         .connection
                         .as_ref()
                         .and_then(|c| c.org.as_deref())
@@ -227,51 +220,9 @@ pub async fn probe_static_proxy(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
 
-                    let mut is_isp: Option<bool> = None;
-
-                    // Authoritative hosting/proxy check via ip-api.com (non-fatal, skipped on custom unit-test probe URLs)
-                    if !custom_probe {
-                        let ip_api_url = format!(
-                            "http://ip-api.com/json/{exit_ip}?fields=status,isp,org,hosting,proxy,mobile"
-                        );
-                        if let Ok(r) = client
-                            .get(&ip_api_url)
-                            .timeout(Duration::from_secs(4))
-                            .send()
-                            .await
-                            && r.status().is_success()
-                            && let Ok(meta) = r.json::<IpApiHostingResp>().await
-                            && meta.status.as_deref() == Some("success")
-                        {
-                            if isp.is_none() {
-                                isp = meta.isp.filter(|s| !s.trim().is_empty());
-                            }
-                            if org.is_none() {
-                                org = meta.org.filter(|s| !s.trim().is_empty());
-                            }
-                            if meta.hosting == Some(true)
-                                || meta.proxy == Some(true)
-                                || looks_like_hosting_provider(
-                                    isp.as_deref(),
-                                    org.as_deref(),
-                                    domain,
-                                )
-                            {
-                                is_isp = Some(false);
-                            } else if meta.hosting == Some(false) || meta.mobile == Some(true) {
-                                is_isp = Some(true);
-                            }
-                        }
-                    }
-
-                    // Fallback heuristic from ipwho.is connection metadata
-                    if is_isp.is_none() && (isp.is_some() || org.is_some() || domain.is_some()) {
-                        is_isp = Some(!looks_like_hosting_provider(
-                            isp.as_deref(),
-                            org.as_deref(),
-                            domain,
-                        ));
-                    }
+                    // A missing hosting signal is not evidence of residential service.
+                    let is_isp = looks_like_hosting_provider(isp.as_deref(), org.as_deref(), domain)
+                        .then_some(false);
 
                     ProxyProbeResult {
                         ok: true,
@@ -293,6 +244,16 @@ pub async fn probe_static_proxy(
             }
         }
         Err(e) => failed_probe(start.elapsed().as_millis() as u64, e.to_string()),
+    }
+}
+
+#[test]
+fn provider_names_respect_boundaries() {
+    for name in ["Google LLC", "Google Fiber", "Dawson", "cache.net", "he.net.example"] {
+        assert!(!looks_like_hosting_provider(None, None, Some(name)));
+    }
+    for name in ["AWS, Inc.", "Google Cloud", "edge.he.net.", "Acme VPS"] {
+        assert!(looks_like_hosting_provider(Some(name), None, None));
     }
 }
 
@@ -345,7 +306,7 @@ mod tests {
         assert!(r3.ok);
         assert_eq!(r3.exit_ip.as_deref(), Some("203.0.113.42"));
         assert_eq!(r3.country_code.as_deref(), Some("US"));
-        assert_eq!(r3.is_isp, Some(true));
+        assert_eq!(r3.is_isp, None);
 
         let url_hosting = spawn_mock_probe_server(
             r#"{"success":true,"ip":"23.148.204.157","country":"United States","country_code":"US","timezone":{"id":"America/Los_Angeles"},"connection":{"isp":"DigitalOcean, LLC","org":"DigitalOcean Cloud"}}"#,

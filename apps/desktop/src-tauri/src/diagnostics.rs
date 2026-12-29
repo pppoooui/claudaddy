@@ -17,6 +17,8 @@ static SECRET_PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
 fn secret_patterns() -> &'static [(Regex, &'static str)] {
     SECRET_PATTERNS.get_or_init(|| {
         vec![
+            (Regex::new(r#"(?i)(\b(?:api_?key|auth_?token|client_?secret|access_?token|refresh_?token|id_?token|session_?key|modelCode|machineModel|hardwareModel|crashReporterKey|deviceIdentifierForVendor|serialNumber|bootSessionUUID|deviceId|incident_id)\b["']?\s*[:=]\s*["']?)[^"'\s,;}]+(?:,[0-9]+)?"#).unwrap(), "${1}[REDACTED]"),
+            (Regex::new(r#"(?i)(?:/private)?/users/[^/\s"':,;)\]}]+"#).unwrap(), "/Users/[USER]"),
             (Regex::new(r"(?i)sk-[A-Za-z0-9_-]{12,}").unwrap(), "sk-[REDACTED]"),
             (Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]{8,}").unwrap(), "Bearer [REDACTED]"),
             (Regex::new(r"(?i)(Authorization\s*:\s*Basic\s+)[A-Za-z0-9+/=]{4,}").unwrap(), "${1}[REDACTED]"),
@@ -35,6 +37,7 @@ fn secret_patterns() -> &'static [(Regex, &'static str)] {
             // Shorthand host:port:user:pass (e.g., 1.2.3.4:1080:alice:secret)
             (Regex::new(r#"(?i)\b([a-z0-9][a-z0-9.-]*:[0-9]{2,5}):([^:\s/@"']+):([^\s/@"',;]+)"#).unwrap(), "${1}:[USER]:[REDACTED]"),
             (Regex::new(r#"(?i)("(?:password|api_key|access_token|refresh_token|authorization|secret|x-api-key|cookie)"\s*:\s*")[^"]+""#).unwrap(), r#"${1}[REDACTED]""#),
+            (Regex::new(r"(?i)[\w.+%-]+@[\w.-]+\.[a-z]{2,}").unwrap(), "[EMAIL]"),
         ]
     })
 }
@@ -82,9 +85,7 @@ pub fn install_crash_hook(data_dir: PathBuf) {
         let nanos = now.timestamp_subsec_nanos();
         let pid = std::process::id();
         let crash_path = dir.join(format!("crash-{ts_file}-{nanos:09}-{pid}.log"));
-        let thread_name = sanitize_log_text(
-            std::thread::current().name().unwrap_or("unnamed"),
-        );
+        let thread_name = sanitize_log_text(std::thread::current().name().unwrap_or("unnamed"));
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -220,20 +221,14 @@ fn collect_mac_crash_reports() -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| {
-                    let lower = n.to_ascii_lowercase();
-                    (lower.starts_with("claudaddy") || lower.starts_with("claudaddy-vz-helper"))
-                        && (lower.ends_with(".ips") || lower.ends_with(".crash"))
-                })
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                let lower = n.to_ascii_lowercase();
+                (lower.starts_with("claudaddy") || lower.starts_with("claudaddy-vz-helper"))
+                    && (lower.ends_with(".ips") || lower.ends_with(".crash"))
+            })
         })
         .collect();
-    matches.sort_by_key(|p| {
-        fs::metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-    });
+    matches.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     matches.reverse();
     matches.truncate(6);
     matches
@@ -316,7 +311,17 @@ fn read_sanitized_tail(path: &Path, max_bytes: usize) -> Option<String> {
     if max_bytes == 0 {
         return Some(String::new());
     }
-    let mut file = File::open(path).ok()?;
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(crate::unix_o_nofollow_flag());
+    }
+    let mut file = options.open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
     let truncated = file_len > max_bytes as u64;
     if truncated {
@@ -340,45 +345,7 @@ fn read_sanitized_tail(path: &Path, max_bytes: usize) -> Option<String> {
 }
 
 fn is_forbidden_export_parent(canonical_parent: &Path) -> bool {
-    let forbidden_system = [
-        Path::new("/System"),
-        Path::new("/Library"),
-        Path::new("/Applications"),
-        Path::new("/usr"),
-        Path::new("/bin"),
-        Path::new("/sbin"),
-        Path::new("/etc"),
-        Path::new("/private/etc"),
-        Path::new("/var/root"),
-        Path::new("/private/var/root"),
-    ];
-    if forbidden_system
-        .iter()
-        .any(|p| canonical_parent == *p || canonical_parent.starts_with(p))
-    {
-        return true;
-    }
-
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let home_canon = fs::canonicalize(&home).unwrap_or(home);
-        let sensitive_rel = [
-            ".ssh",
-            ".gnupg",
-            ".aws",
-            ".kube",
-            ".claude",
-            "Library/LaunchAgents",
-            "Library/LaunchDaemons",
-            "Library/Keychains",
-        ];
-        for rel in sensitive_rel {
-            let blocked = home_canon.join(rel);
-            if canonical_parent == blocked || canonical_parent.starts_with(&blocked) {
-                return true;
-            }
-        }
-    }
-    false
+    crate::sensitive::blocked_for(canonical_parent, true)
 }
 
 fn validate_export_destination(dest: &Path) -> Result<PathBuf, String> {
@@ -457,6 +424,7 @@ fn copy_file_nofollow(src: &Path, dst: &Path) -> Result<(), String> {
 pub async fn export_local_diagnostics_bundle(
     state: &AppState,
     dest_path: Option<String>,
+    include_macos_crash_reports: bool,
 ) -> Result<DiagnosticsExportResult, String> {
     let data_dir = state.store.paths().data_dir().to_path_buf();
     let ts = Utc::now().format("%Y%m%d-%H%M%S").to_string();
@@ -515,8 +483,6 @@ pub async fn export_local_diagnostics_bundle(
             "vm_cpus": p.vm.cpus,
             "vm_memory_mb": p.vm.memory_mb,
             "vm_state": vm_state,
-            "fingerprint_timezone": p.fingerprint.timezone,
-            "fingerprint_locale": p.fingerprint.locale,
         }));
     }
     let summary = serde_json::json!({
@@ -531,7 +497,7 @@ pub async fn export_local_diagnostics_bundle(
     });
     fs::write(
         stage.join("summary.json"),
-        serde_json::to_string_pretty(&summary).unwrap_or_default(),
+        sanitize_log_text(&serde_json::to_string_pretty(&summary).unwrap_or_default()),
     )
     .map_err(|e| e.to_string())?;
     included.push("summary.json".into());
@@ -542,6 +508,7 @@ pub async fn export_local_diagnostics_bundle(
         for entry in rd.flatten() {
             let p = entry.path();
             if p.is_file()
+                && matches!(p.extension().and_then(|s| s.to_str()), Some("log" | "err"))
                 && let Some(content) = read_sanitized_tail(&p, 512 * 1024)
             {
                 let fname = entry.file_name().to_string_lossy().to_string();
@@ -552,7 +519,11 @@ pub async fn export_local_diagnostics_bundle(
     }
 
     // 3. macOS DiagnosticReports for Claudaddy
-    let mac_reports = collect_mac_crash_reports();
+    let mac_reports = if include_macos_crash_reports {
+        collect_mac_crash_reports()
+    } else {
+        Vec::new()
+    };
     if !mac_reports.is_empty() {
         let mac_dir = stage.join("mac-crash-reports");
         let _ = fs::create_dir_all(&mac_dir);
@@ -613,10 +584,124 @@ pub async fn export_local_diagnostics_bundle(
     })
 }
 
+fn clean_dir(dir: &Path, max_age: Option<std::time::Duration>) -> std::io::Result<usize> {
+    if !dir.exists() || dir.is_symlink() {
+        return Ok(0);
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if matches!(path.extension().and_then(|e| e.to_str()), Some("log" | "err")) {
+            paths.push(path);
+        }
+    }
+    let mut removed = 0;
+    for path in paths {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if !meta.is_file() || max_age.is_some_and(|age| {
+            !meta.modified().and_then(|t| t.elapsed().map_err(std::io::Error::other))
+                .is_ok_and(|elapsed| elapsed > age)
+        }) {
+            continue;
+        }
+        match fs::remove_file(path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(removed)
+}
+
+pub fn clean_logs(state: &AppState, expired_only: bool) -> Result<usize, String> {
+    let age = if expired_only {
+        let days = state
+            .store
+            .load_global()
+            .map_err(|e| e.to_string())?
+            .log_retention_days
+            .filter(|d| matches!(d, 7 | 14 | 30))
+            .unwrap_or(14);
+        Some(std::time::Duration::from_secs(u64::from(days) * 86400))
+    } else {
+        None
+    };
+    let paths = state.store.paths();
+    let mut count = clean_dir(&logs_dir(paths.data_dir()), age).map_err(|e| e.to_string())?;
+    if paths.profiles_dir().is_symlink() {
+        return Ok(count);
+    }
+    for profile in state.store.list_profiles().map_err(|e| e.to_string())? {
+        if !paths.profile_dir(&profile.id).is_symlink() {
+            count +=
+                clean_dir(&paths.profile_vm_dir(&profile.id), age).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn redaction_preserves_adjacent_fields_and_home_export() {
+        let text = sanitize_log_text("HOME=/Users/alice PATH=/usr/bin /private/USERS/Bob:ok,apiKey=abc authToken=def clientSecret=ghi");
+        assert!(text.contains("HOME=/Users/[USER] PATH=/usr/bin /Users/[USER]:ok,"));
+        for secret in ["abc", "def", "ghi"] { assert!(!text.contains(secret)); }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap()).canonicalize().unwrap();
+        assert!(!is_forbidden_export_parent(&home));
+        assert!(is_forbidden_export_parent(&home.join(".ssh")));
+        assert!(is_forbidden_export_parent(Path::new("/dev")));
+    }
+
+    #[test]
+    fn cleanup_removes_large_batches() {
+        let dir = tempdir().unwrap();
+        for i in 0..300 { fs::write(dir.path().join(format!("{i}.log")), "").unwrap(); }
+        assert_eq!(clean_dir(dir.path(), None).unwrap(), 300);
+        assert_eq!(clean_dir(dir.path(), None).unwrap(), 0);
+    }
+
+    #[test]
+    fn privacy_redaction_and_retention() {
+        let text = sanitize_log_text(
+            r#"{"accessToken":"private1","refreshToken":"private2","modelCode":"Mac16,1"} idToken=private3 sessionKey: private4 name+test@example.com /Users/alice/repo"#,
+        );
+        for secret in ["private", "alice", "@example", "Mac16"] {
+            assert!(!text.contains(secret), "{text}");
+        }
+        assert!(text.contains("/Users/[USER]/repo"));
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.log");
+        File::create(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        fs::write(dir.path().join("new.err"), "active").unwrap();
+        fs::write(dir.path().join("disk.img"), "keep").unwrap();
+        assert_eq!(
+            clean_dir(dir.path(), Some(std::time::Duration::from_secs(14 * 86400))).unwrap(),
+            1
+        );
+        assert!(!old.exists());
+        assert_eq!(clean_dir(dir.path(), None).unwrap(), 1);
+        assert!(dir.path().join("disk.img").exists());
+    }
 
     #[test]
     fn sanitizes_api_keys_tokens_and_all_proxy_protocols() {
@@ -659,7 +744,10 @@ mod tests {
             "eyJuYW1lIjoiYSJ9",
             "mypass123",
         ] {
-            assert!(!clean.contains(leaked), "leaked secret '{leaked}' in:\n{clean}");
+            assert!(
+                !clean.contains(leaked),
+                "leaked secret '{leaked}' in:\n{clean}"
+            );
         }
     }
 

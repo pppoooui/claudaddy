@@ -44,6 +44,8 @@ import { MODE_LABELS, displayVmName, type SettingsTab } from "./workspaceOptions
 import { useEffect as useLocalEffect, useState as useLocalState } from "react";
 import {CodeMode} from "./CodeMode";
 
+import { PrivacySettings } from "./PrivacySettings";
+
 export default function App() {
   const [code,setCode]=useLocalState(false);
   const [query,setQuery]=useLocalState("");
@@ -215,6 +217,7 @@ export default function App() {
           profileId: targetProfileId,
           dirPath: picked,
         });
+        void workspace.refreshRuntime(targetProfileId, { force: true });
         workspace.updateProfileInState(updated);
         const canonicalDir =
           updated.project_mounts.find((m) => !prevPaths.has(m.host_path))?.host_path ??
@@ -463,6 +466,11 @@ export default function App() {
                       icon: Cpu,
                     },
                     {
+                      id: "privacy" as SettingsTab,
+                      label: "隐私与安全",
+                      icon: ShieldCheck,
+                    },
+                    {
                       id: "system" as SettingsTab,
                       label: "更新与诊断",
                       icon: Download,
@@ -516,7 +524,8 @@ export default function App() {
                     {settingsTab === "proxy" && "网络与出口 IP（代理节点 / 静态住宅 IP / 本机直连）"}
                     {settingsTab === "fingerprint" && "设备指纹与地区参数"}
                     {settingsTab === "vm" && "隔离虚拟机与高级工具"}
-                    {settingsTab === "system" && "自动更新与本地诊断（零遥测）"}
+                    {settingsTab === "privacy" && "隐私与安全"}
+                    {settingsTab === "system" && "自动更新与本地诊断"}
                   </h2>
                   <p className="text-[12px] text-[#8E8A82] mt-0.5">
                     当前虚拟机：{activeVmLabel}（独立端口 :
@@ -540,6 +549,8 @@ export default function App() {
                 <FingerprintSettings {...view} />
 
                 <VmSettings {...view} />
+
+                {settingsTab === "privacy" && <PrivacySettings key={activeProfile.id} {...view} />}
 
                 <SystemSettings
                   active={settingsTab === "system"}

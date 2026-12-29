@@ -15,7 +15,12 @@ async fn pty_spawn(
     reuse: Option<bool>,
     attachment: Option<String>,
 ) -> Result<String, String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
+    let profile = state
+        .store
+        .load_profile(&profile_id)
+        .map_err(|e| e.to_string())?;
+    let cwd = terminal_cwd(&profile, cwd, state.store.paths().data_dir())?;
     if reuse == Some(true)
         && let Some(history) = state.pty.attach(&session_id, attachment.as_deref())?
     {
@@ -25,6 +30,7 @@ async fn pty_spawn(
     let history = state.pty.spawn(
         app,
         pty::PtySpawnOptions {
+            privacy: profile.vm.cli_privacy,
             session_id,
             cwd,
             reuse: reuse.unwrap_or(false),
@@ -45,7 +51,7 @@ fn pty_write(
     session_id: String,
     data: String,
 ) -> Result<(), String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
     state.pty.write(&session_id, &data)
 }
 
@@ -57,7 +63,7 @@ fn pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
     state.pty.resize(&session_id, cols, rows)
 }
 
@@ -67,7 +73,7 @@ fn pty_close(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<(), String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
     state.pty.close(&session_id);
     Ok(())
 }
@@ -80,38 +86,17 @@ async fn open_in_system_terminal(
     cwd: Option<String>,
 ) -> Result<(), String> {
     require_main_or_workspace(&window)?;
-    let validated_cwd = if let Some(raw_dir) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
-    {
-        if raw_dir.chars().any(char::is_control) {
-            return Err("工作目录包含非法控制字符，已拒绝打开系统终端".into());
-        }
-        let canon = std::fs::canonicalize(raw_dir)
-            .map_err(|_| "所选工作目录不存在或无法访问".to_string())?;
-        if !canon.is_dir() {
-            return Err("所选工作目录不是有效文件夹".into());
-        }
-        let profile = state
-            .store
-            .load_profile(&profile_id)
-            .map_err(|e| e.to_string())?;
-        let data_canon = std::fs::canonicalize(state.store.paths().data_dir())
-            .unwrap_or_else(|_| state.store.paths().data_dir().to_path_buf());
-        let in_authorized_mount = profile.vm.shared_dirs.iter().any(|shared| {
-            std::fs::canonicalize(shared)
-                .map(|root| canon == root || canon.starts_with(&root))
-                .unwrap_or(false)
-        });
-        let in_data_dir = canon == data_canon || canon.starts_with(&data_canon);
-        if !in_authorized_mount && !in_data_dir {
-            return Err("安全拦截：仅允许在当前配置已授权的共享目录中打开系统终端".into());
-        }
-        Some(canon.to_string_lossy().to_string())
-    } else {
-        None
-    };
-
+    let profile = state
+        .store
+        .load_profile(&profile_id)
+        .map_err(|e| e.to_string())?;
+    let validated_cwd = terminal_cwd(&profile, cwd, state.store.paths().data_dir())?;
     let proxy_url = state.ensure_proxy_started(&profile_id).await?;
-    pty::open_in_system_terminal(validated_cwd.as_deref(), &proxy_url)
+    pty::open_in_system_terminal(
+        validated_cwd.as_deref(),
+        &proxy_url,
+        &profile.vm.cli_privacy,
+    )
 }
 
 #[tauri::command]
@@ -122,7 +107,7 @@ async fn vm_console_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
     let (port, token) = state.resolve_agent_endpoint(&profile_id).await?;
     vm_agent::post_json(
         port,
@@ -140,4 +125,29 @@ async fn vm_console_resize(
         }
     })?;
     Ok(())
+}
+
+fn terminal_cwd(
+    profile: &ProfileConfig,
+    cwd: Option<String>,
+    data_dir: &Path,
+) -> Result<Option<String>, String> {
+    let Some(raw) = cwd.filter(|s| !s.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if !Path::new(&raw).is_absolute() || raw.chars().any(char::is_control) {
+        return Err("无效的终端工作目录".into());
+    }
+    let dir = std::fs::canonicalize(raw).map_err(|e| e.to_string())?;
+    if !dir.is_dir()
+        || is_sensitive_source_path(&dir, data_dir)
+        || !profile.vm.shared_dirs.iter().any(|root| {
+            dir.starts_with(root)
+                && !profile.vm.read_only_dirs.contains(root)
+                && validate_project_dir_path(root, data_dir).as_ref() == Ok(root)
+        })
+    {
+        return Err("请选择已授权读写的项目目录".into());
+    }
+    Ok(Some(dir.display().to_string()))
 }

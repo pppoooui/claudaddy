@@ -2,7 +2,7 @@
   "name": "claudaddy-desktop",
   "private": true,
   "license": "SEE LICENSE IN ../../LICENSE",
-  "version": "1.1.9",
+  "version": "1.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,7 +11,6 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@novnc/novnc": "^1.7.0",
     "@tauri-apps/api": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.2.1",
     "@xterm/addon-fit": "^0.10.0",

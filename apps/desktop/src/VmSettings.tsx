@@ -1,3 +1,4 @@
+import { MountWarning } from "./PrivacySettings";
 import { invoke } from "@tauri-apps/api/core";
 import { useState } from "react";
 import {
@@ -28,6 +29,7 @@ type Props = Pick<WorkspaceState,
   | "setManifestUrl" | "downloadProgress" | "downloadingImage" | "bridgeTestOutput"
   | "savingVmSettings" | "selectedDir" | "notify"
 > & {
+  refreshRuntime: (id: string, opts: { force: boolean }) => Promise<unknown>;
   boot: BootstrapState;
   activeProfile: ProfileView;
   handleSaveVmSettings: () => Promise<void>;
@@ -43,7 +45,7 @@ type Props = Pick<WorkspaceState,
   vmRunning: boolean;
 };
 
-export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, showAdvancedVmTools, setShowAdvancedVmTools,
+export function VmSettings({ boot, runtime, refreshRuntime, setShowSettingsModal, settingsTab, showAdvancedVmTools, setShowAdvancedVmTools,
   vmCpus, setVmCpus, vmMemoryMb, setVmMemoryMb, appleBridgeEnabled, setAppleBridgeEnabled,
   manifestUrl, setManifestUrl, downloadProgress, downloadingImage, bridgeTestOutput, savingVmSettings,
   selectedDir, notify, activeProfile, handleSaveVmSettings, handleStartVm, handleStopVm, handleInstallBundledImage,
@@ -280,7 +282,7 @@ export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, s
                       className="rounded accent-[#D97757]"
                     />
                     启用 macOS Apple 工具白名单桥接（xcodebuild /
-                    swift / simctl）
+                    swift / simctl）。授权后，虚拟机可在读写项目中调用宿主机开发工具，构建脚本可能在 Mac 上执行。
                   </label>
                   <div className="flex items-center gap-2">
                     <button
@@ -334,9 +336,8 @@ export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, s
 
           {runtime?.profile_id === activeProfile.id &&
             runtime.mounts_pending_restart && (
-              <p className="text-[11.5px] text-[#9A6700]" role="status">
-                共享目录变更待重启虚拟机生效，当前仍使用启动时的授权目录。
-              </p>
+              <MountWarning key={activeProfile.id} profileId={activeProfile.id} notify={notify}
+                change={runtime.mount_change} onRestarted={() => refreshRuntime(activeProfile.id, { force: true })}/>
             )}
 
           {activeProfile.project_mounts.length === 0 ? (
@@ -356,6 +357,7 @@ export function VmSettings({ boot, runtime, setShowSettingsModal, settingsTab, s
                         : "border-[#ECEAE3] bg-[#FAF9F6] hover:bg-[#F5F4F0]"
                       }`}
                   >
+                    <span className="text-xs">{activeProfile.read_only_dirs.includes(dir) ? "只读" : "读写"}</span>
                     <button
                       type="button"
                       onClick={() => handleSelectDirectory(dir)}

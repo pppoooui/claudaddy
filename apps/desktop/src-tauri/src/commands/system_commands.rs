@@ -83,9 +83,10 @@ async fn export_diagnostics_bundle(
     window: tauri::Window,
     state: State<'_, AppState>,
     dest_path: Option<String>,
+    include_macos_crash_reports: Option<bool>,
 ) -> Result<crate::diagnostics::DiagnosticsExportResult, String> {
     require_main_or_workspace(&window)?;
-    crate::diagnostics::export_local_diagnostics_bundle(&state, dest_path).await
+    crate::diagnostics::export_local_diagnostics_bundle(&state, dest_path, include_macos_crash_reports.unwrap_or(false)).await
 }
 
 #[tauri::command]

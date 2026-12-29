@@ -6,7 +6,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { ExternalLink } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { TerminalPane } from "./TerminalPane";
+import { ConsoleMountNotice, TerminalPane } from "./TerminalPane";
 import { DARK_XTERM_THEME, LIGHT_XTERM_THEME, type TerminalPaneProps,
   type PtyOutputEvent, type PtyExitEvent, type VmConsoleOutputEvent } from "./terminalAppearance";
 import { TerminalReplay } from "./terminalReplay";
@@ -90,6 +90,27 @@ export function DockableTerminal(props: TerminalPaneProps) {
 export function DetachedTerminal({ query }: { query: URLSearchParams }) {
   const container = useRef<HTMLDivElement>(null);
   const [error, setError] = useState("");
+  const [pendingMount, setPendingMount] = useState(false);
+  useEffect(() => {
+    const profileId = query.get("profile");
+    if (!profileId || query.get("target") === "host") return;
+    let disposed = false;
+    let seq = 0;
+    const refresh = async () => {
+      const current = ++seq;
+      try {
+        const status = await invoke<{ mounts_pending_restart: boolean }>("get_profile_runtime_status", { profileId });
+        if (!disposed && current === seq) setPendingMount(status.mounts_pending_restart);
+      } catch (err) {
+        if (!disposed) setError(String(err));
+      }
+    };
+    const listener = listen<string>("profile-updated", e => {
+      if (e.payload === profileId) void refresh();
+    });
+    void refresh();
+    return () => { disposed = true; void listener.then(remove => remove()); };
+  }, [query]);
   useEffect(() => {
     const el = container.current;
     const profileId = query.get("profile");
@@ -160,6 +181,7 @@ export function DetachedTerminal({ query }: { query: URLSearchParams }) {
     };
   }, [query]);
   return <main className="flex h-full flex-col" style={{background: query.get("theme") === "light" ? "#fff" : "#181716"}}>
+    {pendingMount && <ConsoleMountNotice />}
     {error && <div role="status" className="bg-amber-50 px-3 text-sm">{error}</div>}
     <div ref={container} className="min-h-0 flex-1" />
   </main>;

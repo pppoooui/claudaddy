@@ -199,10 +199,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // 2. Probe Host -> Guest Chromium CDP via HTTP
+    let (_, cdp_token) = backend.cdp_endpoint(&profile_id).await.unwrap();
     let cdp_base = format!("http://127.0.0.1:{host_cdp_port}");
     let mut cdp_status = None;
     for _ in 0..25 {
-        let probe = probe_chromium_cdp(&cdp_base).await;
+        let probe = probe_chromium_cdp(&cdp_base, &cdp_token).await;
         if probe.available {
             cdp_status = Some(probe);
             break;
@@ -272,7 +273,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. Open real CDP WebSocket session, verify native JS fingerprint & capture PNG screenshot!
     let tabs: Vec<Value> = http
-        .get(format!("{cdp_base}/json/list"))
+        .get(format!("{cdp_base}/json/list")).header("x-claudaddy-cdp", &cdp_token)
         .send()
         .await?
         .json()
@@ -290,7 +291,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ws_url = format!("ws://127.0.0.1:{host_cdp_port}{ws_path}");
     println!("[Verify] Connecting CDP WebSocket: {ws_url}");
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url).await?;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = ws_url.into_client_request().map_err(|e| e.to_string())?;
+        request.headers_mut().insert("x-claudaddy-cdp", cdp_token.parse().map_err(|_| "无效的 CDP 授权")?);
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await?;
     ws.send(Message::Text(
         json!({"id": 1, "method": "Page.enable"}).to_string().into(),
     ))

@@ -22,6 +22,7 @@ async fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapStat
         .flatten();
 
     Ok(BootstrapState {
+        log_retention_days: global.log_retention_days.unwrap_or(14),
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         host_os: std::env::consts::OS.to_string(),
         host_arch: std::env::consts::ARCH.to_string(),
@@ -143,21 +144,11 @@ async fn delete_profile(
     if let Some(t) = state.vm_console_tasks.lock().await.remove(&profile_id) {
         t.abort();
     }
-    if let Some(t) = state.guest_display_tasks.lock().await.remove(&profile_id) {
-        t.abort();
-    }
     let old = state.proxies.lock().await.remove(&profile_id);
     if let Some(old) = old {
         old.shutdown().await;
     }
     let _ = state.vm_backend.stop(&profile_id).await;
-    let _ = std::fs::remove_file(
-        state
-            .store
-            .paths()
-            .profile_vm_dir(&profile_id)
-            .join("official-display"),
-    );
     state.singbox.stop_profile(&profile_id).await;
     if let Err(err) = keychain::delete_profile_secrets(&profile_id) {
         tracing::warn!(profile_id = %profile_id, error = %err, "keychain cleanup warning on profile delete");

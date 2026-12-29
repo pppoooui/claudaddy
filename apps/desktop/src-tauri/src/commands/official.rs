@@ -15,7 +15,7 @@ async fn code_translate(
 ) -> Result<String, String> {
     use claudaddy_proxy::{MaskedText, OpenAiCompatibleTranslator, TranslationRequest, Translator};
     let raw = state.store.load_profile(id).map_err(|e| e.to_string())?;
-    if !desktop_route_allowed(state, &raw) {
+    if !raw.static_proxy.enabled || !raw.static_proxy.kill_switch {
         return Err("请启用独立代理和断线阻断".into());
     }
     let mut profile = state.hydrate_profile_secrets(raw);

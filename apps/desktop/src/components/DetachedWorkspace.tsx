@@ -1,3 +1,4 @@
+import { MountWarning } from "../PrivacySettings";
 import {
   contextReport,
   lastInput,
@@ -470,22 +471,20 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     };
   }, [headerMenuOpen, accountMenuOpen, sessionMenu, projectMenu]);
 
+  const statusSequence = useRef(0);
   const refreshAgentStatus = useCallback(async () => {
     if (!profileId) return;
-    try {
-      setAgentStatus(await invoke<VmAgentStatus>("vm_agent_status", { profileId }));
-    } catch {
-      // VM not running / transient
-    }
-    try {
-      const nextRuntime = await invoke<ProfileRuntimeStatus>("get_profile_runtime_status", {
-        profileId,
-      });
-      setRuntime(nextRuntime);
-      setTranslationModeOverride(null);
-    } catch {
-      // Ignore transient runtime errors
-    }
+    const sequence = ++statusSequence.current;
+    await Promise.all([
+      invoke<ProfileRuntimeStatus>("get_profile_runtime_status", { profileId }).then((next) => {
+        if (sequence !== statusSequence.current) return;
+        setRuntime(next);
+        setTranslationModeOverride(null);
+      }).catch(() => { /* retry on the next poll */ }),
+      invoke<VmAgentStatus>("vm_agent_status", { profileId }).then((next) => {
+        if (sequence === statusSequence.current) setAgentStatus(next);
+      }).catch(() => { /* VM may still be starting */ }),
+    ]);
   }, [profileId]);
 
   const refreshSessions = useCallback(async () => {
@@ -952,7 +951,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         const mount = profile.project_mounts.find(
           (m) => data.cwd === m.guest_path || data.cwd.startsWith(`${m.guest_path}/`),
         );
-        if (data.cwd !== "/workspace" && data.cwd !== "/root" && !mount) {
+        if (data.cwd !== "/workspace" && !mount) {
           notify("该历史会话的项目目录已取消授权，无法打开", true);
           return;
         }
@@ -1351,6 +1350,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         profileId,
         dirPath: picked,
       });
+      void refreshAgentStatus();
       setBoot((previous) =>
         previous
           ? {
@@ -1375,7 +1375,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     } catch (err) {
       notify(`添加目录失败: ${String(err)}`, true);
     }
-  }, [profile?.project_mounts, profileId, runtime?.vm.state, newSession, notify]);
+  }, [profile?.project_mounts, profileId, runtime?.vm.state, newSession, notify, refreshAgentStatus]);
 
   const confirmRemoveProject = useCallback(async () => {
     if (!pendingRemoveProject) return;
@@ -1400,6 +1400,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
         setSelectedDir(updated.project_mounts[0]?.host_path ?? null);
         resetConversation();
       }
+      void refreshAgentStatus();
       notify(`已从左侧移除项目「${pendingRemoveProject.name}」（本机文件保留未删）`);
       setPendingRemoveProject(null);
     } catch (err) {
@@ -1407,7 +1408,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
     } finally {
       setBusyModal(false);
     }
-  }, [pendingRemoveProject, profileId, selectedDir, stopActiveRunIfAny, resetConversation, notify]);
+  }, [pendingRemoveProject, profileId, selectedDir, stopActiveRunIfAny, resetConversation, notify, refreshAgentStatus]);
 
   const confirmDeleteSession = useCallback(async () => {
     if (!pendingDeleteSession) return;
@@ -2625,6 +2626,7 @@ export function DetachedWorkspace({ query }: { query: URLSearchParams }) {
 
       {/* Right Main Area */}
       <main className="flex-1 min-w-0 flex flex-col bg-white">
+        {vmRunning && runtime?.mounts_pending_restart && <MountWarning key={profileId} profileId={profileId} notify={notify} change={runtime.mount_change} onRestarted={refreshAgentStatus}/>}
         <header className="h-11 shrink-0 px-4 border-b border-[#E8E8E6] flex items-center justify-between bg-white">
           <div ref={headerMenuRef} className="relative flex items-center gap-1 min-w-0">
             {sidebarHidden && (

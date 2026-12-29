@@ -114,6 +114,8 @@ export LC_ALL="${SAFE_LOCALE}"
 if [ -f /run/claudaddy-config/claudaddy-vsock-mcp-proxy ]; then
   install -m 0755 /run/claudaddy-config/claudaddy-vsock-mcp-proxy /usr/local/bin/claudaddy-vsock-mcp-proxy 2>/dev/null || true
 fi
+# Managed MCP entries select the preinstalled binaries directly. Preserve
+# their positional arguments for the pinned legacy-image fallback.
 if [ -f /run/claudaddy-config/mcp.json ]; then
   if command -v node >/dev/null 2>&1; then
     node -e '
@@ -217,7 +219,7 @@ chmod 0644 /run/claudaddy-runtime.env
 
 if [ -f /run/claudaddy-config/env.sh ]; then
   # Filter out CLAUDADDY_AGENT_TOKEN and unsafe /opt/claudaddy-claude/bin PATH prefix.
-  grep -vE '^export[[:space:]]+CLAUDADDY_AGENT_TOKEN=' /run/claudaddy-config/env.sh \
+  grep -E '^(export (PATH|ANTHROPIC_BASE_URL|TZ|LANG|LC_ALL|TERM)=|(export |unset )(DISABLE_TELEMETRY|DISABLE_ERROR_REPORTING|CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY|DISABLE_FEEDBACK_COMMAND|DISABLE_BUG_COMMAND|CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)(=1)?$)' /run/claudaddy-config/env.sh \
     | sed -E "s#/opt/claudaddy-claude/bin:##g" > /etc/profile.d/claudaddy.sh
   {
     printf 'export TZ=%s\n' "$(sh_quote "${SYNC_TZ}")"
@@ -228,7 +230,7 @@ else
   {
     printf 'export PATH=%s\n' "$(sh_quote '/usr/local/bin:/usr/bin:/bin')"
     printf 'export ANTHROPIC_BASE_URL=%s\n' "$(sh_quote "http://10.200.0.1:${PROXY_PORT}")"
-    printf 'export CLAUDADDY_CDP_URL=%s\n' "$(sh_quote 'http://127.0.0.1:9222')"
+    printf '%s\n' 'export DISABLE_TELEMETRY=1' 'export DISABLE_ERROR_REPORTING=1' 'export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1' 'export DISABLE_FEEDBACK_COMMAND=1' 'export DISABLE_BUG_COMMAND=1' 
     printf 'export TZ=%s\n' "$(sh_quote "${SYNC_TZ}")"
     printf 'export LANG=%s\n' "$(sh_quote "${SAFE_LOCALE}")"
     printf 'export LC_ALL=%s\n' "$(sh_quote "${SAFE_LOCALE}")"
@@ -236,6 +238,11 @@ else
   } > /etc/profile.d/claudaddy.sh
 fi
 chmod 0644 /etc/profile.d/claudaddy.sh
+# CDP token verification occurs on the host, before TCP forwarding, including for old images.
+# Chromium's loopback endpoint stays private to VM tools.
+if [ -f /run/claudaddy-config/agent/status.js ] && command -v node >/dev/null; then
+  node -e 'require("/run/claudaddy-config/agent/status.js").syncClaudePrivacy()' || echo "Claude privacy settings unchanged" >&2
+fi
 rm -f /etc/profile.d/claudaddy-shared-claude.sh
 
 # 5. Prepare dedicated unprivileged Chromium user, policy, and atomic Preferences

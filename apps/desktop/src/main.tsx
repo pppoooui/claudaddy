@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { GuestDesktop } from "./GuestDesktop";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { DetachedTerminal } from "./components/TerminalWindow";
@@ -32,6 +31,6 @@ const detachedWorkspace = query.get("view") === "workspace" && windowLabel === `
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
-    {query.get("view")==="desktop" && windowLabel==="desktop-"+query.get("profile") ? <GuestDesktop query={query}/> : detachedWorkspace ? <DetachedWorkspace query={query} /> : detached ? <DetachedTerminal query={query} /> : <App />}
+    {detachedWorkspace ? <DetachedWorkspace query={query} /> : detached ? <DetachedTerminal query={query} /> : <App />}
   </React.StrictMode>,
 );

@@ -3,6 +3,7 @@ import { type ITheme } from "@xterm/xterm";
 export type TerminalTarget = "host" | "vm";
 
 export interface TerminalPaneProps {
+  mountsPendingRestart?: boolean;
   profileId: string;
   profileName: string;
   workingDir: string | null;

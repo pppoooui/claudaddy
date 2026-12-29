@@ -11,6 +11,8 @@ pub struct ResolvedProjectMount {
     pub host_path: String,
     pub guest_name: String,
     pub guest_path: String,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// Sanitize a host directory's basename into a safe single-segment mount name.
@@ -98,6 +100,7 @@ pub fn resolve_project_mounts(
             host_path: host_path.clone(),
             guest_name,
             guest_path,
+            read_only: false,
         });
     }
 

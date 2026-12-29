@@ -130,14 +130,15 @@ impl CdpBrowserManager {
         lock.lock_owned().await
     }
 
-    pub async fn list_tabs(cdp_port: u16) -> Result<Vec<CdpTargetTab>, String> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
+    pub async fn list_tabs(cdp_port: u16, cdp_token: &str) -> Result<Vec<CdpTargetTab>, String> {
+        let client = reqwest::Client::builder().pool_max_idle_per_host(0)
+            .no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|e| e.to_string())?;
         let resp = client
             .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+            .header("Connection", "close").header("x-claudaddy-cdp", cdp_token)
             .send()
             .await
             .map_err(|e| format!("无法连接 VM Chromium CDP (127.0.0.1:{cdp_port}): {e}"))?;
@@ -151,15 +152,16 @@ impl CdpBrowserManager {
             .collect())
     }
 
-    pub async fn create_tab(cdp_port: u16, url: &str) -> Result<CdpTargetTab, String> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
+    pub async fn create_tab(cdp_port: u16, cdp_token: &str, url: &str) -> Result<CdpTargetTab, String> {
+        let client = reqwest::Client::builder().pool_max_idle_per_host(0)
+            .no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(4))
             .build()
             .map_err(|e| e.to_string())?;
         let endpoint = format!("http://127.0.0.1:{cdp_port}/json/new?{url}");
         let resp = client
             .put(&endpoint)
+            .header("Connection", "close").header("x-claudaddy-cdp", cdp_token)
             .send()
             .await
             .map_err(|e| format!("创建标签页失败: {e}"))?;
@@ -168,6 +170,7 @@ impl CdpBrowserManager {
         }
         let resp2 = client
             .get(&endpoint)
+            .header("Connection", "close").header("x-claudaddy-cdp", cdp_token)
             .send()
             .await
             .map_err(|e| format!("创建标签页失败: {e}"))?;
@@ -177,16 +180,17 @@ impl CdpBrowserManager {
         resp2.json::<CdpTargetTab>().await.map_err(|e| e.to_string())
     }
 
-    pub async fn close_tab(cdp_port: u16, target_id: &str) -> Result<(), String> {
+    pub async fn close_tab(cdp_port: u16, cdp_token: &str, target_id: &str) -> Result<(), String> {
         let valid_id = validate_cdp_target_id(target_id)?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
+        let client = reqwest::Client::builder().pool_max_idle_per_host(0)
+            .no_proxy().redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()
             .map_err(|e| e.to_string())?;
         let endpoint = format!("http://127.0.0.1:{cdp_port}/json/close/{valid_id}");
         let resp = client
             .get(&endpoint)
+            .header("Connection", "close").header("x-claudaddy-cdp", cdp_token)
             .send()
             .await
             .map_err(|e| format!("关闭标签页失败（无法连接 VM 浏览器）: {e}"))?;
@@ -207,7 +211,7 @@ impl CdpBrowserManager {
         &self,
         app: AppHandle,
         profile_id: String,
-        cdp_port: u16,
+        cdp_port: u16, cdp_token: &str,
         fingerprint: DeviceFingerprintConfig,
         hardware_concurrency: u32,
         target_id: Option<String>,
@@ -220,7 +224,7 @@ impl CdpBrowserManager {
         }
         self.disconnect_unlocked(&profile_id).await;
 
-        let mut tabs = Self::list_tabs(cdp_port).await?;
+        let mut tabs = Self::list_tabs(cdp_port, cdp_token).await?;
         let chosen = if let Some(tid) = target_id {
             tabs.iter().find(|t| t.id == tid).cloned()
         } else {
@@ -239,7 +243,7 @@ impl CdpBrowserManager {
                 if pending_nav_url.is_none() {
                     pending_nav_url = Some("https://claude.ai".to_string());
                 }
-                let created = Self::create_tab(cdp_port, "about:blank").await?;
+                let created = Self::create_tab(cdp_port, cdp_token, "about:blank").await?;
                 tabs.push(created.clone());
                 created
             }
@@ -252,7 +256,10 @@ impl CdpBrowserManager {
             cdp_port,
         )?;
 
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = ws_url.as_str().into_client_request().map_err(|e| e.to_string())?;
+        request.headers_mut().insert("x-claudaddy-cdp", cdp_token.parse().map_err(|_| "无效的 CDP 授权")?);
+        let (ws_stream, _) = tokio_tungstenite::connect_async(request)
             .await
             .map_err(|e| format!("CDP WebSocket 连接失败 ({ws_url}): {e}"))?;
 
@@ -389,7 +396,9 @@ impl CdpBrowserManager {
             )
         };
         let payload = json!({ "id": id, "method": method, "params": params });
-        debug!(profile = %profile_id, method, "sending CDP command");
+        if !method.starts_with("Input.") {
+            debug!(profile = %profile_id, method, "sending CDP command");
+        }
         tx.send(payload.to_string())
             .await
             .map_err(|e| format!("发送 CDP 命令失败: {e}"))
@@ -623,24 +632,24 @@ mod tests {
     #[tokio::test]
     async fn close_tab_reports_http_and_transport_errors_and_accepts_200_or_404() {
         let p200 = serve_status_once("200 OK", "Target is closing").await;
-        assert!(CdpBrowserManager::close_tab(p200, "t1").await.is_ok());
+        assert!(CdpBrowserManager::close_tab(p200, "test", "t1").await.is_ok());
 
         let p404 = serve_status_once("404 Not Found", "No such target id").await;
-        assert!(CdpBrowserManager::close_tab(p404, "t1").await.is_ok());
+        assert!(CdpBrowserManager::close_tab(p404, "test", "t1").await.is_ok());
 
         let p500 = serve_status_once("500 Internal Server Error", "boom").await;
-        let err = CdpBrowserManager::close_tab(p500, "t1").await.unwrap_err();
+        let err = CdpBrowserManager::close_tab(p500, "test", "t1").await.unwrap_err();
         assert!(err.contains("500"), "expected HTTP 500 error, got: {err}");
 
         // Closed port must fail rather than returning Ok(())
         let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dead_port = dead_listener.local_addr().unwrap().port();
         drop(dead_listener);
-        assert!(CdpBrowserManager::close_tab(dead_port, "t1").await.is_err());
+        assert!(CdpBrowserManager::close_tab(dead_port, "test", "t1").await.is_err());
 
         // Path traversal in target_id must be rejected before connecting
-        assert!(CdpBrowserManager::close_tab(dead_port, "../version").await.is_err());
-        assert!(CdpBrowserManager::close_tab(dead_port, "a/b").await.is_err());
+        assert!(CdpBrowserManager::close_tab(dead_port, "test", "../version").await.is_err());
+        assert!(CdpBrowserManager::close_tab(dead_port, "test", "a/b").await.is_err());
     }
 
     #[test]
@@ -653,5 +662,14 @@ mod tests {
         assert!(rewrite_ws_url_to_host_port("wss://evil.example/socket", 19222).is_err());
         assert!(rewrite_ws_url_to_host_port("http://127.0.0.1:9222/devtools/page/1", 19222).is_err());
         assert!(rewrite_ws_url_to_host_port("ws://10.200.0.2:9222/devtools/../secret", 19222).is_err());
+    }
+}
+
+#[test]
+fn input_events_are_never_traced() {
+    let source = include_str!("cdp_browser.rs").split("fn input_events_are_never_traced").next().unwrap();
+    assert!(source.contains("if !method.starts_with(\"Input.\")"));
+    for line in source.lines().filter(|l| ["debug!(", "info!(", "warn!(", "trace!(", "println!("].iter().any(|m| l.contains(m))) {
+        assert!(!["params", "insertText", "dispatchKeyEvent", "ev.", "payload"].iter().any(|field| line.contains(field)));
     }
 }

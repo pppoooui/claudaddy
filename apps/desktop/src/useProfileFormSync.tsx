@@ -112,6 +112,7 @@ export function useProfileFormSync({ currentProfile, setBoot, activeId, setSelec
             profileId: targetProfileId,
             dirPath,
           });
+          void refreshRuntime(targetProfileId, { force: true });
           setBoot((b) =>
             b
               ? {
@@ -150,7 +151,7 @@ export function useProfileFormSync({ currentProfile, setBoot, activeId, setSelec
       unlistenDrop?.();
       unlistenImg?.();
     };
-  }, [activeId, notify]);
+  }, [activeId, notify, refreshRuntime]);
 
 
 }

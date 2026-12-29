@@ -319,6 +319,9 @@ function resolveSafeCwd(requestedCwd, options = {}) {
       };
     }
 
+    if (realCwd === "/root" || realCwd.startsWith("/root/")) {
+      return { ok: false, error: "请先授权项目工作目录" };
+    }
     const prefixRoots = Array.isArray(allowedRoots)
       ? allowedRoots
       : enforceMountedRoots
@@ -327,7 +330,7 @@ function resolveSafeCwd(requestedCwd, options = {}) {
     const exactAllowed = Array.isArray(exactRoots)
       ? exactRoots
       : enforceMountedRoots
-        ? ["/workspace", "/root"]
+        ? ["/workspace"]
         : [];
 
     if (prefixRoots !== null) {
@@ -367,9 +370,8 @@ function resolveSafeCwd(requestedCwd, options = {}) {
   }
 
   const projects = statusMod.listWorkspaceProjects();
-  if (projects.length > 0) return { ok: true, cwd: projects[0].guest_path };
-  if (fs.existsSync("/workspace")) return { ok: true, cwd: "/workspace" };
-  return { ok: true, cwd: "/root" };
+  const fallback = projects[0]?.guest_path || "/workspace";
+  return resolveSafeCwd(fallback, options);
 }
 
 const resolveChatCwd = resolveSafeCwd;
@@ -452,7 +454,7 @@ async function handleChatStream(req, res) {
     return sendJson(res, 400, { error: cwdRes.error });
   }
 
-  const env = statusMod.loadRuntimeEnv();
+  const env = statusMod.loadClaudeEnv();
   const args = [
     "-p",
     "--output-format",
@@ -674,45 +676,6 @@ async function handleChatStream(req, res) {
   child.on("error", (err) => {
     finalize(1, null, err);
   });
-}
-
-let provisioning;
-async function setupSSH(key) {
-  if (!/^ssh-ed25519 [A-Za-z0-9+/]{68}$/.test(key)) throw Error("invalid public key");
-  const run = require("util").promisify(require("child_process").execFile);
-  if (!fs.existsSync("/usr/sbin/sshd")) {
-    await run("systemctl", ["mask", "ssh.service", "ssh.socket"]);
-    await run("apt-get", ["-o", "Acquire::Languages=none", "-o", "Acquire::Retries=1", "update"], {
-      timeout: 90000,
-    });
-    await run(
-      "apt-get",
-      ["install", "-y", "--no-install-recommends", "openssh-server"],
-      { timeout: 90000, env: { ...statusMod.loadRuntimeEnv(), DEBIAN_FRONTEND: "noninteractive" } },
-    );
-  }
-  const host = "/root/.claudaddy-host";
-  if (!fs.existsSync(host)) await run("ssh-keygen", ["-t", "ed25519", "-N", "", "-f", host]);
-  fs.mkdirSync("/run/sshd", { recursive: true });
-  fs.writeFileSync("/run/cd-key", key + "\n", { mode: 0o600 });
-  fs.writeFileSync(
-    "/run/cd-ssh",
-    [
-      "HostKey " + host,
-      "AllowUsers root",
-      "UsePAM yes",
-      "AuthenticationMethods publickey",
-      "AuthorizedKeysFile /run/cd-key",
-      "AllowTcpForwarding local",
-      "AllowAgentForwarding no",
-      "AllowStreamLocalForwarding local",
-      "Subsystem sftp internal-sftp",
-      "",
-    ].join("\n"),
-  );
-  await run("sync", []);
-  const publicHost = await run("ssh-keygen", ["-y", "-f", host]);
-  return { host: publicHost.stdout, projects: statusMod.listWorkspaceProjects() };
 }
 
 const CLAUDE_JSON_PATH = "/root/.claude.json";
@@ -970,7 +933,7 @@ async function runPluginCli(body) {
   if (!target || target.length > 180 || target.startsWith("-") || /[\r\n\0]/.test(target)) {
     throw new Error("无效的插件名称或来源");
   }
-  const env = statusMod.loadRuntimeEnv();
+  const env = statusMod.loadClaudeEnv();
   const res = await statusMod.execFileAsync("claude", ["plugin", action, "--", target], env, 60000);
   if (!res.ok) {
     throw new Error(stripAnsi((res.stderr || res.stdout || "").trim()) || `claude plugin ${action} 失败`);
@@ -1481,7 +1444,7 @@ function runSilentContextProbe({ sessionId, cwd, model, autoCompactWindow }) {
   if (existing) return existing;
 
   const promise = new Promise((resolve, reject) => {
-    const env = statusMod.loadRuntimeEnv();
+    const env = statusMod.loadClaudeEnv();
     const compactArgs = compactSettingsArgs(autoCompactWindow);
     if (!compactArgs || !applyCompactWindowEnv(env, autoCompactWindow)) {
       return reject(new Error("invalid auto compact window"));
@@ -1653,16 +1616,6 @@ const server = http.createServer(async (req, res) => {
     const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = parsedUrl.pathname;
 
-    if (req.method === "POST" && pathname === "/v1/ssh") {
-      const { key } = await readJsonBody(req);
-      if (provisioning) return sendJson(res, 409, { error: "SSH 正在安装" });
-      provisioning = true;
-      try {
-        return sendJson(res, 200, await setupSSH(key));
-      } finally {
-        provisioning = false;
-      }
-    }
     if (req.method === "POST" && pathname === "/v1/console/resize") {
       const { rows, cols } = await readJsonBody(req);
       if (![rows, cols].every((n) => Number.isInteger(n) && n > 0 && n <= 65535)) {
@@ -1791,35 +1744,10 @@ server.on("error", (err) => {
   console.error("[claudaddy-agent-daemon] server error:", err);
 });
 
-server.on("upgrade", (req, socket, head) => {
-  if (
-    req.headers.origin !== undefined ||
-    !timingSafeBearerMatch(req.headers.authorization || "", AUTH_TOKEN) ||
-    req.url !== "/v1/ssh" ||
-    (head && head.length)
-  ) {
-    return socket.destroy();
-  }
-  socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ssh\r\n\r\n");
-  const child = spawn("/usr/sbin/sshd", ["-i", "-f", "/run/cd-ssh"], {
-    stdio: ["pipe", "pipe", "inherit"],
-  });
-  socket.on("error", () => socket.destroy());
-  child.on("error", () => socket.destroy());
-  if (child.stdin) child.stdin.on("error", () => socket.destroy());
-  if (child.stdout) child.stdout.on("error", () => socket.destroy());
-  socket.on("close", () => {
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Ignore
-    }
-  });
-  socket.pipe(child.stdin);
-  child.stdout.pipe(socket);
-});
-
 if (require.main === module) {
+  // Compatibility for existing images whose guest-init predates privacy settings.
+  try { statusMod.syncClaudePrivacy(); }
+  catch { console.warn("Claude settings left unchanged: privacy sync failed"); }
   statusMod.initCpuSample();
   statusMod.ensureOpenUrlScript();
   shared.ensureSharedClaudeMounted();

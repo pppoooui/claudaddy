@@ -415,6 +415,20 @@ impl ProfileCache {
         Ok(())
     }
 
+    pub fn clear_translations(&self) -> CoreResult<usize> {
+        let mut conn = self.conn.lock().expect("cache mutex poisoned");
+        conn.pragma_update(None, "secure_delete", true)?;
+        let tx = conn.transaction()?;
+        let rows = tx.execute("DELETE FROM translation_cache", [])?;
+        let mappings = tx.execute("DELETE FROM assistant_roundtrip", [])?;
+        tx.commit()?;
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(std::io::Error::other("缓存已删除，数据库忙，请稍后重试清理 WAL").into());
+        }
+        Ok(rows + mappings)
+    }
+
     pub fn stats(&self) -> CoreResult<CacheStats> {
         let mut conn = self.conn.lock().expect("cache mutex poisoned");
         let tx = conn.transaction()?;
@@ -559,4 +573,36 @@ mod tests {
         // Trimmed fallback for an unstored whitespace variant is ambiguous -> None
         assert_eq!(cache.get_assistant_roundtrip("好的\n").unwrap(), None);
     }
+}
+
+#[test]
+fn clearing_translations_does_not_clear_other_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = ProfileCache::open("a", &dir.path().join("a.sqlite")).unwrap();
+    let b = ProfileCache::open("b", &dir.path().join("b.sqlite")).unwrap();
+    for db in [&a, &b] {
+        db.put_translation(TranslationDirection::UserToEnglish, "en", "test", "输入", "input").unwrap();
+    }
+    assert_eq!(a.clear_translations().unwrap(), 1);
+    assert_eq!(a.clear_translations().unwrap(), 0);
+    assert_eq!(b.clear_translations().unwrap(), 1);
+}
+
+#[test]
+fn clearing_cache_scrubs_roundtrips_preserves_usage_and_truncates_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cache.sqlite");
+    let db = ProfileCache::open("test", &path).unwrap();
+    db.record_token_usage(2, 3, 5).unwrap();
+    db.record_cache_saved_tokens(7).unwrap();
+    db.put_assistant_roundtrip("answer", "sensitive-roundtrip-text").unwrap();
+    assert!(db.stats().unwrap().roundtrip_entries > 0);
+    db.clear_translations().unwrap();
+    assert_eq!(std::fs::metadata(dir.path().join("cache.sqlite-wal")).map(|m| m.len()).unwrap_or(0), 0);
+    assert!(!std::fs::read(path).unwrap().windows(24).any(|w| w == b"sensitive-roundtrip-text"));
+    assert_eq!(db.get_assistant_roundtrip("answer").unwrap(), None);
+    let stats = db.stats().unwrap();
+    assert_eq!(stats.roundtrip_entries, 0);
+    assert_eq!((stats.lifetime_prompt_tokens, stats.lifetime_completion_tokens,
+        stats.lifetime_total_tokens, stats.lifetime_saved_tokens), (2,3,5,7));
 }

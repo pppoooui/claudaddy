@@ -63,7 +63,11 @@ where
     port
 }
 
-async fn resolve_fake_ip(guest_sock: &tokio::net::UnixDatagram, guest_mac: EthernetAddress, domain: &str) -> Ipv4Addr {
+async fn resolve_fake_ip(
+    guest_sock: &tokio::net::UnixDatagram,
+    guest_mac: EthernetAddress,
+    domain: &str,
+) -> Ipv4Addr {
     let dns_q = crate::fake_dns::tests::build_test_dns_query(domain, 1);
     let dns_frame = build_eth_ipv4_udp_frame(
         guest_mac,
@@ -100,7 +104,10 @@ async fn zero_leak_netstack_routes_fakeip_dns_and_tcp_over_socks5() {
     let socks_port = spawn_mock_socks5_server(move |mut s, domain_str, target_port| {
         let seen_inner = Arc::clone(&seen_clone);
         async move {
-            seen_inner.lock().await.push((domain_str.clone(), target_port));
+            seen_inner
+                .lock()
+                .await
+                .push((domain_str.clone(), target_port));
             let mut payload = [0u8; 1024];
             if let Ok(n) = s.read(&mut payload).await
                 && n > 0
@@ -365,8 +372,12 @@ async fn tightening_network_lock_terminates_active_long_lived_relay_and_blocks_n
         TcpSocketBuffer::new(vec![0u8; 16384]),
         TcpSocketBuffer::new(vec![0u8; 16384]),
     );
-    tcp.connect(guest_iface.context(), (IpAddress::Ipv4(fake_ip), 443), 49154)
-        .unwrap();
+    tcp.connect(
+        guest_iface.context(),
+        (IpAddress::Ipv4(fake_ip), 443),
+        49154,
+    )
+    .unwrap();
     let h = guest_sockets.add(tcp);
 
     let start = StdInstant::now();
@@ -469,11 +480,11 @@ async fn zero_leak_netstack_host_to_guest_cdp_forwarding() {
             TcpSocketBuffer::new(vec![0u8; 16384]),
         );
         cdp_sock.listen(9222).unwrap();
-        let h = sockets.add(cdp_sock);
+        let mut h = sockets.add(cdp_sock);
 
         let start = StdInstant::now();
         let mut buf = vec![0u8; 4096];
-        let mut replied = false;
+        let mut replies = 0;
 
         while start.elapsed() < Duration::from_secs(3) {
             let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
@@ -483,23 +494,37 @@ async fn zero_leak_netstack_host_to_guest_cdp_forwarding() {
             }
 
             let sock = sockets.get_mut::<TcpSocket>(h);
-            if sock.can_recv() && !replied {
+            if sock.can_recv() {
                 let mut req = [0u8; 1024];
                 if let Ok(n) = sock.recv_slice(&mut req)
                     && n > 0
                 {
+                    assert!(String::from_utf8_lossy(&req[..n]).contains("Connection: close"));
+                    assert!(
+                        !String::from_utf8_lossy(&req[..n])
+                            .to_lowercase()
+                            .contains("x-claudaddy-cdp")
+                    );
                     let body = r#"{"Browser":"Chromium/131.0"}"#;
                     let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
                         body.len(),
                         body
                     );
                     let _ = sock.send_slice(resp.as_bytes());
-                    replied = true;
+                    replies += 1;
                 }
             }
-            if replied && sock.send_queue() == 0 {
-                sock.close();
+            if replies == 1 && sock.send_queue() > 0 {
+                // Leave the first connection open like a persistent HTTP server.
+                let mut second = TcpSocket::new(
+                    TcpSocketBuffer::new(vec![0u8; 16384]),
+                    TcpSocketBuffer::new(vec![0u8; 16384]),
+                );
+                second.listen(9222).unwrap();
+                h = sockets.add(second);
+            } else if replies == 2 && sock.send_queue() == 0 {
+                break;
             }
 
             if let Ok(Ok(rn)) =
@@ -512,19 +537,100 @@ async fn zero_leak_netstack_host_to_guest_cdp_forwarding() {
     });
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let resp: serde_json::Value = client
-        .get(format!("http://127.0.0.1:{host_cdp_port}/json/version"))
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-        .unwrap()
-        .json()
+    let url = format!("http://127.0.0.1:{host_cdp_port}/json/version");
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 403);
+    assert_eq!(
+        client
+            .get(&url)
+            .header("x-claudaddy-cdp", "wrong")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    for _ in 0..2 {
+        let resp: serde_json::Value = client
+            .get(&url)
+            .header("x-claudaddy-cdp", running.cdp_token())
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(resp["Browser"], "Chromium/131.0");
+    }
+    assert_eq!(running.stats.snapshot().host_forwards_opened, 2);
+
+    guest_task.await.unwrap();
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn cdp_shutdown_interrupts_partial_handshake() {
+    let (host_end, _guest_end) = UnixDatagram::pair().unwrap();
+
+    let cfg = ZeroLeakGatewayConfig {
+        profile_id: "vm-cdp".into(),
+        static_proxy: StaticProxyConfig::default(),
+        allowed_host_proxy_port: 18081,
+        host_forwards: vec![HostForwardSpec {
+            host_port: 0,
+            guest_port: 9222,
+        }],
+        connect_timeout: Duration::from_secs(5),
+    };
+
+    let running = RunningUnixGateway::spawn_on_datagram(host_end, cfg)
         .await
         .unwrap();
+    let host_cdp_port = running.host_port_for_guest(9222).unwrap();
 
-    assert_eq!(resp["Browser"], "Chromium/131.0");
-    assert_eq!(running.stats.snapshot().host_forwards_opened, 1);
-
-    guest_task.abort();
+    let mut incomplete = TcpStream::connect(("127.0.0.1", host_cdp_port))
+        .await
+        .unwrap();
+    incomplete.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
     running.shutdown().await;
+    let result = tokio::time::timeout(Duration::from_secs(1), incomplete.read(&mut [0; 1])).await;
+    assert!(
+        matches!(result, Ok(Ok(0) | Err(_))),
+        "CDP handshake outlived shutdown"
+    );
+}
+
+#[test]
+fn cdp_upgrade_requires_both_headers_and_strips_credentials() {
+    let parse = |headers: &str| {
+        unix_gateway::parse_cdp_request(
+            format!("GET / HTTP/1.1\r\nx-claudaddy-cdp: token\r\n{headers}\r\n\r\n").as_bytes(),
+            "token",
+        )
+    };
+    let (bytes, ws) = parse("Connection: keep-alive, UpGrAdE\r\nUpgrade: WebSocket").unwrap();
+    assert!(ws);
+    assert_eq!(
+        bytes,
+        b"GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let (bytes, ws) = parse("Connection: notupgrade\r\nUpgrade: websocket\r\nKeep-Alive: 2\r\nProxy-Connection: keep-alive").unwrap();
+    assert!(!ws);
+    assert_eq!(bytes, b"GET / HTTP/1.1\r\nConnection: close\r\n\r\n");
+}
+
+#[test]
+fn cdp_rejects_duplicates_invalid_headers_and_pipeline() {
+    for extra in [
+        "X-Claudaddy-CDP: token",
+        "x-claudaddy-cdp : token",
+        "A: x\ry",
+        "A: x\ny",
+        "Host: x\r\n\r\nGET / HTTP/1.1",
+    ] {
+        let data = format!("GET / HTTP/1.1\r\nx-claudaddy-cdp: token\r\n{extra}\r\n\r\n");
+        assert!(unix_gateway::parse_cdp_request(data.as_bytes(), "token").is_none());
+    }
 }

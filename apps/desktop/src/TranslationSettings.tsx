@@ -140,6 +140,7 @@ export function TranslationSettings({ boot, runtime, settingsTab, transProvider,
     {/* TAB 1: Translation */}
     {settingsTab === "translate" && (
       <>
+        <p className="rounded-xl bg-[#f8f6f2] px-4 py-3 text-xs leading-5 text-[#645e56]">启用翻译后，待翻译的自然语言会发往所选翻译端点。程序会将可识别的代码、路径和网址替换为占位符，其他敏感内容仍可能随文本发送。</p>
         {!activeProfile.has_translator_key && otherTranslationSources.length > 0 && (
           <div className="rounded-xl border border-[#CBEAD5] bg-[#EDF7F0] px-4 py-3 flex flex-wrap items-center justify-between gap-2">
             <div className="text-[12px] text-[#1D7A4C]">
@@ -192,7 +193,7 @@ export function TranslationSettings({ boot, runtime, settingsTab, transProvider,
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="block text-[12px] text-[#57544F] mb-1.5">
-              翻译引擎（宿主机直连，不耗静态 IP）
+              翻译引擎（网络出口取决于代理配置）
             </label>
             <select
               value={transProvider}

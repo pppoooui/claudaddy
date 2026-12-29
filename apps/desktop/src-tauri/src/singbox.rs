@@ -362,6 +362,8 @@ async fn spawn_verified_singbox(
         write_private_config(&config_path, &final_bytes)?;
 
         let mut child = match Command::new(&bin)
+            .env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .envs(["HOME", "TMPDIR", "LANG"].into_iter().filter_map(|key| std::env::var_os(key).map(|v| (key,v))))
             .arg("run")
             .arg("-c")
             .arg(&config_path)

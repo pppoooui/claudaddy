@@ -138,6 +138,8 @@ impl MacVzBackend {
             )
         })?;
         let out = Command::new(&helper)
+            .env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .envs(["HOME", "TMPDIR", "LANG"].into_iter().filter_map(|key| std::env::var_os(key).map(|v| (key,v))))
             .arg("--check")
             .output()
             .await
@@ -186,9 +188,23 @@ impl MacVzBackend {
             .map_err(|e| VmError::Runtime(format!("console stdin closed: {e}")))
     }
 
+    #[cfg(unix)]
+    pub async fn cdp_endpoint(&self, profile_id: &str) -> Option<(u16, String)> {
+        let guard = self.instances.lock().await;
+        let vm = guard.get(profile_id)?;
+        Some((vm.cdp_port?, vm.gateway.cdp_token().to_owned()))
+    }
+
     pub async fn host_cdp_port(&self, profile_id: &str) -> Option<u16> {
         let guard = self.instances.lock().await;
         guard.get(profile_id).and_then(|vm| vm.cdp_port)
+    }
+
+    pub async fn update_mounts(&self, profile_id: &str, mounts: &[MountSpec]) {
+        #[cfg(unix)]
+        if let Some(handle) = self.instances.lock().await.get(profile_id).and_then(|vm| vm.bridge_handle.as_ref()) {
+            handle.update_mounts(mounts);
+        }
     }
 
     pub async fn host_agent_endpoint(&self, profile_id: &str) -> Option<(u16, String)> {
@@ -431,6 +447,7 @@ impl VmBackend for MacVzBackend {
                     host_path: m.host_path.display().to_string(),
                     guest_name: m.guest_tag.clone(),
                     guest_path: m.guest_mount_point.clone(),
+                    read_only: m.read_only,
                 })
                 .collect();
 
@@ -543,7 +560,8 @@ impl VmBackend for MacVzBackend {
                     .map_err(|e| VmError::Runtime(e.to_string()))?;
 
                 let mut cmd = Command::new(&helper);
-                cmd.arg("--config")
+                cmd.env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .envs(["HOME", "TMPDIR", "LANG"].into_iter().filter_map(|key| std::env::var_os(key).map(|v| (key,v)))).arg("--config")
                     .arg(&config_path)
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())

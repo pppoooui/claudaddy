@@ -191,6 +191,67 @@ function loadRuntimeEnv(envFilePath = "/run/claudaddy-config/env.sh") {
   return env;
 }
 
+// Official Claude Code opt-outs. Keep unrelated Guest processes on loadRuntimeEnv.
+const DEFAULT_OPTOUTS = [
+  "DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING", "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
+  "DISABLE_FEEDBACK_COMMAND", "DISABLE_BUG_COMMAND",
+];
+const STRICT = "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC";
+const PRIVACY_KEYS = [...DEFAULT_OPTOUTS, STRICT];
+function loadClaudeEnv(envFilePath = "/run/claudaddy-config/env.sh") {
+  const runtime = loadRuntimeEnv(envFilePath);
+  const env = {};
+  for (const key of ["HOME", "USER", "PATH", "LANG", "LC_ALL", "TZ", "TERM", "NO_COLOR", "CI",
+      "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "SSL_CERT_FILE",
+      "NODE_EXTRA_CA_CERTS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"]) {
+    if (runtime[key] != null) env[key] = runtime[key];
+  }
+  // Older images do not have a managed privacy section. Do not trust inherited flags.
+  let lines = [];
+  try { lines = fs.readFileSync(envFilePath, "utf8").split("\n"); }
+  catch (err) { if (err.code !== "ENOENT") throw err; }
+  for (const key of PRIVACY_KEYS) {
+    if (lines.includes("unset " + key)) continue;
+    if (key !== STRICT || lines.includes("export " + key + "=1")) env[key] = "1";
+  }
+  return env;
+}
+
+function writePrivateJson(file, value) {
+  const temp = file + "." + require("crypto").randomUUID();
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    try {
+      fs.writeFileSync(fd, JSON.stringify(value, null, 2) + "\n");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, file);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
+}
+
+function syncClaudePrivacy(file = "/root/.claude/settings.json", env = loadClaudeEnv()) {
+  let settings = {};
+  try {
+    if (!fs.lstatSync(file).isFile()) throw Error("unsafe settings file");
+    settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) { if (err.code !== "ENOENT") throw err; }
+  const object = v => v && typeof v === "object" && !Array.isArray(v);
+  if (!object(settings) || ("env" in settings && !object(settings.env))) throw Error("invalid Claude settings");
+  const prev = JSON.stringify(settings);
+  settings.env ??= {};
+  for (const key of PRIVACY_KEYS) {
+    if (env[key] === "1") settings.env[key] = "1";
+    else delete settings.env[key];
+  }
+  if (prev === JSON.stringify(settings)) return;
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writePrivateJson(file, settings);
+}
+
 function ensureOpenUrlScript() {
   try {
     fs.mkdirSync(OAUTH_URL_DIR, { recursive: true, mode: 0o700 });
@@ -325,7 +386,7 @@ function createAgentStatusReader(getRuntimeFlags) {
       shared.seedSharedClaudeFromLocalAsync();
     }
 
-    const env = loadRuntimeEnv();
+    const env = loadClaudeEnv();
     const verKey = `${statStamp(shared.LOCAL_CLAUDE_BIN)}|${statStamp(shared.SHARED_CLAUDE_BIN)}`;
     let claudeInstalled = false;
     let claudeVersion = null;
@@ -426,6 +487,9 @@ module.exports = {
   resolveSafeLocale,
   parseAuthStatusStdout,
   loadRuntimeEnv,
+  loadClaudeEnv,
+  syncClaudePrivacy,
+  writePrivateJson,
   ensureOpenUrlScript,
   execFileAsync,
   listWorkspaceProjects,

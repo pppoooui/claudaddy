@@ -72,7 +72,7 @@ export function useChatActions({ chatStreaming, setSelectedDir, chatRequest, cur
       );
       if (currentProfile.current !== activeProfile.id || sequence !== selection.current) return;
       const mount = activeProfile.project_mounts.find(m => m.guest_path === data.cwd || data.cwd.startsWith(m.guest_path + "/"));
-      if (!mount && data.cwd !== "/workspace" && data.cwd !== "/root") {
+      if (!mount && data.cwd !== "/workspace") {
         notify("历史会话的工作目录已取消授权", true);
         return;
       }

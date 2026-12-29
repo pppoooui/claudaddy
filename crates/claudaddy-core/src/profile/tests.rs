@@ -353,3 +353,26 @@ fn fingerprint_rejects_malicious_timezone_and_normalizes_machine_id() {
     fp_b.ensure_populated("default", false);
     assert_ne!(fp_a.machine_id, fp_b.machine_id);
 }
+
+#[test]
+fn privacy_defaults_and_read_only_grants_are_per_profile() {
+    let dir = TempDir::new().unwrap();
+    let store = ProfileStore::new(AppPaths::from_dir(dir.path()));
+    let old: VmProfileConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.cli_privacy.flags().iter().filter(|(_, on)| *on).count(), 5);
+    assert!(!old.cli_privacy.disable_nonessential_traffic);
+    store.create_profile("a", None, None).unwrap();
+    store.create_profile("b", None, None).unwrap();
+    store.update_profile("a", |p| {
+        p.vm.cli_privacy.disable_nonessential_traffic = true;
+        p.vm.shared_dirs.push("/tmp/demo".into());
+        p.vm.read_only_dirs.push("/tmp/demo".into());
+        Ok(())
+    }).unwrap();
+    let a = store.load_profile("a").unwrap();
+    assert!(a.vm.cli_privacy.disable_nonessential_traffic);
+    assert!(a.vm.resolved_project_mounts()[0].read_only);
+    assert_eq!(store.load_profile("b").unwrap().vm.cli_privacy, old.cli_privacy);
+    store.update_profile("a", |p| { p.vm.shared_dirs.clear(); Ok(()) }).unwrap();
+    assert!(store.load_profile("a").unwrap().vm.read_only_dirs.is_empty());
+}

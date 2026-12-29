@@ -21,7 +21,9 @@ test("explicit cwd must identify the requested guest directory", (t) => {
     assert.equal(daemon.resolveChatCwd(cwd).ok, false);
   }
   assert.deepEqual(daemon.resolveChatCwd(root), { ok: true, cwd: realRoot });
-  assert.equal(daemon.resolveChatCwd(undefined).ok, true);
+  const fallback = daemon.resolveChatCwd(undefined);
+  if (fallback.ok) assert.match(fallback.cwd, /^\/workspace(?:\/|$)/);
+  else assert.match(fallback.error, /挂载|目录/);
 });
 
 test("P1-6: resolveSafeCwd rejects '..' traversal, revoked siblings, and symlink escapes while allowing valid subdirs", (t) => {
@@ -406,4 +408,109 @@ test("OAuth token refresh detection and payload match Claude Code spec", () => {
     client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
     scope: "user:profile user:inference",
   });
+});
+
+test("Claude opt-outs apply only to managed CLI environments, even without an env file", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guest-privacy-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "env.sh");
+  const keys = ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING",
+    "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", "DISABLE_FEEDBACK_COMMAND"];
+  const before = keys.map(key => process.env[key]);
+  const fallback = statusMod.loadClaudeEnv(file);
+  fs.writeFileSync(file, [...keys.map(key => "export " + key + "=0"),
+    "export CLAUDADDY_AGENT_TOKEN=private", "export TEST_MARKER=kept"].join("\n"));
+  const cli = statusMod.loadClaudeEnv(file);
+  const base = statusMod.loadRuntimeEnv(file);
+  for (const key of keys) {
+    assert.equal(fallback[key], "1");
+    assert.equal(cli[key], "1");
+    assert.equal(base[key], "0");
+  }
+  assert.equal(cli.CLAUDADDY_AGENT_TOKEN, undefined);
+  assert.equal(base.TEST_MARKER, "kept");
+  assert.equal(cli.TEST_MARKER, undefined);
+  assert.deepEqual(keys.map(key => process.env[key]), before);
+});
+
+test("rejects root home and never falls back to it", () => {
+  assert.equal(daemon.resolveSafeCwd("/root", { exactRoots: ["/root"], allowedRoots: [] }).ok, false);
+  assert.notEqual(daemon.resolveSafeCwd(undefined).cwd, "/root");
+});
+
+test("CLI allowlist, opt-outs and settings merge preserve unrelated keys", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guest-settings-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "env.sh");
+  const config = path.join(root, "settings.json");
+  const defaults = statusMod.loadClaudeEnv(file);
+  assert.equal(defaults.DISABLE_BUG_COMMAND, "1");
+  assert.equal(defaults.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined);
+  fs.writeFileSync(file, ["export CLAUDADDY_MACHINE_ID=private","export CLAUDADDY_USER_AGENT=private",
+    "export CLAUDADDY_VIEWPORT_W=999","export ANTHROPIC_BASE_URL=https://api.example.org",
+    "unset DISABLE_TELEMETRY","export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"].join("\n"));
+  const env = statusMod.loadClaudeEnv(file);
+  assert.equal(env.ANTHROPIC_BASE_URL,"https://api.example.org");
+  assert.deepEqual(Object.keys(env).filter(k => k.startsWith("CLAUDADDY_")), []);
+  assert.equal(env.DISABLE_TELEMETRY, undefined);
+  fs.writeFileSync(config, JSON.stringify({env:{CUSTOM:"kept"}, model:"auto"}));
+  statusMod.syncClaudePrivacy(config, env);
+  assert.equal(JSON.parse(fs.readFileSync(config)).env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, "1");
+  statusMod.syncClaudePrivacy(config, defaults);
+  const result = JSON.parse(fs.readFileSync(config));
+  assert.equal(result.env.CUSTOM,"kept");
+  assert.equal(result.model,"auto");
+  assert.equal(result.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC, undefined);
+  assert.equal(result.env.DISABLE_TELEMETRY,"1");
+  fs.writeFileSync(config,"{invalid");
+  assert.throws(()=>statusMod.syncClaudePrivacy(config, defaults));
+  assert.equal(fs.readFileSync(config,"utf8"),"{invalid");
+});
+
+test("terminal profile filters internal exports, preserves managed CLI privacy flags", () => {
+  const { execFileSync } = require("node:child_process");
+  for (const name of ["install-interactive-tools.sh", "claudaddy-guest-init.sh"]) {
+    const script = fs.readFileSync(path.join(__dirname, name),"utf8");
+    const filter = script.split("\n").find(l=>l.includes("grep -E") && l.includes("DISABLE_TELEMETRY"));
+    const pattern = filter.split("'")[1];
+    const input = "export DISABLE_BUG_COMMAND=1\nunset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\nexport CLAUDADDY_AGENT_TOKEN=secret\nexport CLAUDADDY_MACHINE_ID=secret\n";
+    const output = execFileSync("grep",["-E",pattern],{input,encoding:"utf8"});
+    assert.equal(output, "export DISABLE_BUG_COMMAND=1\nunset CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\n");
+    assert.match(script,/syncClaudePrivacy\(\)/);
+  }
+});
+
+test("logout account cleanup preserves other Claude config", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "guest-account-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "profile.json");
+  fs.writeFileSync(file, JSON.stringify({oauthAccount:{name:"test"},mcpServers:{}}));
+  authInstall.clearOauthAccount(file);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file)), {mcpServers:{}});
+});
+
+test("logout clears account before reporting status and syncs both atomic writes", async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "logout-order-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const accountFile = path.join(dir, "account.json");
+  const credentialsFile = path.join(dir, "credentials.json");
+  fs.writeFileSync(accountFile, JSON.stringify({ oauthAccount: { email: "old" }, keep: true }));
+  fs.writeFileSync(credentialsFile, "{}");
+  const sync = t.mock.method(fs, "fsyncSync");
+  t.mock.method(statusMod, "execFileAsync", async () => ({ ok: true }));
+  const handlers = authInstall.createAuthInstallHandlers({
+    accountFile, credentialsFile, sendJson: (_, code, body) => body,
+    getAgentStatus: async () => ({
+      auth_confirmed: true, logged_in: false,
+      ...JSON.parse(fs.readFileSync(accountFile, "utf8")),
+    }),
+  });
+  const result = await handlers.handleAuthLogout({});
+  assert.equal(result.ok, true);
+  assert.equal(result.status.oauthAccount, undefined);
+  assert.equal(result.status.keep, true);
+  assert.equal(fs.existsSync(credentialsFile), false);
+  assert.equal(sync.mock.callCount(), 1);
+  statusMod.syncClaudePrivacy(path.join(dir, "settings.json"), { DISABLE_TELEMETRY: "1" });
+  assert.equal(sync.mock.callCount(), 2);
 });

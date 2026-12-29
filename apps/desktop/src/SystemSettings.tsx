@@ -63,6 +63,7 @@ export function SystemSettings({
   const [installResult, setInstallResult] = useState<UpdateInstallResult | null>(null);
 
   const [diagOverview, setDiagOverview] = useState<DiagnosticsOverview | null>(null);
+  const [includeReports, setIncludeReports] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [lastExport, setLastExport] = useState<DiagnosticsExportResult | null>(null);
 
@@ -118,7 +119,7 @@ export function SystemSettings({
       const picked = await saveDialog({
         title: "导出脱敏本地诊断与崩溃日志包",
         defaultPath: `claudaddy-diagnostics-v${appVersion}.tar.gz`,
-        filters: [{ name: "Compressed Archive", extensions: ["tar.gz", "tgz"] }],
+        filters: [{ name: "Compressed Archive", extensions: ["tar.gz"] }],
       });
       if (!picked) {
         setExporting(false);
@@ -126,6 +127,7 @@ export function SystemSettings({
       }
       const res = await invoke<DiagnosticsExportResult>("export_diagnostics_bundle", {
         destPath: picked,
+        includeMacosCrashReports: includeReports,
       });
       setLastExport(res);
       await loadDiagnostics();
@@ -309,10 +311,11 @@ export function SystemSettings({
           <div>
             <div className="flex items-center gap-2 text-[13.5px] font-medium text-[#1F1E1D]">
               <FileArchive className="w-4 h-4 text-[#D97757]" />
-              本地崩溃日志与诊断导出（零遥测）
+              本地崩溃日志与诊断导出
             </div>
             <div className="text-[11.5px] text-[#6B6862] mt-0.5">
-              永不自动上传任何遥测数据。崩溃堆栈与前端异常仅保存在本机，导出时自动脱敏所有 API Key、代理密码与订阅 Token。
+              诊断包仅导出到本机。会尝试遮盖凭据、邮箱和用户路径，请在分享前复核。
+              <label className="mt-2 flex gap-2"><input type="checkbox" checked={includeReports} onChange={e=>setIncludeReports(e.target.checked)}/>包含 macOS 崩溃报告（可能含硬件与系统构建信息）</label>
             </div>
           </div>
           <button

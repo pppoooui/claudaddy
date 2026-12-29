@@ -218,6 +218,41 @@ pub use mounts::*;
 pub use store::{CorruptedProfile, ProfileListReport, ProfileStore};
 pub use store_lock::is_vm_lock_held;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CliPrivacy {
+    pub disable_telemetry: bool,
+    pub disable_error_reporting: bool,
+    pub disable_feedback_survey: bool,
+    pub disable_feedback_command: bool,
+    pub disable_bug_command: bool,
+    pub disable_nonessential_traffic: bool,
+}
+impl Default for CliPrivacy {
+    fn default() -> Self {
+        Self {
+            disable_telemetry: true,
+            disable_error_reporting: true,
+            disable_feedback_survey: true,
+            disable_feedback_command: true,
+            disable_bug_command: true,
+            disable_nonessential_traffic: false,
+        }
+    }
+}
+impl CliPrivacy {
+    pub fn flags(&self) -> [(&'static str, bool); 6] {
+        [
+            ("DISABLE_TELEMETRY", self.disable_telemetry),
+            ("DISABLE_ERROR_REPORTING", self.disable_error_reporting),
+            ("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY", self.disable_feedback_survey),
+            ("DISABLE_FEEDBACK_COMMAND", self.disable_feedback_command),
+            ("DISABLE_BUG_COMMAND", self.disable_bug_command),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", self.disable_nonessential_traffic),
+        ]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmProfileConfig {
     #[serde(default)]
@@ -230,6 +265,10 @@ pub struct VmProfileConfig {
     pub disk_size_gb: u32,
     #[serde(default)]
     pub shared_dirs: Vec<String>,
+    #[serde(default)]
+    pub read_only_dirs: Vec<String>,
+    #[serde(default)]
+    pub cli_privacy: CliPrivacy,
     /// Stable unique guest mount name mapping (`host_path -> guest_name` under `/workspace/<guest_name>`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shared_dir_aliases: BTreeMap<String, String>,
@@ -260,6 +299,8 @@ impl Default for VmProfileConfig {
             memory_mb: default_vm_memory_mb(),
             disk_size_gb: default_vm_disk_gb(),
             shared_dirs: Vec::new(),
+            read_only_dirs: Vec::new(),
+            cli_privacy: CliPrivacy::default(),
             shared_dir_aliases: BTreeMap::new(),
             chromium_cdp_port: 0,
             apple_bridge_enabled: false,
@@ -270,12 +311,21 @@ impl Default for VmProfileConfig {
 impl VmProfileConfig {
     /// Resolve deterministic, collision-free guest mount descriptors for all `shared_dirs`.
     pub fn resolved_project_mounts(&self) -> Vec<ResolvedProjectMount> {
-        resolve_project_mounts(&self.shared_dirs, &self.shared_dir_aliases)
+        let mut mounts = resolve_project_mounts(&self.shared_dirs, &self.shared_dir_aliases);
+        for m in &mut mounts {
+            m.read_only = self.read_only_dirs.contains(&m.host_path);
+        }
+        mounts
     }
 
     /// Ensure `shared_dir_aliases` is synchronized with `shared_dirs` and return resolved mounts.
     pub fn sync_project_mounts(&mut self) -> Vec<ResolvedProjectMount> {
-        sync_project_mount_aliases(&self.shared_dirs, &mut self.shared_dir_aliases)
+        self.read_only_dirs.retain(|d| self.shared_dirs.contains(d));
+        let mut mounts = sync_project_mount_aliases(&self.shared_dirs, &mut self.shared_dir_aliases);
+        for m in &mut mounts {
+            m.read_only = self.read_only_dirs.contains(&m.host_path);
+        }
+        mounts
     }
 }
 
@@ -341,6 +391,8 @@ impl ProfileConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GlobalConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_retention_days: Option<u16>,
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

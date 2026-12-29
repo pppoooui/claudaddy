@@ -30,6 +30,23 @@ fn mount_paths_and_pending_restart_track_the_actual_boot() {
 }
 
 #[test]
+fn mount_changes_block_only_unsafe_requests() {
+    let mut p = ProfileConfig::new("mount-policy", "test", 0).unwrap();
+    p.vm.shared_dirs = vec!["/tmp/repo".into(), "/tmp/repo2".into()];
+    let mut all = p.vm.resolved_project_mounts();
+    let old = all[..1].to_vec();
+    assert_eq!(mount_change(&old, &all), Some("added"));
+    for cwd in [None, Some("/workspace/repo/sub"), Some("/workspace/repo22")] {
+        assert!(check_mount_request(&old, &all, cwd).is_ok());
+    }
+    assert!(check_mount_request(&old, &all, Some("/workspace/repo2/sub")).is_err());
+    assert!(check_mount_request(&all, &old, None).is_err());
+    all[0].read_only = true;
+    assert!(check_mount_request(&old, &all, None).is_err());
+    assert_eq!(mount_change(&all[..1], &old), Some("writable"));
+}
+
+#[test]
 fn probe_merges_into_latest_existing_profile() {
     let dir = tempdir().unwrap();
     let store = ProfileStore::new(AppPaths::from_dir(dir.path()));
@@ -171,6 +188,9 @@ async fn live_guest_reads_each_same_named_directory() {
         std::fs::write(host.join("marker"), label).unwrap();
         profile.vm.shared_dirs.push(host.display().to_string());
     }
+    // Match the persistent alias allocation used by ProfileStore before each boot.
+    profile.vm.sync_project_mounts();
+    profile.vm.read_only_dirs.push(profile.vm.shared_dirs[1].clone());
     let mounts = build_profile_mounts(&profile);
     backend.start(&profile, &mounts).await.unwrap();
     let (mut history, mut rx) = backend.subscribe_console(&profile.id).await.unwrap();
@@ -191,6 +211,16 @@ async fn live_guest_reads_each_same_named_directory() {
         }
     })
     .await;
+    let test_cmd = format!(
+        "\nif touch {}/must_not_write 2>/dev/null; then echo UNEXPECTED_WRITE; else echo READ_ONLY_$((5+2)); fi\n",
+        mounts[1].guest_mount_point
+    );
+    backend.write_console(&profile.id, test_cmd.as_bytes()).await.unwrap();
+    let read_only = tokio::time::timeout(Duration::from_secs(12), async {
+        while !history.contains("READ_ONLY_7") {
+            history.push_str(&rx.recv().await.unwrap());
+        }
+    }).await.is_ok();
     let (port, token) = backend.host_agent_endpoint(&profile.id).await.unwrap();
     let missing = "/workspace/added-after-boot";
     let response = vm_agent::post_json(
@@ -202,6 +232,7 @@ async fn live_guest_reads_each_same_named_directory() {
     )
     .await;
     backend.stop(&profile.id).await.unwrap();
+    assert!(read_only, "write to read-only VM mount unexpectedly succeeded");
     assert!(
         verified.is_ok(),
         "VM did not return both markers: {history}"
@@ -211,6 +242,78 @@ async fn live_guest_reads_each_same_named_directory() {
         error.contains("HTTP 400") && error.contains(missing),
         "{error}"
     );
+    profile.vm.shared_dirs.remove(0);
+    profile.vm.sync_project_mounts();
+    profile.vm.cli_privacy.disable_nonessential_traffic = true;
+    let next = build_profile_mounts(&profile);
+    assert_eq!(mounts[1].guest_mount_point, next[0].guest_mount_point);
+    backend.start(&profile, &next).await.unwrap();
+    let (mut output, mut rx) = backend.subscribe_console(&profile.id).await.unwrap();
+    let (cdp_port, cdp_key) = backend.cdp_endpoint(&profile.id).await.unwrap();
+    let base_url = format!("http://127.0.0.1:{cdp_port}");
+    let unauthorized = reqwest::Client::builder().no_proxy().build().unwrap()
+        .get(format!("{base_url}/json/version")).send().await.unwrap();
+    assert_eq!(unauthorized.status(), 403);
+    let restarted = tokio::time::timeout(Duration::from_secs(90), async {
+        while !output.contains("root@") && !output.contains("~#") {
+            output.push_str(&rx.recv().await.unwrap());
+        }
+        let command = format!(
+            "\ntest ! -e {}/marker && test \"$(cat {}/marker)\" = second && echo REVOKED_$((5+4))\n",
+            mounts[0].guest_mount_point, next[0].guest_mount_point
+        );
+        backend.write_console(&profile.id, command.as_bytes()).await.unwrap();
+        backend.write_console(&profile.id, b"\n. /etc/profile.d/claudaddy.sh && test \"$DISABLE_BUG_COMMAND:$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC\" = 1:1 && echo FLAGS_$((6+4))\n").await.unwrap();
+        backend.write_console(&profile.id, b"\nfor i in {1..15}; do node -e 'process.exit(require(\"/root/.claude/settings.json\").env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC===\"1\"?0:1)' 2>/dev/null && { echo MERGED_$((8+4)); break; }; sleep 1; done\n").await.unwrap();
+        // Run the generated launcher offline. Replace npx with a failing stub so
+        // a regression cannot download a package while testing a legacy image.
+        backend.write_console(&profile.id, br#"
+node -e '
+const {spawnSync} = require("child_process");
+const servers = require("/run/claudaddy-config/mcp.json").mcpServers;
+for (const name of ["chrome-devtools", "playwright"]) {
+  const {command, args} = servers[name];
+  const script = args[1].replace("exec npx", "exit 97 #");
+  const result = spawnSync(command, ["-c", script, args[2], args[3], "--help"], {timeout: 10000});
+  console.log("MCP"+8+" "+name+" "+result.status);
+  const bins = name === "playwright" ? ["mcp-server-playwright", "playwright-mcp"] : ["chrome-devtools-mcp"];
+  const present = bins.some(bin => ["/usr/local/bin/", "/usr/bin/"].some(dir => require("fs").existsSync(dir+bin)));
+  if (result.status !== (present ? 0 : 97)) process.exit(1);
+}
+console.log("OFFLINE"+15);
+'
+echo INSPECT_$((6+8))
+"#).await.unwrap();
+        while !["REVOKED_9","FLAGS_10","MERGED_12","INSPECT_14"].iter().all(|m| output.contains(m)) {
+            output.push_str(&rx.recv().await.unwrap());
+        }
+    }).await;
+    for name in ["chrome-devtools", "playwright"] {
+        let local = output.contains(&format!("MCP8 {name} 0"));
+        eprintln!("Guest MCP {name} offline --help: {local}");
+    }
+    let cdp_ready = tokio::time::timeout(Duration::from_secs(25), async {
+        while !probe_chromium_cdp(&base_url, &cdp_key).await.available {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }).await.is_ok();
+    let ws_ready = tokio::time::timeout(Duration::from_secs(10), async {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use futures_util::{SinkExt, StreamExt};
+        let tab = CdpBrowserManager::create_tab(cdp_port, &cdp_key, "about:blank").await.ok()?;
+        let url = cdp_browser::protocol::rewrite_ws_url_to_host_port(tab.ws_debugger_url.as_deref()?, cdp_port).ok()?;
+        let mut request = url.into_client_request().ok()?;
+        request.headers_mut().insert("x-claudaddy-cdp", cdp_key.parse().ok()?);
+        let (mut ws, _) = tokio_tungstenite::connect_async(request).await.ok()?;
+        ws.send(tokio_tungstenite::tungstenite::Message::text(r#"{"id":1,"method":"Browser.getVersion"}"#)).await.ok()?;
+        let reply = ws.next().await?.ok()?;
+        reply.to_text().ok()?.contains("product").then_some(())
+    }).await;
+    backend.stop(&profile.id).await.unwrap();
+    assert!(matches!(ws_ready, Ok(Some(()))), "authenticated CDP WebSocket failed");
+    assert!(output.contains("OFFLINE15"), "Guest MCP launcher check failed");
+    assert!(cdp_ready, "authenticated Chromium was unavailable");
+    assert!(restarted.is_ok(), "reboot checks: revoked={} flags={} merged={}", output.contains("REVOKED_9"),output.contains("FLAGS_10"),output.contains("MERGED_12"));
 }
 
 #[test]
@@ -440,4 +543,63 @@ fn chunked_guest_tools_commands_stay_under_tty_canon_limit_and_roundtrip() {
         .decode(reconstructed)
         .unwrap();
     assert_eq!(decoded, script);
+}
+
+#[test]
+fn terminal_and_mount_modes_reject_aliases_and_revoke_access() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let project = root.join("project");
+    let data = root.join("app");
+    std::fs::create_dir(&project).unwrap();
+    let link = root.join("alias");
+    std::os::unix::fs::symlink(&project,&link).unwrap();
+    assert!(validate_project_dir_path(link.to_str().unwrap(), &data).is_err());
+    let dir = project.display().to_string();
+    let mut p = ProfileConfig::new("privacy","privacy",0).unwrap();
+    assert!(terminal_cwd(&p, Some(dir.clone()), &data).is_err());
+    p.vm.shared_dirs.push(dir.clone());
+    assert!(terminal_cwd(&p, Some(dir.clone()), &data).is_ok());
+    let boot = p.vm.resolved_project_mounts();
+    p.vm.read_only_dirs.push(dir.clone());
+    assert!(build_profile_mounts(&p)[0].read_only);
+    assert!(terminal_cwd(&p,Some(dir.clone()), &data).is_err());
+    assert!(mounts_pending_restart(Some(&boot),&p.vm.resolved_project_mounts()));
+    p.vm.shared_dirs.clear();
+    assert!(build_profile_mounts(&p).is_empty());
+    assert!(terminal_cwd(&p,Some(dir),&data).is_err());
+    assert!(validate_guest_cwd("/root").is_err());
+}
+
+#[tokio::test]
+async fn diagnostics_export_and_clear_stay_within_app_logs() {
+    use std::fs;
+    let tmp = tempdir().unwrap();
+    let state = AppState::with_paths(AppPaths::from_dir(tmp.path()));
+    let profile = state.store.list_profiles().unwrap().remove(0);
+    let vm = state.store.paths().profile_vm_dir(&profile.id);
+    fs::create_dir_all(&vm).unwrap();
+    let logs = diagnostics::logs_dir(tmp.path());
+    fs::create_dir_all(&logs).unwrap();
+    let local = logs.join("frontend-errors.log");
+    let old = vm.join("vm.log");
+    fs::write(&local, "accessToken=secret123 /Users/testuser/file").unwrap();
+    fs::write(&old, "private@example.com").unwrap();
+    fs::File::open(&old).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(10 * 86400)).unwrap();
+    fs::write(vm.join("keep.json"), "{}").unwrap();
+    assert_eq!(diagnostics::clean_logs(&state,true).unwrap(),0);
+    let dest = tmp.path().join("result.tar.gz");
+    let export = diagnostics::export_local_diagnostics_bundle(&state, Some(dest.display().to_string()),false).await.unwrap();
+    assert!(!export.included_files.iter().any(|p|p.contains("mac-crash")));
+    let data = std::process::Command::new("/usr/bin/tar").arg("-xOzf").arg(dest).output().unwrap();
+    assert!(data.status.success());
+    let text = String::from_utf8_lossy(&data.stdout);
+    assert!(text.contains("[EMAIL]") && text.contains("/Users/[USER]/file"));
+    assert!(!text.contains("secret123") && !text.contains("fingerprint_"));
+    assert!(state.store.set_log_retention_days(0).is_err());
+    state.store.set_log_retention_days(7).unwrap();
+    assert_eq!(diagnostics::clean_logs(&state,true).unwrap(),1);
+    assert!(!old.exists() && local.exists());
+    assert_eq!(diagnostics::clean_logs(&state,false).unwrap(),1);
+    assert!(!local.exists() && vm.join("keep.json").exists());
 }

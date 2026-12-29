@@ -5,7 +5,6 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use super::fingerprint::is_utc_plus_eight_timezone;
-use super::mounts::sync_project_mount_aliases;
 use super::store_lock::{
     StoreLock, ensure_private_dir, extract_port_from_corrupted_json, is_vm_lock_held,
     write_json_atomic,
@@ -66,6 +65,16 @@ impl ProfileStore {
         }
         let raw = fs::read_to_string(path)?;
         Ok(serde_json::from_str(&raw)?)
+    }
+
+    pub fn set_log_retention_days(&self, days: u16) -> CoreResult<()> {
+        if !matches!(days, 7 | 14 | 30) {
+            return Err(std::io::Error::other("请选择 7、14 或 30 天").into());
+        }
+        let _lock = self.acquire_lock()?;
+        let mut global = self.load_global()?;
+        global.log_retention_days = Some(days);
+        self.save_global_unlocked(&global)
     }
 
     pub fn save_global(&self, cfg: &GlobalConfig) -> CoreResult<()> {
@@ -309,7 +318,7 @@ fn normalize_profile_in_place(profile: &mut ProfileConfig) {
         .fingerprint
         .ensure_populated(&profile.id, profile.vm.utc_plus_eight);
     profile.vm.utc_plus_eight = is_utc_plus_eight_timezone(&profile.fingerprint.timezone);
-    sync_project_mount_aliases(&profile.vm.shared_dirs, &mut profile.vm.shared_dir_aliases);
+    profile.vm.sync_project_mounts();
 }
 
 fn used_ports_map(report: &ProfileListReport) -> HashMap<u16, String> {

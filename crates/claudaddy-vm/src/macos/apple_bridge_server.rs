@@ -4,7 +4,7 @@ use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use claudaddy_bridge::{AppleHostBridge, BridgePolicy};
 use serde_json::Value;
@@ -27,12 +27,17 @@ const MAX_UNIX_SOCKET_PATH_LEN: usize = 103;
 /// Handle owning a running per-VM Apple Host Bridge Unix socket server.
 /// Dropping or stopping the handle cancels all active connections/builds and removes the socket.
 pub(crate) struct AppleBridgeHandle {
+    policy: Arc<RwLock<BridgePolicy>>,
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     accept_task: tokio::task::JoinHandle<()>,
 }
 
 impl AppleBridgeHandle {
+    pub(crate) fn update_mounts(&self, mounts: &[MountSpec]) {
+        *self.policy.write().unwrap_or_else(|e| e.into_inner()) = mount_policy(mounts);
+    }
+
     pub(crate) fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -161,18 +166,8 @@ pub(crate) fn spawn_apple_bridge_server(
     })?;
     let _ = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600));
 
-    // Exclude read-only mounts so Apple Host Bridge tools can only operate in writable project dirs.
-    let rw_mounts: Vec<&MountSpec> = mounts.iter().filter(|m| !m.read_only).collect();
-    let policy = BridgePolicy {
-        enabled: true,
-        authorized_dirs: rw_mounts.iter().map(|m| m.host_path.clone()).collect(),
-        guest_to_host_mounts: rw_mounts
-            .iter()
-            .map(|m| (m.guest_mount_point.clone(), m.host_path.clone()))
-            .collect(),
-        timeout_secs: 300,
-    };
-    let bridge = Arc::new(AppleHostBridge::new(policy));
+    let policy = Arc::new(RwLock::new(mount_policy(mounts)));
+    let bridge = Arc::clone(&policy);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_BRIDGE_CONNS));
 
@@ -226,6 +221,7 @@ pub(crate) fn spawn_apple_bridge_server(
     });
 
     Ok(AppleBridgeHandle {
+        policy,
         socket_path: socket_path.to_path_buf(),
         shutdown_tx,
         accept_task,
@@ -275,7 +271,7 @@ async fn read_bounded_line(
 /// JSON-RPC requests over one guest vsock stream.
 async fn handle_bridge_connection(
     stream: UnixStream,
-    bridge: Arc<AppleHostBridge>,
+    bridge: Arc<RwLock<BridgePolicy>>,
 ) -> io::Result<()> {
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
@@ -428,7 +424,9 @@ async fn handle_bridge_connection(
             continue;
         }
 
-        let resp = bridge.handle_mcp_jsonrpc(&req).await;
+        // Re-read on every RPC, including connections opened before revocation.
+        let current = bridge.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let resp = AppleHostBridge::new(current).handle_mcp_jsonrpc(&req).await;
         write_rpc_response(&mut wr, &resp, use_content_length).await?;
     }
 
@@ -451,11 +449,48 @@ async fn write_rpc_response(
     wr.flush().await
 }
 
+fn mount_policy(mounts: &[MountSpec]) -> BridgePolicy {
+    // Exclude read-only mounts so Apple Host Bridge tools can only operate in writable project dirs.
+    let rw_mounts: Vec<&MountSpec> = mounts.iter().filter(|m| !m.read_only).collect();
+    BridgePolicy {
+        enabled: true,
+        authorized_dirs: rw_mounts.iter().map(|m| m.host_path.clone()).collect(),
+        guest_to_host_mounts: rw_mounts
+            .iter()
+            .map(|m| (m.guest_mount_point.clone(), m.host_path.clone()))
+            .collect(),
+        timeout_secs: 300,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn update_mounts_revokes_bridge_path_without_restarting_listener() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("project");
+        fs::create_dir(&workspace).unwrap();
+        let path = compute_short_bridge_socket_path(tmp.path(), "policy").unwrap();
+        let handle = spawn_apple_bridge_server(&path, "policy".into(), &[]).unwrap();
+        let mut grant = MountSpec {
+            host_path: workspace, guest_tag: "project".into(),
+            guest_mount_point: "/workspace/project".into(), read_only: false,
+        };
+        let allowed = || AppleHostBridge::new(handle.policy.read().unwrap().clone())
+            .validate_authorized_path(Path::new("/workspace/project")).is_ok();
+        assert!(!allowed());
+        handle.update_mounts(std::slice::from_ref(&grant));
+        assert!(allowed());
+        handle.update_mounts(&[]);
+        assert!(!allowed());
+        grant.read_only = true;
+        handle.update_mounts(&[grant]);
+        assert!(!allowed());
+    }
 
     #[test]
     fn short_bridge_socket_path_stays_under_macos_sun_len_limit_for_max_profile_id() {
@@ -507,17 +542,24 @@ mod tests {
 
         // 1. initialize
         let init_req = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
-        wr.write_all(format!("{init_req}\n").as_bytes()).await.unwrap();
+        wr.write_all(format!("{init_req}\n").as_bytes())
+            .await
+            .unwrap();
         let mut line = String::new();
         reader.read_line(&mut line).await.unwrap();
         let init_resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(init_resp["id"], 1);
-        assert_eq!(init_resp["result"]["serverInfo"]["name"], "claudaddy-apple-bridge");
+        assert_eq!(
+            init_resp["result"]["serverInfo"]["name"],
+            "claudaddy-apple-bridge"
+        );
 
         // 2. tools/list
         line.clear();
         let list_req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
-        wr.write_all(format!("{list_req}\n").as_bytes()).await.unwrap();
+        wr.write_all(format!("{list_req}\n").as_bytes())
+            .await
+            .unwrap();
         reader.read_line(&mut line).await.unwrap();
         let list_resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 3);
@@ -533,10 +575,15 @@ mod tests {
                 "arguments": { "working_dir": "/workspace/ro-proj", "args": ["--version"] }
             }
         });
-        wr.write_all(format!("{ro_req}\n").as_bytes()).await.unwrap();
+        wr.write_all(format!("{ro_req}\n").as_bytes())
+            .await
+            .unwrap();
         reader.read_line(&mut line).await.unwrap();
         let ro_resp: Value = serde_json::from_str(&line).unwrap();
-        assert!(ro_resp.get("error").is_some(), "read-only mount must be rejected");
+        assert!(
+            ro_resp.get("error").is_some(),
+            "read-only mount must be rejected"
+        );
 
         // 4. `apple_swift --version` using writable guest `/workspace/proj` path on macOS
         #[cfg(target_os = "macos")]
@@ -551,7 +598,9 @@ mod tests {
                     "arguments": { "working_dir": "/workspace/proj", "args": ["--version"] }
                 }
             });
-            wr.write_all(format!("{call_req}\n").as_bytes()).await.unwrap();
+            wr.write_all(format!("{call_req}\n").as_bytes())
+                .await
+                .unwrap();
             reader.read_line(&mut line).await.unwrap();
             let call_resp: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(call_resp["id"], 3);
@@ -563,6 +612,21 @@ mod tests {
                     .contains("Swift")
             );
         }
+
+        handle.update_mounts(&[]);
+        let mut revoked = ro_req;
+        revoked["params"]["arguments"]["working_dir"] = json!("/workspace/proj");
+        line.clear();
+        wr.write_all(format!("{revoked}\n").as_bytes())
+            .await
+            .unwrap();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(
+            serde_json::from_str::<Value>(&line)
+                .unwrap()
+                .get("error")
+                .is_some()
+        );
 
         // 5. Oversized Content-Length returns JSON-RPC error and closes the connection immediately
         let mut bad_stream = UnixStream::connect(&sock_path).await.unwrap();

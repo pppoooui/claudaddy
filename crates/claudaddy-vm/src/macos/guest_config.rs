@@ -73,7 +73,7 @@ pub(crate) fn write_guest_config_bundle(
     let primary_bcp47 = fp.primary_bcp47_lang();
     let chrome_accept_langs = fp.chrome_accept_lang_list();
 
-    let env_sh = format!(
+    let mut env_sh = format!(
         concat!(
             "export PATH='/usr/local/bin:/usr/bin:/bin'\n",
             "export ANTHROPIC_BASE_URL={}\n",
@@ -107,7 +107,15 @@ pub(crate) fn write_guest_config_bundle(
     );
 
     ensure_dir_0700(guest_cfg_dir)?;
+    let _ = fs::remove_file(guest_cfg_dir.join("fingerprint.json"));
     ensure_dir_0700(&guest_cfg_dir.join("agent"))?;
+    for (name, enabled) in profile.vm.cli_privacy.flags() {
+        if enabled {
+            env_sh.push_str(&format!("export {name}=1\n"));
+        } else {
+            env_sh.push_str(&format!("unset {name}\n"));
+        }
+    }
     write_private_file(&guest_cfg_dir.join("env.sh"), env_sh.as_bytes())?;
     write_private_file(
         &guest_cfg_dir.join("agent.token"),
@@ -141,17 +149,7 @@ pub(crate) fn write_guest_config_bundle(
         let _ = fs::set_permissions(&proxy_dst, fs::Permissions::from_mode(0o755));
     }
 
-    write_private_file(
-        &guest_cfg_dir.join("fingerprint.json"),
-        serde_json::to_string_pretty(fp)
-            .unwrap_or_default()
-            .as_bytes(),
-    )?;
-
-    let mcp_json = build_guest_mcp_config(
-        "http://127.0.0.1:9222",
-        profile.vm.apple_bridge_enabled,
-    );
+    let mcp_json = build_guest_mcp_config("http://127.0.0.1:9222", profile.vm.apple_bridge_enabled);
     write_private_file(
         &guest_cfg_dir.join("mcp.json"),
         serde_json::to_string_pretty(&mcp_json)
@@ -200,4 +198,38 @@ fn write_private_file(path: &Path, contents: &[u8]) -> VmResult<()> {
 
 pub(crate) fn sh_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
+}
+
+#[test]
+fn guest_privacy_exports_follow_profile_and_mcp_versions_are_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = ProfileConfig::new("privacy", "privacy", 0).unwrap();
+    for strict in [false, true] {
+        profile.vm.cli_privacy.disable_nonessential_traffic = strict;
+        fs::write(dir.path().join("fingerprint.json"), "legacy").unwrap();
+        write_guest_config_bundle(
+            dir.path(),
+            &profile,
+            &profile.fingerprint,
+            "test",
+            "/workspace",
+        )
+        .unwrap();
+        let env = fs::read_to_string(dir.path().join("env.sh")).unwrap();
+        for (key, enabled) in profile.vm.cli_privacy.flags() {
+            let expected = if enabled {
+                format!("export {key}=1")
+            } else {
+                format!("unset {key}")
+            };
+            assert!(env.lines().any(|s| s == expected));
+        }
+        assert!(!env.contains("CLAUDADDY_AGENT_TOKEN"));
+        assert!(!dir.path().join("fingerprint.json").exists());
+        assert!(
+            !fs::read_to_string(dir.path().join("mcp.json"))
+                .unwrap()
+                .contains("@latest")
+        );
+    }
 }

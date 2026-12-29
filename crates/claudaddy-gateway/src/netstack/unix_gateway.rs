@@ -18,6 +18,7 @@ struct HostForwardConnectCmd {
 
 /// Handle to a running background Unix-socketpair zero-leak gateway task (macOS Virtualization.framework).
 pub struct RunningUnixGateway {
+    cdp_token: String,
     pub stats: Arc<GatewayStats>,
     pub config: Arc<RwLock<ZeroLeakGatewayConfig>>,
     policy_epoch_tx: Arc<watch::Sender<u64>>,
@@ -45,6 +46,12 @@ impl RunningUnixGateway {
         host_sock: std::os::unix::net::UnixDatagram,
         cfg: ZeroLeakGatewayConfig,
     ) -> std::io::Result<Self> {
+        let mut secret = [0u8; 32];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut secret)?;
+        let cdp_token = secret
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         host_sock.set_nonblocking(true)?;
         // Enlarge AF_UNIX SOCK_DGRAM buffers on macOS to avoid ENOBUFS during bulk TCP bursts
         {
@@ -114,6 +121,8 @@ impl RunningUnixGateway {
 
             let cmd_tx = fwd_cmd_tx.clone();
             let guest_port = spec.guest_port;
+            let token = Arc::new(cdp_token.clone());
+            let pending = Arc::new(tokio::sync::Semaphore::new(64));
             let fwd_shutdown_tx = Arc::clone(&shutdown_tx);
             let mut accept_shutdown_rx = shutdown_tx.subscribe();
             let h = tokio::spawn(async move {
@@ -129,24 +138,61 @@ impl RunningUnixGateway {
                         }
                     };
                     let _ = stream.set_nodelay(true);
-                    let (to_host_tx, mut to_host_rx) = mpsc::channel::<Vec<u8>>(64);
-                    let (from_host_tx, from_host_rx) = mpsc::channel::<Vec<u8>>(64);
-
-                    if cmd_tx
-                        .send(HostForwardConnectCmd {
-                            guest_port,
-                            to_host: to_host_tx,
-                            from_host: from_host_rx,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-
+                    let Ok(permit) = Arc::clone(&pending).try_acquire_owned() else {
+                        continue;
+                    };
+                    let token = Arc::clone(&token);
+                    let cmd_tx = cmd_tx.clone();
                     let mut rd_shutdown = fwd_shutdown_tx.subscribe();
                     let mut wr_shutdown = fwd_shutdown_tx.subscribe();
                     tokio::spawn(async move {
+                        let mut stream = stream;
+                        let initial = if guest_port == 9222 {
+                            match tokio::select! {
+                                _ = wait_for_shutdown(&mut rd_shutdown) => return,
+                                result = tokio::time::timeout(
+                                    Duration::from_secs(3),
+                                    authenticate_cdp(&mut stream, &token),
+                                ) => result,
+                            } {
+                                Ok(Some(data)) => Some(data),
+                                _ => {
+                                    let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        drop(permit);
+                        let (to_host_tx, mut to_host_rx) = mpsc::channel::<Vec<u8>>(64);
+                        let (from_host_tx, from_host_rx) = mpsc::channel::<Vec<u8>>(64);
+
+                        if cmd_tx
+                            .send(HostForwardConnectCmd {
+                                guest_port,
+                                to_host: to_host_tx,
+                                from_host: from_host_rx,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        if let Some((bytes, upgrade)) = initial {
+                            if from_host_tx.send(bytes).await.is_err() {
+                                return;
+                            }
+                            // Never enter the raw relay unless Chromium actually switches protocols.
+                            let upgraded = tokio::select! {
+                                _ = wait_for_shutdown(&mut wr_shutdown) => return,
+                                result = tokio::time::timeout(Duration::from_secs(15),
+                                    forward_cdp_response(&mut stream, &mut to_host_rx, upgrade)) => result,
+                            };
+                            if !matches!(upgraded, Ok(Some(true))) {
+                                return;
+                            }
+                        }
                         let (mut rd, mut wr) = stream.into_split();
                         let t1 = async move {
                             let mut buf = [0u8; 8192];
@@ -247,6 +293,7 @@ impl RunningUnixGateway {
         });
 
         Ok(Self {
+            cdp_token,
             stats,
             config,
             policy_epoch_tx,
@@ -255,6 +302,10 @@ impl RunningUnixGateway {
             forward_handles,
             join_handle,
         })
+    }
+
+    pub fn cdp_token(&self) -> &str {
+        &self.cdp_token
     }
 
     pub fn host_port_for_guest(&self, guest_port: u16) -> Option<u16> {
@@ -275,7 +326,8 @@ impl RunningUnixGateway {
             diff
         };
         if changed {
-            self.policy_epoch_tx.send_modify(|e| *e = e.saturating_add(1));
+            self.policy_epoch_tx
+                .send_modify(|e| *e = e.saturating_add(1));
         }
     }
 
@@ -286,4 +338,145 @@ impl RunningUnixGateway {
         }
         let _ = (&mut self.join_handle).await;
     }
+}
+
+// Authenticate HTTP and WebSocket upgrades before allocating a guest connection.
+// Never forward the host-only credential to Chromium or to an older guest bridge.
+async fn authenticate_cdp(
+    stream: &mut tokio::net::TcpStream,
+    token: &str,
+) -> Option<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let n = stream.read(&mut buf).await.ok()?;
+        if n == 0 || data.len() + n > 32768 {
+            return None;
+        }
+        data.extend_from_slice(&buf[..n]);
+        if data.windows(4).any(|w| w == b"\r\n\r\n") {
+            return parse_cdp_request(&data, token);
+        }
+    }
+}
+
+pub(super) fn parse_cdp_request(data: &[u8], token: &str) -> Option<(Vec<u8>, bool)> {
+    use subtle::ConstantTimeEq;
+    let mut lines = std::str::from_utf8(data.strip_suffix(b"\r\n\r\n")?)
+        .ok()?
+        .split("\r\n");
+    let request = lines.next()?;
+    if request.chars().any(char::is_control) || token.is_empty() {
+        return None;
+    }
+    let mut clean = request.to_owned();
+    let (mut authenticated, mut connection_upgrade, mut websocket) = (false, false, false);
+    for line in lines {
+        let (key, value) = line.split_once(':')?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return None;
+        }
+        let value = value.trim_matches([' ', '\t']);
+        match key.to_ascii_lowercase().as_str() {
+            "x-claudaddy-cdp" => {
+                if authenticated || !bool::from(value.as_bytes().ct_eq(token.as_bytes())) {
+                    return None;
+                }
+                authenticated = true;
+            }
+            "connection" => {
+                connection_upgrade |= value
+                    .split(',')
+                    .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+            }
+            "keep-alive" | "proxy-connection" => (),
+            "upgrade" => {
+                if websocket || !value.eq_ignore_ascii_case("websocket") {
+                    return None;
+                }
+                websocket = true;
+            }
+            // CDP discovery and tab management have no request body.
+            "transfer-encoding" => return None,
+            "content-length" if value != "0" => return None,
+            _ => {
+                clean.push_str("\r\n");
+                clean.push_str(line);
+            }
+        }
+    }
+    if !authenticated {
+        return None;
+    }
+    let upgrade = websocket && connection_upgrade;
+    clean.push_str(if upgrade {
+        "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    } else {
+        "\r\nConnection: close\r\n\r\n"
+    });
+    Some((clean.into_bytes(), upgrade))
+}
+
+// Keep the Guest write channel alive until the response arrives. Older Guest
+// bridges tear down both directions on FIN. Never read a second HTTP request.
+async fn forward_cdp_response(
+    stream: &mut tokio::net::TcpStream,
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    upgrade: bool,
+) -> Option<bool> {
+    let mut buf = Vec::new();
+    let end = loop {
+        buf.extend(rx.recv().await?);
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
+        }
+        if buf.len() > 65536 {
+            return None;
+        }
+    };
+    let mut lines = std::str::from_utf8(&buf[..end]).ok()?.split("\r\n");
+    let status = lines.next()?;
+    if upgrade && status.split_ascii_whitespace().nth(1) == Some("101") {
+        stream.write_all(&buf).await.ok()?;
+        return Some(true);
+    }
+    let mut head = status.to_owned();
+    let mut length = None;
+    let mut chunked = false;
+    for line in lines {
+        let (key, value) = line.split_once(':')?;
+        match key.to_ascii_lowercase().as_str() {
+            "connection" | "keep-alive" | "proxy-connection" => continue,
+            "content-length" => length = Some(value.trim().parse::<usize>().ok()?),
+            "transfer-encoding" => chunked = true,
+            _ => (),
+        }
+        head.push_str("\r\n");
+        head.push_str(line);
+    }
+    head.push_str("\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await.ok()?;
+    let mut remaining = if chunked {
+        usize::MAX
+    } else {
+        length.unwrap_or(usize::MAX)
+    };
+    let mut part = &buf[end + 4..];
+    let mut next;
+    loop {
+        let count = remaining.min(part.len());
+        stream.write_all(&part[..count]).await.ok()?;
+        remaining -= count;
+        if remaining == 0 {
+            break;
+        }
+        next = rx.recv().await?;
+        part = &next;
+    }
+    Some(false)
 }

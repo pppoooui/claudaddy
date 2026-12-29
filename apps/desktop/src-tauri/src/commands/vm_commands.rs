@@ -217,6 +217,7 @@ async fn start_profile_vm_inner(
 
     let raw = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
     let hydrated = state.resolve_runtime_profile(raw).await?;
+    check_mounts(&hydrated, state.store.paths().data_dir())?;
     let mounts = build_profile_mounts(&hydrated);
 
     state
@@ -250,21 +251,11 @@ async fn stop_profile_vm(
     if let Some(t) = state.vm_console_tasks.lock().await.remove(&profile_id) {
         t.abort();
     }
-    if let Some(t) = state.guest_display_tasks.lock().await.remove(&profile_id) {
-        t.abort();
-    }
     state
         .vm_backend
         .stop(&profile_id)
         .await
         .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(
-        state
-            .store
-            .paths()
-            .profile_vm_dir(&profile_id)
-            .join("official-display"),
-    );
     Ok(())
 }
 
@@ -276,7 +267,12 @@ async fn vm_console_attach(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<String, String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
+    // Switching views re-attaches to the same serial console. Let an existing
+    // session finish saving even if the mount policy has been tightened.
+    if state.vm_console_tasks.lock().await.get(&profile_id).is_none_or(|task| task.is_finished()) {
+        require_current_mounts(&state, &profile_id, None).await?;
+    }
     let (history, mut rx) = state
         .vm_backend
         .subscribe_console(&profile_id)
@@ -326,7 +322,7 @@ async fn install_guest_tools(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<(), String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
     let (history, _) = state
         .vm_backend
         .subscribe_console(&profile_id)
@@ -360,7 +356,11 @@ async fn vm_console_write(
     profile_id: String,
     data: String,
 ) -> Result<(), String> {
-    require_not_guest_display(&window)?;
+    require_terminal_window(&window)?;
+    // A failed attach must not leave a blind input channel into the Guest.
+    if state.vm_console_tasks.lock().await.get(&profile_id).is_none_or(|task| task.is_finished()) {
+        return Err("虚拟机终端未连接，请重新连接或重启虚拟机".into());
+    }
     state
         .vm_backend
         .write_console(&profile_id, data.as_bytes())
@@ -439,7 +439,7 @@ async fn test_apple_bridge(
 ) -> Result<BridgeExecOutput, String> {
     require_main_or_workspace(&window)?;
     let profile = state.store.load_profile(&profile_id).map_err(|e| e.to_string())?;
-    let authorized: Vec<PathBuf> = profile.vm.shared_dirs.iter().map(PathBuf::from).collect();
+    let authorized: Vec<PathBuf> = profile.vm.shared_dirs.iter().filter(|p| !profile.vm.read_only_dirs.contains(p)).map(PathBuf::from).collect();
     let cwd = authorized
         .first()
         .cloned()
@@ -452,6 +452,7 @@ async fn test_apple_bridge(
             .vm
             .resolved_project_mounts()
             .into_iter()
+            .filter(|m| !m.read_only)
             .map(|m| (m.guest_path, PathBuf::from(m.host_path)))
             .collect(),
         timeout_secs: 30,

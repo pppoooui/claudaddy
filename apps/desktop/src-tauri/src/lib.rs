@@ -1,5 +1,6 @@
 mod cdp_browser;
 mod diagnostics;
+mod sensitive;
 mod keychain;
 mod pty;
 mod singbox;
@@ -67,6 +68,8 @@ pub struct ProfileView {
     pub last_ip_isp: Option<String>,
     pub last_ip_is_isp: Option<bool>,
     pub shared_dirs: Vec<String>,
+    pub read_only_dirs: Vec<String>,
+    pub cli_privacy: claudaddy_core::profile::CliPrivacy,
     pub project_mounts: Vec<claudaddy_core::ResolvedProjectMount>,
     pub vm_cpus: u32,
     pub utc_plus_eight: bool,
@@ -78,6 +81,7 @@ pub struct ProfileView {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BootstrapState {
+    pub log_retention_days: u16,
     pub app_version: String,
     pub host_os: String,
     pub host_arch: String,
@@ -94,6 +98,7 @@ pub struct BootstrapState {
 #[derive(Debug, Clone, Serialize)]
 pub struct ProfileRuntimeStatus {
     pub mounts_pending_restart: bool,
+    pub mount_change: Option<&'static str>,
     pub profile_id: String,
     pub proxy_running: bool,
     pub proxy_url: String,
@@ -202,7 +207,6 @@ pub struct AppState {
     vm_backend: Arc<MacVzBackend>,
     vm_console_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     vm_agent_streams: vm_agent::VmAgentStreamManager,
-    guest_display_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     cdp_browser: CdpBrowserManager,
     singbox: SingBoxManager,
     base_image_lock: Mutex<()>,
@@ -226,7 +230,6 @@ impl AppState {
             vm_backend,
             vm_console_tasks: Mutex::new(HashMap::new()),
             vm_agent_streams: vm_agent::VmAgentStreamManager::new(),
-            guest_display_tasks: Mutex::new(HashMap::new()),
             cdp_browser: CdpBrowserManager::new(),
             singbox: SingBoxManager::new(),
             base_image_lock: Mutex::new(()),
@@ -309,8 +312,10 @@ impl AppState {
             last_country_code: raw.static_proxy.last_country_code.clone(),
             last_timezone: raw.static_proxy.last_timezone.clone(),
             last_ip_isp: raw.static_proxy.last_ip_isp.clone(),
-            last_ip_is_isp: raw.static_proxy.last_ip_is_isp,
+            last_ip_is_isp: raw.static_proxy.last_ip_is_isp.filter(|isp| !isp), // Ignore legacy heuristic positives.
             shared_dirs: raw.vm.shared_dirs.clone(),
+            read_only_dirs: raw.vm.read_only_dirs.clone(),
+            cli_privacy: raw.vm.cli_privacy.clone(),
             project_mounts: raw.vm.resolved_project_mounts(),
             vm_cpus: raw.vm.cpus,
             utc_plus_eight: raw.vm.utc_plus_eight,
@@ -392,8 +397,8 @@ impl AppState {
         Ok(())
     }
 
-    async fn resolve_cdp_port(&self, profile_id: &str) -> Result<u16, String> {
-        if let Some(p) = self.vm_backend.host_cdp_port(profile_id).await {
+    async fn resolve_cdp_endpoint(&self, profile_id: &str) -> Result<(u16, String), String> {
+        if let Some(p) = self.vm_backend.cdp_endpoint(profile_id).await {
             return Ok(p);
         }
         Err("请先启动当前隔离虚拟机".into())
@@ -420,19 +425,11 @@ impl AppState {
         if let Some(t) = self.vm_console_tasks.lock().await.remove(profile_id) {
             t.abort();
         }
-        if let Some(t) = self.guest_display_tasks.lock().await.remove(profile_id) {
-            t.abort();
-        }
         self.vm_backend.stop(profile_id).await.map_err(|e| e.to_string())?;
-        let _ = std::fs::remove_file(
-            self.store
-                .paths()
-                .profile_vm_dir(profile_id)
-                .join("official-display"),
-        );
         let _ = self.ensure_proxy_started(profile_id).await?;
         let raw = self.store.load_profile(profile_id).map_err(|e| e.to_string())?;
         let hydrated = self.resolve_runtime_profile(raw).await?;
+        check_mounts(&hydrated, self.store.paths().data_dir())?;
         let mounts = build_profile_mounts(&hydrated);
         self.vm_backend
             .start(&hydrated, &mounts)
@@ -451,13 +448,16 @@ fn require_main_or_workspace(window: &tauri::Window) -> Result<(), String> {
     }
 }
 
-fn require_not_guest_display(window: &tauri::Window) -> Result<(), String> {
-    let label = window.label();
-    if label.starts_with("desktop-") {
-        Err("访客桌面窗口无权调用宿主机终端/控制台接口".into())
-    } else {
-        Ok(())
+fn require_terminal_window(window: &tauri::Window) -> Result<(), String> {
+    if window.label().starts_with("terminal-") { return Ok(()); }
+    require_main_or_workspace(window)
+}
+
+fn check_mounts(profile: &ProfileConfig, data: &Path) -> Result<(), String> {
+    for root in &profile.vm.shared_dirs {
+        if validate_project_dir_path(root, data)? != *root { return Err("共享路径已变更，请重新授权".into()); }
     }
+    Ok(())
 }
 
 fn build_profile_mounts(profile: &ProfileConfig) -> Vec<MountSpec> {
@@ -465,7 +465,7 @@ fn build_profile_mounts(profile: &ProfileConfig) -> Vec<MountSpec> {
         host_path: PathBuf::from(mount.host_path),
         guest_tag: mount.guest_name,
         guest_mount_point: mount.guest_path,
-        read_only: false,
+        read_only: mount.read_only,
     }).collect()
 }
 
@@ -515,36 +515,7 @@ fn unix_o_nofollow_flag() -> i32 {
 
 fn is_sensitive_source_path(canon_source: &Path, data_dir: &Path) -> bool {
     let data_canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    if canon_source == data_canon || canon_source.starts_with(&data_canon) {
-        return true;
-    }
-    for sys in [
-        Path::new("/etc"),
-        Path::new("/private/etc"),
-        Path::new("/System"),
-        Path::new("/var/root"),
-        Path::new("/private/var/root"),
-    ] {
-        if canon_source == sys || canon_source.starts_with(sys) {
-            return true;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let home_canon = std::fs::canonicalize(&home).unwrap_or(home);
-        for rel in [
-            ".ssh",
-            ".gnupg",
-            ".aws",
-            ".kube",
-            "Library/Keychains",
-        ] {
-            let blocked = home_canon.join(rel);
-            if canon_source == blocked || canon_source.starts_with(&blocked) {
-                return true;
-            }
-        }
-    }
-    false
+    canon_source.starts_with(data_canon) || sensitive::blocked(canon_source)
 }
 
 fn resolve_authorized_attachment_dir(
@@ -564,9 +535,8 @@ fn resolve_authorized_attachment_dir(
         std::fs::canonicalize(&directory).map_err(|e| format!("无法规范化项目目录: {e}"))?;
 
     let authorized = profile.vm.shared_dirs.iter().any(|shared| {
-        std::fs::canonicalize(shared)
-            .map(|c| c == canon_dir)
-            .unwrap_or(false)
+        Path::new(shared) == canon_dir && !profile.vm.read_only_dirs.contains(shared)
+            && validate_project_dir_path(shared, state.store.paths().data_dir()).as_ref() == Ok(shared)
     });
     if !authorized {
         return Err("目标目录不属于当前虚拟机的已授权共享目录".into());
@@ -888,10 +858,10 @@ include!("commands/profile_commands.rs");
 include!("commands/network_commands.rs");
 include!("commands/vm_commands.rs");
 include!("commands/official.rs");
-include!("commands/guest_display.rs");
 include!("commands/guest_commands.rs");
 include!("commands/terminal_commands.rs");
 include!("commands/system_commands.rs");
+include!("commands/privacy.rs");
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -902,6 +872,9 @@ pub fn run() {
         .try_init();
 
     let app_state = AppState::new();
+    if diagnostics::clean_logs(&app_state, true).is_err() {
+        tracing::warn!("部分过期日志未能清理");
+    }
     diagnostics::install_crash_hook(app_state.store.paths().data_dir().to_path_buf());
 
     tauri::Builder::default()
@@ -979,6 +952,13 @@ pub fn run() {
             relaunch_app,
             open_external_url,
             record_frontend_crash,
+            set_cli_privacy,
+            set_log_retention_days,
+            clear_diagnostics_logs,
+            clear_translation_cache,
+            clear_project_attachments,
+            check_project_git,
+            restart_shared_vm,
             get_diagnostics_overview,
             export_diagnostics_bundle,
             reveal_in_finder,
@@ -998,7 +978,7 @@ pub fn run() {
             install_bundled_base_image,
             download_base_image,
             test_apple_bridge,
-            translate_code_draft, guest_display,
+            translate_code_draft,
             translate_ui_texts,
             translate_prompt,
             preview_mitnc,
@@ -1053,19 +1033,6 @@ pub fn run() {
                 let _ = window.emit_to("main", "terminal-window-closed", id);
             }
             if let tauri::WindowEvent::Destroyed = event
-                && let Some(id) = window.label().strip_prefix("desktop-")
-            {
-                let pid = id.to_string();
-                let app_h = window.app_handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Some(st) = app_h.try_state::<AppState>()
-                        && let Some(handle) = st.guest_display_tasks.lock().await.remove(&pid)
-                    {
-                        handle.abort();
-                    }
-                });
-            }
-            if let tauri::WindowEvent::Destroyed = event
                 && window.label() == "main"
             {
                 cleanup_all_runtime(window.app_handle());
@@ -1089,7 +1056,6 @@ fn cleanup_all_runtime(app: &AppHandle) {
     for (label, child) in app.webview_windows() {
         if label.starts_with("terminal-")
             || label.starts_with("workspace-")
-            || label.starts_with("desktop-")
         {
             let _ = child.close();
         }
@@ -1102,9 +1068,6 @@ fn cleanup_all_runtime(app: &AppHandle) {
         let agent_streams = state.vm_agent_streams.clone();
         tauri::async_runtime::block_on(async {
             for (_, handle) in state.vm_console_tasks.lock().await.drain() {
-                handle.abort();
-            }
-            for (_, handle) in state.guest_display_tasks.lock().await.drain() {
                 handle.abort();
             }
             agent_streams.abort_all().await;
@@ -1125,17 +1088,6 @@ fn cleanup_all_runtime(app: &AppHandle) {
             .await;
 
             vm_backend.stop_all().await;
-            if let Ok(profiles) = state.store.list_profiles() {
-                for p in profiles {
-                    let _ = std::fs::remove_file(
-                        state
-                            .store
-                            .paths()
-                            .profile_vm_dir(&p.id)
-                            .join("official-display"),
-                    );
-                }
-            }
             singbox.stop_all().await;
         });
     }

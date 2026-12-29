@@ -2,7 +2,7 @@
 
 [package]
 name = "claudaddy-desktop"
-version = "1.1.9"
+version = "1.2.0"
 edition = "2024"
 license-file = "../../../LICENSE"
 
@@ -14,6 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
